@@ -107,15 +107,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let paused = RefCell::new(Paused::new());
     let mut recovering = Paused::new();
     let propose_ioc = |frame: &AccountFrame, position: &Position, status, now, epoch| {
-        if !policy.borrow().current().allows(&frame.positions, &position.symbol, false) {
-            paused.borrow_mut().insert((frame.user_id, position.symbol), frame.account_version);
+        let Some(kind) = position.mode.kind() else { return };
+        if !policy.borrow().current().allows_mode(&frame.positions, &position.symbol, Some(kind), false) {
+            paused.borrow_mut().insert((frame.user_id, position.symbol, kind), frame.account_version);
             return;
         }
         // Decide ADL on the complete owner roster before replacing a terminal IOC.
         if recorder.is_some() && status == RiskStatus::Bankruptcy {
             if let Some(remainder) = position.liquidation_remainder {
                 let grace_elapsed = ioc_grace_elapsed(
-                    terminal_iocs.borrow_mut().entry((frame.user_id, position.symbol))
+                    terminal_iocs.borrow_mut().entry((frame.user_id, position.symbol, kind))
                         .or_insert((remainder.order_id, now)),
                     remainder.order_id, now,
                 );
@@ -140,15 +141,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         for decision in assess(frame.cash_atoms, &frame.positions) {
             if let Some(epoch) = output_epoch {
-                if let Decision::Liquidate { symbol, status } = decision {
-                    if let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol) {
+                if let Decision::Liquidate { symbol, mode, status } = decision {
+                    if let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol && p.mode.kind() == Some(mode)) {
                         propose_ioc(&frame, p, status, now, epoch);
                     }
                 }
             } else {
                 let remainder = match decision {
-                    liquidator::Decision::Liquidate { symbol, .. } => frame.positions.iter()
-                        .find(|position| position.symbol == symbol)
+                    liquidator::Decision::Liquidate { symbol, mode, .. } => frame.positions.iter()
+                        .find(|position| position.symbol == symbol && position.mode.kind() == Some(mode))
                         .and_then(|position| position.liquidation_remainder),
                     _ => None,
                 };
@@ -204,7 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     for account in accounts {
                         for position in &account.positions {
                             if let Some(remainder) = position.liquidation_remainder {
-                                seen.insert((account.user_id, position.symbol));
+                                if let Some(kind) = position.mode.kind() { seen.insert((account.user_id, position.symbol, kind)); }
                                 if !paired.contains(&(account.owner, account.user_id,
                                     position.symbol, remainder.order_id)) {
                                     retry_ioc.insert((account.user_id, position.symbol, remainder.order_id));
@@ -341,7 +342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     quotes[usize::from(catalog.id(symbol)?)].and_then(|m| m.eligible_price(clock.timestamp(now), quote_ttl_ms))
                 }, |a, p, status| {
                     propose_ioc(a, p, status, now, epoch);
-                    !paused.borrow().contains_key(&(a.user_id, p.symbol))
+                    !paused.borrow().contains_key(&(a.user_id, p.symbol, p.mode.kind().unwrap()))
                 });
             }
             run_adl(now, &book);
@@ -444,6 +445,7 @@ struct PendingCommandKey {
     trading_account_no: u16,
     account_version: u64,
     symbol: [u8; 16],
+    mode: lightning_model::MarginKind,
     side: u8,
     qty_lots: i64,
 }
@@ -458,13 +460,14 @@ impl From<LiquidationCommand> for PendingCommandKey {
             trading_account_no: command.trading_account_no,
             account_version: command.account_version,
             symbol: command.symbol,
+            mode: command.mode,
             side: command.side.to_u8(),
             qty_lots: command.qty_lots,
         }
     }
 }
 
-type Paused = BTreeMap<(i64, [u8; 16]), u64>;
+type Paused = BTreeMap<(i64, [u8; 16], lightning_model::MarginKind), u64>;
 
 // A price crossing is consumed once. Reassess only deferred candidates until
 // OMS advances their account version or the position is healthy again.
@@ -473,21 +476,21 @@ fn retry_paused(
     price: impl Fn(&[u8; 16]) -> Option<i64>,
     mut propose: impl FnMut(&AccountFrame, &Position, RiskStatus) -> bool,
 ) {
-    candidates.retain(|&(user, symbol), version| {
+    candidates.retain(|&(user, symbol, mode), version| {
         let Some(account) = book.get(user) else { return false };
         if account.account_version != *version { return false; }
         let mut frame = account.duplicate();
         for position in &mut frame.positions {
             position.mark_ticks = price(&position.symbol);
         }
-        let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol) else { return false };
+        let Some(p) = frame.positions.iter().find(|p| p.symbol == symbol && p.mode.kind() == Some(mode)) else { return false };
         if p.mark_ticks.is_none() || (p.mode == liquidator::MarginMode::Cross &&
             frame.positions.iter().any(|other| other.mode == liquidator::MarginMode::Cross && other.mark_ticks.is_none())) {
             return true;
         }
         for decision in assess(frame.cash_atoms, &frame.positions) {
-            if let Decision::Liquidate { symbol: target, status } = decision {
-                if target == symbol {
+            if let Decision::Liquidate { symbol: target, mode: target_mode, status } = decision {
+                if target == symbol && mode == target_mode {
                     return propose(&frame, p, status);
                 }
             }
@@ -501,8 +504,8 @@ impl PendingCommands {
         self.order.retain(|cmd| {
             let keep = book.get(cmd.user_id).is_some_and(|a| {
                 if a.account_version != cmd.account_version { return false; }
-                if policy.allows(&a.positions, &cmd.symbol, false) { return true; }
-                paused.insert((cmd.user_id, cmd.symbol), cmd.account_version);
+                if policy.allows_mode(&a.positions, &cmd.symbol, Some(cmd.mode), false) { return true; }
+                paused.insert((cmd.user_id, cmd.symbol, cmd.mode), cmd.account_version);
                 false
             });
             if !keep {
@@ -637,6 +640,7 @@ mod tests {
         use liquidator::command::LiquidationBatch;
         use lightning_domain::risk::PositionSide;
         let command = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 0, owner_epoch: 2, liquidator_epoch: 1, sequence: 1,
             user_id: 1, trading_account_no: 0, account_version: 1,
             symbol: [1; 16], side: PositionSide::Long, qty_lots: 2,
@@ -695,6 +699,7 @@ mod tests {
             (128, &[1364, 1364, 1074], Some(&instruments)),
         ] {
             let mut expected: Vec<_> = (next_user..next_user + count as i64).map(|user_id| LiquidationCommand {
+                mode: lightning_model::MarginKind::ALL[user_id as usize % 2],
                 owner: 1, owner_epoch: 2, liquidator_epoch: 3, sequence: user_id as u64,
                 user_id, trading_account_no: 0, account_version: 7, symbol: pack_str("BTC_USDT"),
                 side: PositionSide::Long, qty_lots: 4,

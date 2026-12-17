@@ -146,7 +146,7 @@ impl Roster {
         if self.index_mark_boundaries {
             if let Some(old) = &previous {
                 for position in &old.positions {
-                    if !frame.positions.iter().any(|p| p.symbol == position.symbol) {
+                    if !frame.positions.iter().any(|p| p.symbol == position.symbol && p.mode.kind() == position.mode.kind()) {
                         owner.isolated.remove(uid, position);
                     }
                 }
@@ -163,7 +163,7 @@ impl Roster {
                 }
             }
             for position in &frame.positions {
-                let old = previous.as_ref().and_then(|a| a.positions.iter().find(|p| p.symbol == position.symbol));
+                let old = previous.as_ref().and_then(|a| a.positions.iter().find(|p| p.symbol == position.symbol && p.mode.kind() == position.mode.kind()));
                 if !owner.isolated.replace(uid, old, Some(position)) {
                     continue;
                 }
@@ -247,7 +247,7 @@ impl Roster {
         for uid in &evaluated.isolated {
             let Some(account) = accounts.get(uid) else { continue };
             if account.positions.iter().any(|p| p.mode == MarginMode::Portfolio) { continue; }
-            let Some(position) = account.positions.iter().find(|p| p.symbol == frame.symbol) else { continue };
+            let Some(position) = account.positions.iter().find(|p| p.symbol == frame.symbol && matches!(p.mode, MarginMode::Isolated { .. })) else { continue };
             let MarginMode::Isolated { collateral_atoms } = position.mode else { continue };
             let marked = Position { mark_ticks: frame.price_ticks, ..*position };
             let Some(pnl) = marked.unrealized_pnl() else { continue };
@@ -355,6 +355,30 @@ mod tests {
 
         let recovered = roster.update(account(35));
         assert_eq!(recovered[&symbol].1.cross, vec![(4, RiskStatus::Normal)]);
+    }
+
+    #[test]
+    fn dual_margin_mark_targets_each_breached_leg() {
+        let now = Instant::now();
+        let btc = [1; 16];
+        for (cash, collateral, cross, isolated) in [
+            (100, 6, false, true), (31, 20, true, false), (17, 6, true, true),
+        ] {
+            let mut roster = Roster::new(1).with_mark_boundaries();
+            let mut account = frame(0, 2);
+            account.cash_atoms = cash;
+            account.positions.extend([long(btc, MarginMode::Cross, 4),
+                long(btc, MarginMode::Isolated { collateral_atoms: collateral }, 4)]);
+            roster.load(0, crate::baseline::BASELINE_EPOCH, [account], now);
+            let mut hits = Vec::new();
+            for (sequence, price) in [(1, 100), (2, 90)] {
+                roster.liquidate_on_mark(mark(0, sequence, btc, Some(price)), now,
+                    |_, p, _| hits.push(p.mode == MarginMode::Cross));
+            }
+            assert_eq!(hits.contains(&true), cross);
+            assert_eq!(hits.contains(&false), isolated);
+            assert_eq!(hits.len(), cross as usize + isolated as usize);
+        }
     }
 
     #[test]

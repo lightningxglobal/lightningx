@@ -126,12 +126,13 @@ impl View {
         &self,
         positions: &[liquidator::Position],
         symbol: &[u8; 16],
+        mode: Option<lightning_model::MarginKind>,
         adl: bool,
     ) -> bool {
         match self {
             Self::Standalone => true,
-            Self::Shared(view) => view.load().risk.allows(positions, symbol, adl),
-            Self::Local(table) => table.risk.allows(positions, symbol, adl),
+            Self::Shared(view) => view.load().risk.allows_mode(positions, symbol, mode, adl),
+            Self::Local(table) => table.risk.allows_mode(positions, symbol, mode, adl),
         }
     }
 

@@ -28,26 +28,28 @@ fn snapshot(
     drop(acct);
     let mut positions = Vec::new();
     for &(symbol, notional_scale) in symbols {
-        let Some(p) = engine.positions.get(&engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(&symbol))).map(|p| p.clone()) else { continue };
-        let mark_ticks = match max_age {
-            Some(max_age) => engine.liquidation_mark_ticks(lightning_transport::wire::instruments::id_of(&symbol), max_age),
-            None => engine.last_posted_mark_ticks(lightning_transport::wire::instruments::id_of(&symbol)),
-        };
-        let mode = if engine.is_isolated(user_id, lightning_transport::wire::instruments::id_of(&symbol)) {
-            MarginMode::Isolated { collateral_atoms: p.initial_margin }
-        } else {
-            MarginMode::Cross
-        };
-        positions.push(Position { symbol, mode, side: p.side,
-            qty_lots: p.qty_lots, entry_ticks: p.entry_price_ticks, cost_atoms: Some(p.cost_atoms),
-            initial_margin_atoms: Some(p.initial_margin), notional_scale,
-            mark_ticks, maintenance_atoms: p.maintenance_margin,
-            liquidation_remainder: p.liquidation_remainder,
-            bankruptcy_ticks: (adl_inputs && p.bankruptcy_price_ticks > 0).then_some(p.bankruptcy_price_ticks) });
+        let instrument = lightning_transport::wire::instruments::id_of(&symbol);
+        for kind in lightning_model::MarginKind::ALL {
+            let Some(p) = engine.positions.get(&(user_id, instrument, kind)).map(|p| p.clone()) else { continue };
+            let mark_ticks = match max_age {
+                Some(max_age) => engine.liquidation_mark_ticks(instrument, max_age),
+                None => engine.last_posted_mark_ticks(instrument),
+            };
+            let mode = MarginMode::from_kind(kind, p.initial_margin);
+            positions.push(Position { symbol, mode, side: p.side,
+                qty_lots: p.qty_lots, entry_ticks: p.entry_price_ticks, cost_atoms: Some(p.cost_atoms),
+                initial_margin_atoms: Some(p.initial_margin), notional_scale,
+                mark_ticks, maintenance_atoms: p.maintenance_margin,
+                liquidation_remainder: p.liquidation_remainder,
+                bankruptcy_ticks: (adl_inputs && p.bankruptcy_price_ticks > 0).then_some(p.bankruptcy_price_ticks) });
+        }
     }
     // A zero-margin position can be missing without changing the margin total.
     let complete_for_adl = adl_inputs && engine.symbol_position_index.iter().all(|holders|
-        !holders.contains(&(user_id, engine.legacy_key(user_id, *holders.key()).2)) || positions.iter().any(|position| lightning_transport::wire::instruments::id_of(&position.symbol) == *holders.key()));
+        lightning_model::MarginKind::ALL.into_iter().all(|kind|
+            !holders.contains(&(user_id, kind)) || positions.iter().any(|position|
+                position.mode.kind() == Some(kind) &&
+                lightning_transport::wire::instruments::id_of(&position.symbol) == *holders.key())));
     Some(AccountFrame { owner, owner_epoch, sequence, user_id, trading_account_no: 0,
         account_version, cash_atoms, used_margin_atoms: complete_for_adl.then_some(used_margin), positions })
 }
@@ -189,13 +191,16 @@ impl CommandInput {
         }
         let current = snapshot(engine, &self.symbols, self.shard, self.owner_epoch, cmd.sequence,
             cmd.user_id, None, false)?;
-        if !self.policy.allows_liquidation(&current.positions, &cmd.symbol, false) {
+        if !self.policy.allows_liquidation(&current.positions, &cmd.symbol, Some(cmd.mode), false) {
             return None;
         }
         let account_version = if after_cancel { current.account_version } else { cmd.account_version };
         let qty_lots = LiquidationCommand { account_version, ..*cmd }
             .rechecked_lots(&current, self.decision_epoch)?;
-        let position = engine.positions.get(&engine.legacy_key(cmd.user_id, lightning_transport::wire::instruments::id_of(&cmd.symbol)))?;
+        let instrument = lightning_transport::wire::instruments::id_of(&cmd.symbol);
+        // Until IOC order metadata carries the mode, never route to a different leg.
+        if engine.legacy_key(cmd.user_id, instrument).2 != cmd.mode { return None; }
+        let position = engine.positions.get(&(cmd.user_id, instrument, cmd.mode))?;
         Some(lightning_domain::risk::LiquidationEvent { user_id: cmd.user_id, instrument_id: lightning_transport::wire::instruments::id_of(&cmd.symbol),
             side: position.side, qty_lots, liq_price_ticks: position.liquidation_price_ticks })
     }
@@ -219,10 +224,10 @@ impl CommandInput {
     }
 }
 
-type PositionKey = (i64, u16, [u8; 16]);
+type PositionKey = (i64, u16, [u8; 16], lightning_model::MarginKind);
 
 pub(super) enum LiquidationSequences {
-    Legacy { sequence: u64, symbols: HashSet<[u8; 16]> },
+    Legacy { sequence: u64, symbols: HashSet<([u8; 16], lightning_model::MarginKind)> },
     Batch(HashMap<PositionKey, u64>),
 }
 
@@ -236,13 +241,13 @@ impl LiquidationSequences {
     }
 
     fn key(command: LiquidationCommand) -> PositionKey {
-        (command.user_id, command.trading_account_no, command.symbol)
+        (command.user_id, command.trading_account_no, command.symbol, command.mode)
     }
 
     pub(super) fn accept(&self, command: LiquidationCommand) -> bool {
         match self {
             Self::Legacy { sequence, symbols } => command.sequence > *sequence
-                || (command.sequence == *sequence && !symbols.contains(&command.symbol)),
+                || (command.sequence == *sequence && !symbols.contains(&(command.symbol, command.mode))),
             Self::Batch(submitted) => command.sequence == 0 || submitted.get(&Self::key(command))
                 .is_none_or(|&sequence| command.sequence > sequence),
         }
@@ -257,7 +262,7 @@ impl LiquidationSequences {
                     symbols.clear();
                 }
                 if command.sequence == *sequence {
-                    symbols.insert(command.symbol);
+                    symbols.insert((command.symbol, command.mode));
                 }
             }
             Self::Batch(submitted) => {
@@ -402,7 +407,7 @@ impl AdlOwnerCase {
             true) else {
             return AdlCheck::Abort;
         };
-        if !policy.allows_liquidation(&account.positions, &symbol, true) {
+        if !policy.allows_liquidation(&account.positions, &symbol, None, true) {
             return AdlCheck::Abort;
         }
         if self.version.parse::<u64>() != Ok(account.account_version) {
@@ -430,7 +435,7 @@ impl AdlOwnerCase {
         }
         let settle_ticks = if self.bankrupt {
             let still_bankrupt = decisions.iter().any(|d| matches!(d,
-                Decision::Liquidate { symbol: breached, status: RiskStatus::Bankruptcy } if *breached == symbol));
+                Decision::Liquidate { symbol: breached, status: RiskStatus::Bankruptcy, .. } if *breached == symbol));
             let remainder_matches = position.liquidation_remainder.is_some_and(|r|
                 Ok(r.order_id) == self.ioc_order_id.parse::<u64>() && r.qty_lots >= self.qty_lots);
             if !still_bankrupt || !remainder_matches {
@@ -795,6 +800,7 @@ mod tests {
         engine.force_mark_price_for_test(lightning_transport::wire::instruments::ensure(&symbol), 70);
         engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 70, rules.notional_scale);
         let command = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 1, owner_epoch: 3, liquidator_epoch: 4, sequence: 0, user_id: user,
             trading_account_no: 0, account_version: engine.account_snapshot(user).unwrap().version,
             symbol, side: lightning_domain::risk::PositionSide::Long, qty_lots: 2,
@@ -911,6 +917,7 @@ mod tests {
     #[test]
     fn legacy_sequence_stays_eligible_until_the_ioc_is_queued() {
         let command = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 1, owner_epoch: 2, liquidator_epoch: 3, sequence: 102,
             user_id: 5, trading_account_no: 0, account_version: 4, symbol: [1; 16],
             side: lightning_domain::risk::PositionSide::Long, qty_lots: 7,
@@ -943,6 +950,7 @@ mod tests {
     fn a_full_input_stops_at_the_maintenance_deadline_and_then_resumes_in_order() {
         let input = test_input(pack_str("BTC_USDT"));
         let first = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 1, owner_epoch: 3, liquidator_epoch: 4, sequence: 11,
             user_id: 7, trading_account_no: 0, account_version: 2, symbol: input.symbols[0].0,
             side: lightning_domain::risk::PositionSide::Long, qty_lots: 1,
@@ -1010,6 +1018,7 @@ mod tests {
         use lightning_domain::risk::PositionSide;
         use liquidator::command::LiquidationCommand;
         let first = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 1, owner_epoch: 2, liquidator_epoch: 3, sequence: 102,
             user_id: 5, trading_account_no: 0, account_version: 4, symbol: [1; 16],
             side: PositionSide::Long, qty_lots: 7,
@@ -1019,6 +1028,10 @@ mod tests {
         assert!(seen.accept(first));
         assert!(seen.accept(first), "a failed recheck or enqueue leaves the position eligible");
         seen.record_submitted(first);
+        let isolated = LiquidationCommand { mode: lightning_model::MarginKind::Isolated, ..first };
+        assert!(seen.accept(isolated));
+        seen.record_submitted(isolated);
+        assert!(!seen.accept(isolated));
         assert!(seen.accept(second), "another user on the same contract has its own sequence");
         seen.record_submitted(second);
         assert!(!seen.accept(second));

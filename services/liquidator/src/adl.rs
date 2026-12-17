@@ -237,8 +237,8 @@ pub(crate) fn propose(
         for user_id in &index.sources {
             let Some(account) = accounts.get(user_id) else { continue };
             for decision in assess(account.cash_atoms, &account.positions) {
-                let Decision::Liquidate { symbol, status: RiskStatus::Bankruptcy } = decision else { continue };
-                let Some(position) = account.positions.iter().find(|p| p.symbol == symbol) else { continue };
+                let Decision::Liquidate { symbol, mode, status: RiskStatus::Bankruptcy } = decision else { continue };
+                let Some(position) = account.positions.iter().find(|p| p.symbol == symbol && p.mode.kind() == Some(mode)) else { continue };
                 let Some(remainder) = position.liquidation_remainder.filter(|_| position.cost_atoms.is_some()) else { continue };
                 let price = if require_settlement {
                     let Some(price) = adl_settlement_price_ticks(account, position) else { continue };

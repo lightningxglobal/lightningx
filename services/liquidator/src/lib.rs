@@ -9,14 +9,14 @@ pub enum MarginMode {
 }
 
 impl MarginMode {
-    fn from_kind(kind: MarginKind, collateral_atoms: i64) -> Self {
+    pub fn from_kind(kind: MarginKind, collateral_atoms: i64) -> Self {
         match kind {
             MarginKind::Cross => Self::Cross,
             MarginKind::Isolated => Self::Isolated { collateral_atoms },
         }
     }
 
-    fn kind(self) -> Option<MarginKind> {
+    pub fn kind(self) -> Option<MarginKind> {
         match self {
             Self::Cross => Some(MarginKind::Cross),
             Self::Isolated { .. } => Some(MarginKind::Isolated),
@@ -58,7 +58,7 @@ impl Position {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
-    Liquidate { symbol: [u8; 16], status: RiskStatus },
+    Liquidate { symbol: [u8; 16], mode: MarginKind, status: RiskStatus },
     MissingMark { symbol: [u8; 16] },
     UnsupportedPortfolio { symbol: [u8; 16] },
 }
@@ -92,7 +92,7 @@ pub fn assess(cash_atoms: i64, positions: &[Position]) -> Vec<Decision> {
                 // Reserved cash remains unavailable to cross even with a stale mark.
                 let status = account.add_isolated(collateral_atoms, pnl.unwrap_or(0), p.maintenance_atoms);
                 if pnl.is_some() && needs_liquidation(status) {
-                    decisions.push(Decision::Liquidate { symbol: p.symbol, status });
+                    decisions.push(Decision::Liquidate { symbol: p.symbol, mode: MarginKind::Isolated, status });
                 }
             }
             MarginMode::Portfolio => unreachable!("portfolio group handled above"),
@@ -101,7 +101,7 @@ pub fn assess(cash_atoms: i64, positions: &[Position]) -> Vec<Decision> {
     let status = account.cross_status();
     if cross_ready && needs_liquidation(status) {
         decisions.extend(positions.iter().filter(|p| p.mode == MarginMode::Cross)
-            .map(|p| Decision::Liquidate { symbol: p.symbol, status }));
+            .map(|p| Decision::Liquidate { symbol: p.symbol, mode: MarginKind::Cross, status }));
     }
     decisions
 }
@@ -129,7 +129,7 @@ mod tests {
         position.cost_atoms = Some(201);
         position.maintenance_atoms = 0;
         assert_eq!(assess(1, &[position]), vec![Decision::Liquidate {
-            symbol: [1; 16],
+            mode: MarginKind::Cross, symbol: [1; 16],
             status: RiskStatus::Bankruptcy,
         }]);
     }
@@ -141,7 +141,7 @@ mod tests {
             position(2, MarginMode::Cross, Some(150)),
         ];
         let result = assess(1_000, &positions);
-        assert_eq!(result, vec![Decision::Liquidate { symbol: [1; 16], status: RiskStatus::LiquidationPending }]);
+        assert_eq!(result, vec![Decision::Liquidate { mode: MarginKind::Isolated, symbol: [1; 16], status: RiskStatus::LiquidationPending }]);
         assert_eq!(assess(0, &[position(3, MarginMode::Portfolio, Some(1))]), vec![Decision::UnsupportedPortfolio { symbol: [3; 16] }]);
     }
 
@@ -151,8 +151,8 @@ mod tests {
         short.side = PositionSide::Short;
         let positions = [position(1, MarginMode::Cross, Some(90)), short];
         assert_eq!(assess(35, &positions), vec![
-            Decision::Liquidate { symbol: [1; 16], status: RiskStatus::LiquidationPending },
-            Decision::Liquidate { symbol: [2; 16], status: RiskStatus::LiquidationPending },
+            Decision::Liquidate { mode: MarginKind::Cross, symbol: [1; 16], status: RiskStatus::LiquidationPending },
+            Decision::Liquidate { mode: MarginKind::Cross, symbol: [2; 16], status: RiskStatus::LiquidationPending },
         ]);
         assert!(assess(36, &positions).is_empty());
     }
@@ -166,7 +166,7 @@ mod tests {
             ];
             assert_eq!(assess(10, &positions), vec![
                 Decision::MissingMark { symbol: [1; 16] },
-                Decision::Liquidate { symbol: [2; 16], status: RiskStatus::Bankruptcy },
+                Decision::Liquidate { mode: MarginKind::Isolated, symbol: [2; 16], status: RiskStatus::Bankruptcy },
             ]);
         }
     }
@@ -180,7 +180,7 @@ mod tests {
         ];
         assert_eq!(assess(30, &positions), vec![
             Decision::MissingMark { symbol: [2; 16] },
-            Decision::Liquidate { symbol: [3; 16], status: RiskStatus::Bankruptcy },
+            Decision::Liquidate { mode: MarginKind::Isolated, symbol: [3; 16], status: RiskStatus::Bankruptcy },
         ]);
     }
 }

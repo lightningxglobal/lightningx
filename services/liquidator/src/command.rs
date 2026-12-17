@@ -10,12 +10,13 @@ pub struct LiquidationCommand {
     pub owner: u16,
     pub owner_epoch: u64,
     pub liquidator_epoch: u64,
-    /// Source snapshot sequence. Zero when decoded from a v3 or v4 batch, which omits it.
+    /// Source snapshot sequence. Zero when decoded from a v7 or v8 batch, which omits it.
     pub sequence: u64,
     pub user_id: i64,
     pub trading_account_no: u16,
     pub account_version: u64,
     pub symbol: [u8; 16],
+    pub mode: lightning_model::MarginKind,
     pub side: PositionSide,
     pub qty_lots: i64,
 }
@@ -24,7 +25,8 @@ impl LiquidationCommand {
     pub fn new(frame: &crate::wire::AccountFrame, position: &crate::Position, epoch: u64) -> Self {
         Self { owner: frame.owner, owner_epoch: frame.owner_epoch, liquidator_epoch: epoch,
             sequence: frame.sequence, user_id: frame.user_id, trading_account_no: frame.trading_account_no,
-            account_version: frame.account_version, symbol: position.symbol, side: position.side,
+            account_version: frame.account_version, symbol: position.symbol,
+            mode: position.mode.kind().expect("ordinary liquidation position"), side: position.side,
             qty_lots: position.qty_lots }
     }
 
@@ -37,17 +39,17 @@ impl LiquidationCommand {
             return None;
         }
         let risk = crate::assess(current.cash_atoms, &current.positions);
-        if !risk.iter().any(|d| matches!(d, crate::Decision::Liquidate { symbol, .. } if symbol == &self.symbol)) {
+        if !risk.iter().any(|d| matches!(d, crate::Decision::Liquidate { symbol, mode, .. } if symbol == &self.symbol && *mode == self.mode)) {
             return None;
         }
-        current.positions.iter().find(|p| p.symbol == self.symbol && p.side == self.side)
+        current.positions.iter().find(|p| p.symbol == self.symbol && p.mode.kind() == Some(self.mode) && p.side == self.side)
             .map(|p| self.qty_lots.min(p.qty_lots))
     }
 
     pub fn encode(&self) -> [u8; COMMAND_BYTES] {
         let mut b = [0; COMMAND_BYTES];
-        // SBE fixed block length, template 2, schema 81, version 1.
-        b[..8].copy_from_slice(&[69, 0, 2, 0, 81, 0, 1, 0]);
+        // SBE fixed block length, template 2, schema 81, version 2.
+        b[..8].copy_from_slice(&[69, 0, 2, 0, 81, 0, 2, 0]);
         b[8..10].copy_from_slice(&self.owner.to_le_bytes());
         b[10..18].copy_from_slice(&self.owner_epoch.to_le_bytes());
         b[18..26].copy_from_slice(&self.liquidator_epoch.to_le_bytes());
@@ -73,11 +75,12 @@ impl LiquidationCommand {
             34
         };
         bytes[qty_offset..qty_offset + 8].copy_from_slice(&self.qty_lots.to_le_bytes());
-        bytes[qty_offset + 8] = self.side.to_u8();
+        // Direction in bit 0, margin kind in the remaining bits.
+        bytes[qty_offset + 8] = self.side.to_u8() | ((self.mode as u8) << 1);
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() != COMMAND_BYTES || b[..8] != [69, 0, 2, 0, 81, 0, 1, 0] { return None; }
+        if b.len() != COMMAND_BYTES || b[..8] != [69, 0, 2, 0, 81, 0, 2, 0] { return None; }
         Self::decode_record(
             u16::from_le_bytes(b[8..10].try_into().ok()?),
             u64::from_le_bytes(b[10..18].try_into().ok()?),
@@ -109,7 +112,8 @@ impl LiquidationCommand {
             account_version: u64::from_le_bytes(bytes[10..18].try_into().ok()?),
             symbol,
             qty_lots: i64::from_le_bytes(bytes[qty_offset..qty_offset + 8].try_into().ok()?),
-            side: PositionSide::from_u8(bytes[qty_offset + 8])?,
+            mode: lightning_model::MarginKind::from_code(bytes[qty_offset + 8] >> 1)?,
+            side: PositionSide::from_u8(bytes[qty_offset + 8] & 1)?,
         };
         (cmd.owner_epoch > 0 && cmd.liquidator_epoch > 0 && cmd.user_id > 0 && cmd.qty_lots > 0).then_some(cmd)
     }
@@ -117,7 +121,7 @@ impl LiquidationCommand {
 
 pub const MAX_BATCH_RECORDS: usize = 128;
 const RECORD_BYTES: usize = 51;
-const COMPACT_V2_RECORD_BYTES: usize = 37;
+const COMPACT_V6_RECORD_BYTES: usize = 37;
 const COMPACT_RECORD_BYTES: usize = 29;
 const BATCH_HEADER_BYTES: usize = 30;
 pub const MAX_BATCH_BYTES: usize = BATCH_HEADER_BYTES + MAX_BATCH_RECORDS * RECORD_BYTES;
@@ -135,7 +139,7 @@ pub fn batch_capacity_using(message_bytes: usize, compact: bool) -> usize {
     (message_bytes.saturating_sub(BATCH_HEADER_BYTES) / record_bytes).min(MAX_BATCH_RECORDS)
 }
 
-/// Catalog v4 shares one approved version across all 29-byte records.
+/// Catalog v8 shares one approved version across all 29-byte records.
 pub fn batch_capacity_for(message_bytes: usize, catalog: Option<&InstrumentCatalog>) -> usize {
     let extra = if catalog.is_some_and(|c| c.trading_version.is_some()) { 8 } else { 0 };
     batch_capacity_using(message_bytes.saturating_sub(extra), catalog.is_some())
@@ -184,10 +188,10 @@ pub fn encode_batch_using(
     let (version, record_bytes, group) = match catalog {
         Some(c) if c.trading_version.is_some() => {
             bytes[26..34].copy_from_slice(&c.trading_version?.to_le_bytes());
-            (4, COMPACT_RECORD_BYTES, 34)
+            (8, COMPACT_RECORD_BYTES, 34)
         }
-        Some(_) => (3, COMPACT_RECORD_BYTES, 26),
-        None => (1, RECORD_BYTES, 26),
+        Some(_) => (7, COMPACT_RECORD_BYTES, 26),
+        None => (5, RECORD_BYTES, 26),
     };
     bytes[..8].copy_from_slice(&[group - 8, 0, 5, 0, 81, 0, version, 0]);
     let group = usize::from(group);
@@ -232,10 +236,10 @@ impl LiquidationBatch {
         }
         let approved = catalog.and_then(|c| c.trading_version);
         let (record_bytes, catalog, has_sequence, group) = match (bytes[6], approved) {
-            (1, None) => (RECORD_BYTES, None, true, 26),
-            (2, None) => (COMPACT_V2_RECORD_BYTES, Some(catalog?), true, 26),
-            (3, None) => (COMPACT_RECORD_BYTES, Some(catalog?), false, 26),
-            (4, Some(expected)) if bytes.get(26..34)? == expected.to_le_bytes() =>
+            (5, None) => (RECORD_BYTES, None, true, 26),
+            (6, None) => (COMPACT_V6_RECORD_BYTES, Some(catalog?), true, 26),
+            (7, None) => (COMPACT_RECORD_BYTES, Some(catalog?), false, 26),
+            (8, Some(expected)) if bytes.get(26..34)? == expected.to_le_bytes() =>
                 (COMPACT_RECORD_BYTES, Some(catalog?), false, 34),
             _ => return None,
         };
@@ -283,11 +287,13 @@ mod tests {
     #[test]
     fn batches_preserve_order_and_reject_mixed_owners_or_epochs() {
         let first = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
             user_id: 7, trading_account_no: 0, account_version: 82,
             symbol: [2; 16], side: PositionSide::Long, qty_lots: 8,
         };
-        let second = LiquidationCommand { user_id: 9, sequence: 10, side: PositionSide::Short, ..first };
+        let second = LiquidationCommand {
+            mode: lightning_model::MarginKind::Isolated, user_id: 9, sequence: 10, side: PositionSide::Short, ..first };
         let mut bytes = [0; MAX_BATCH_BYTES];
         assert!(encode_batch(&[], &mut bytes).is_none());
         assert!(encode_batch(&[first, LiquidationCommand { owner: 0, ..second }], &mut bytes).is_none());
@@ -298,6 +304,9 @@ mod tests {
         assert_eq!(batch.owner, 1);
         assert_eq!(batch.commands().collect::<Vec<_>>(), [first, second]);
         assert!(LiquidationBatch::decode(&bytes[..size - 1]).is_none());
+        bytes[6] = 1;
+        assert!(LiquidationBatch::decode(&bytes[..size]).is_none());
+        bytes[6] = 5;
         bytes[size - 1] = 255;
         assert!(LiquidationBatch::decode(&bytes[..size]).is_none());
     }
@@ -308,6 +317,7 @@ mod tests {
         use lightning_transport::wire::persist_event::pack_str;
         let catalog = InstrumentCatalog::from_entries([(40_000, "ETH_USDT"), (65_535, "BTC_USDT")]).unwrap();
         let command = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
             user_id: 7, trading_account_no: 0, account_version: 82,
             symbol: pack_str("BTC_USDT"), side: PositionSide::Long, qty_lots: 8,
@@ -316,7 +326,7 @@ mod tests {
         let mut bytes = [0; MAX_BATCH_BYTES];
         let size = encode_batch_using(&commands, &mut bytes, Some(&catalog)).unwrap().bytes;
         assert_eq!(size, 3_742);
-        assert_eq!(bytes[6], 3);
+        assert_eq!(bytes[6], 7);
         assert_eq!(batch_capacity_using(size, true), 128);
         assert_eq!(batch_capacity_using(size - 1, true), 127);
         assert_eq!(&bytes[48..50], &65_535u16.to_le_bytes());
@@ -339,6 +349,7 @@ mod tests {
         let mut sender = InstrumentCatalog::from_entries([(65_535, "BTC_USDT")]).unwrap();
         let mut receiver = InstrumentCatalog::from_entries([(65_535, "BTC_USDT")]).unwrap();
         let command = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 0, owner_epoch: 2, liquidator_epoch: 4, sequence: 9,
             user_id: 7, trading_account_no: 1, account_version: 82,
             symbol: lightning_transport::wire::persist_event::pack_str("BTC_USDT"),
@@ -371,6 +382,7 @@ mod tests {
         let btc_only = InstrumentCatalog::from_entries([(101, "BTC_USDT")]).unwrap();
         let full = InstrumentCatalog::from_entries([(101, "BTC_USDT"), (203, "ETH_USDT")]).unwrap();
         let first = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
             user_id: 7, trading_account_no: 0, account_version: 82, symbol: pack_str("BTC_USDT"),
             side: PositionSide::Long, qty_lots: 8,
@@ -390,16 +402,17 @@ mod tests {
     }
 
     #[test]
-    fn compact_v2_receivers_still_decode_the_source_sequence() {
+    fn compact_v6_receivers_decode_the_source_sequence() {
         use lightning_transport::wire::persist_event::pack_str;
         let catalog = InstrumentCatalog::from_entries([(101, "BTC_USDT")]).unwrap();
         let command = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
             user_id: 7, trading_account_no: 0, account_version: 82, symbol: pack_str("BTC_USDT"),
             side: PositionSide::Long, qty_lots: 8,
         };
         let mut legacy = [0; 67];
-        legacy[..8].copy_from_slice(&[18, 0, 5, 0, 81, 0, 2, 0]);
+        legacy[..8].copy_from_slice(&[18, 0, 5, 0, 81, 0, 6, 0]);
         legacy[8..26].copy_from_slice(&command.encode()[8..26]);
         legacy[26..30].copy_from_slice(&[37, 0, 1, 0]);
         legacy[30..56].copy_from_slice(&command.encode()[26..52]);
@@ -414,6 +427,7 @@ mod tests {
     #[test]
     fn liquidation_batches_accept_64_and_128_records() {
         let first = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross,
             owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
             user_id: 7, trading_account_no: 0, account_version: 82,
             symbol: [2; 16], side: PositionSide::Long, qty_lots: 8,
@@ -436,13 +450,21 @@ mod tests {
 
     #[test]
     fn command_roundtrip_preserves_owner_fence_and_max_position() {
-        let cmd = LiquidationCommand { owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
+        let cmd = LiquidationCommand {
+            mode: lightning_model::MarginKind::Cross, owner: 1, owner_epoch: 55, liquidator_epoch: 6, sequence: 9,
             user_id: 7, trading_account_no: 0, account_version: 82, symbol: [2;16],
             side: PositionSide::Long, qty_lots: 8 };
         let bytes = cmd.encode();
         assert_eq!(LiquidationCommand::decode(&bytes), Some(cmd));
         for i in 0..bytes.len() { assert!(LiquidationCommand::decode(&bytes[..i]).is_none()); }
         let mut bad = bytes;
+        bad[6] = 1;
+        assert!(LiquidationCommand::decode(&bad).is_none());
+        bad = bytes;
+        for code in [0, 1, 6, 7, 255] {
+            *bad.last_mut().unwrap() = code;
+            assert!(LiquidationCommand::decode(&bad).is_none());
+        }
         *bad.last_mut().unwrap() = 44;
         assert!(LiquidationCommand::decode(&bad).is_none());
     }
@@ -459,6 +481,14 @@ mod tests {
         let cmd = LiquidationCommand::new(&frame, &frame.positions[0], 6);
         assert_eq!(cmd.rechecked_lots(&frame, 6), Some(8));
         assert_eq!(cmd.rechecked_lots(&frame, 7), None);
+        let iso = LiquidationCommand { mode: lightning_model::MarginKind::Isolated, ..cmd };
+        assert_eq!(iso.rechecked_lots(&frame, 6), None);
+        frame.positions.push(Position { mode: MarginMode::Isolated { collateral_atoms: 100 }, ..frame.positions[0] });
+        frame.cash_atoms += 100;
+        assert_eq!(iso.rechecked_lots(&frame, 6), None);
+        assert_eq!(cmd.rechecked_lots(&frame, 6), Some(8));
+        frame.positions.pop();
+        frame.cash_atoms -= 100;
         frame.cash_atoms += 100;
         assert_eq!(cmd.rechecked_lots(&frame, 6), None);
         frame.cash_atoms -= 100;

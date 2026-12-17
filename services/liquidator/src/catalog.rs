@@ -100,6 +100,11 @@ impl RiskPolicy {
     }
 
     pub fn allows(&self, positions: &[crate::Position], symbol: &[u8; 16], adl: bool) -> bool {
+        self.allows_mode(positions, symbol, None, adl)
+    }
+
+    pub fn allows_mode(&self, positions: &[crate::Position], symbol: &[u8; 16],
+        mode: Option<lightning_model::MarginKind>, adl: bool) -> bool {
         let Some(enabled) = self.eligible.get(symbol) else {
             return false;
         };
@@ -108,7 +113,7 @@ impl RiskPolicy {
         }
         match positions
             .iter()
-            .find(|p| &p.symbol == symbol)
+            .find(|p| &p.symbol == symbol && mode.is_none_or(|kind| p.mode.kind() == Some(kind)))
             .map(|p| p.mode)
         {
             Some(crate::MarginMode::Isolated { .. }) => true,

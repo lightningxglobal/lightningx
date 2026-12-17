@@ -1,0 +1,70 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>危险操作对话框（原型）</title><link rel="stylesheet" href="proto.css">
+<style>
+.scrim { position: fixed; inset: 0; background: var(--scrim); display: grid; place-items: center; z-index: 50; padding: 16px; }
+.dlg { width: 680px; max-height: calc(100vh - 32px); overflow: auto; background: var(--surface); border-radius: 18px; border: 1px solid var(--border); box-shadow: 0 24px 64px rgb(0 0 0 / 35%); }
+.dh { display: flex; gap: 16px; padding: 24px 32px 4px; align-items: flex-start; }
+.dh .ic { width: 44px; height: 44px; border-radius: 12px; background: var(--bad-bg); color: var(--bad); display: grid; place-items: center; flex: none; }
+.dh .ic svg { width: 24px; height: 24px; }
+.dh h2 { margin: 0; font-size: 20px; line-height: 28px; font-weight: var(--fw-semibold); }
+.dh p { margin: 0; color: var(--text-2); font-size: 14px; }
+.db { padding: 12px 32px 8px; display: flex; flex-direction: column; gap: 10px; }
+.lab { font-size: 12px; font-weight: var(--fw-medium); color: var(--muted); letter-spacing: .03em; margin-bottom: 6px; }
+.tiers { display: grid; gap: 6px; }
+.tier { display: grid; grid-template-columns: 30px 1fr auto; gap: 12px; align-items: center; padding: 6px 14px; border-radius: 12px; border: 1px solid var(--border); font-size: 13px; line-height: 20px; color: var(--text-2); }
+.tier b { color: var(--text); font-size: 14px; display: block; font-weight: var(--fw-semibold); }
+.tier .lv { width: 30px; height: 30px; border-radius: 10px; background: var(--surface-2); display: grid; place-items: center; font-weight: var(--fw-semibold); color: var(--text-2); }
+.tier.cur { border: 2px solid var(--danger); background: var(--bad-bg); padding: 5px 13px; }
+.tier.cur .lv { background: var(--danger); color: var(--on-danger); }
+.tier.cur, .tier.cur b { color: var(--bad); }
+.state { display: grid; grid-template-columns: repeat(3, 1fr); border-radius: 12px; background: var(--surface-2); padding: 10px 16px; }
+.state div small { display: block; font-size: 12px; color: var(--muted); }
+.state div b { font-size: 14px; font-weight: var(--fw-semibold); }
+.form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 16px; }
+.form .full { grid-column: 1 / -1; }
+.fld label { display: block; font-size: 13px; color: var(--text-2); margin-bottom: 6px; }
+.fld label i { color: var(--bad); font-style: normal; }
+.inp { height: 36px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface); padding: 0 12px; display: flex; align-items: center; font-size: 14px; }
+.inp.ph-t { color: var(--muted); }
+.req { font-size: 12px !important; line-height: 18px !important; background: var(--surface-2); border-radius: 12px; padding: 10px 16px; font-size: 13px; line-height: 22px; overflow-wrap: anywhere; }
+.req .m { color: var(--primary); font-weight: var(--fw-semibold); }
+.confirm { border: 1px dashed var(--bad); border-radius: 14px; padding: 12px 16px; background: color-mix(in srgb, var(--bad-bg) 55%, var(--surface)); }
+.confirm p { margin: 0 0 10px; font-size: 14px; }
+.confirm code { font: var(--fw-semibold) 14px var(--font-mono); background: var(--surface); border: 1px solid var(--border-strong); border-radius: 6px; padding: 1px 8px; }
+.confirm .inp { font-family: var(--font-mono); font-size: 16px; letter-spacing: .06em; }
+.confirm small { display: block; margin-top: 8px; color: var(--bad); font-size: 12px; }
+.df { display: flex; gap: 12px; justify-content: flex-end; align-items: center; padding: 12px 32px 14px; position: sticky; bottom: 0; background: var(--surface); border-top: 1px solid var(--border); }
+.df .hint { margin-right: auto; font-size: 12px; color: var(--muted); }
+.btn-d { height: 40px; padding: 0 20px; border-radius: 10px; font-size: 14px; font-weight: var(--fw-semibold); border: 0; background: var(--danger); color: var(--on-danger); opacity: .38; cursor: not-allowed; display: inline-flex; align-items: center; gap: 8px; }
+.btn-c { height: 40px; padding: 0 18px; border-radius: 10px; font-size: 14px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); }
+.bg { filter: none; }
+@media (max-width: 760px) {
+  .scrim { padding: 0; align-items: end; }
+  .dlg { width: 100%; max-height: 94vh; border-radius: 18px 18px 0 0; }
+  .dh, .db, .df { padding-left: 20px; padding-right: 20px; }
+  .state { grid-template-columns: 1fr 1fr; row-gap: 10px; }
+  .form { grid-template-columns: 1fr; }
+  .df { flex-wrap: wrap; } .df .hint { width: 100%; margin: 0 0 4px; }
+  .df .btn-c, .df .btn-d { flex: 1; justify-content: center; }
+}
+</style></head>
+<body data-active="交易控制" data-crumb="交易与合约">
+<div class="shell"><aside class="side" id="side"></aside><div><header class="top" id="top"></header>
+<main class="main"><div class="ph"><div><h1>交易控制</h1><p>暂停、恢复与只许平仓</p></div></div>
+<div class="kpis"><div class="card kpi"><div class="lab">平台状态</div><div class="big">运行中</div></div><div class="card kpi"><div class="lab">已停合约</div><div class="big">0</div></div><div class="card kpi"><div class="lab">只许平仓</div><div class="big">0</div></div><div class="card kpi"><div class="lab">待办意图</div><div class="big">2</div></div></div></main></div></div>
+
+<div class="scrim"><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="t">
+  <div class="dh"><div class="ic" data-i="alert"></div><div><h2 id="t">暂停全平台新委托</h2><p>这是平台级的紧急操作，提交后所有风控组将开始停止受理。请确认后再继续。</p></div></div>
+  <div class="db">
+    <div><div class="lab">影响范围（本次操作为最重一级）</div><div class="tiers">
+      <div class="tier"><span class="lv">1</span><div><b>只许平仓</b>仅拒绝开仓与加仓，减仓与平仓照常撮合。</div><span class="pill p-flat">不是本次</span></div>
+      <div class="tier"><span class="lv">2</span><div><b>合约级暂停</b>指定合约的新委托被拒绝，其他合约不受影响。</div><span class="pill p-flat">不是本次</span></div>
+      <div class="tier cur"><span class="lv">3</span><div><b>平台级暂停（本次）</b>所有合约的新委托都不通过，用户任何指令被拒绝，直到有人恢复。</div><span class="pill p-bad">▲ 本次</span></div></div></div>
+    <div><div class="lab">当前状态</div><div class="state"><div><small>平台状态</small><b>未停止</b></div><div><small>风控组</small><b>2 / 2 就绪</b></div><div><small>读取于</small><b class="mono">15:29:37</b></div></div></div>
+    <div class="form"><div class="fld"><label>目标组</label><div class="inp">全部风控组 ▾</div></div><div class="fld"><label>引用 <i>*</i></label><div class="inp mono">INC-42</div></div>
+      <div class="fld full"><label>原因 <i>*</i></label><div class="inp">交易所对手方异常，先停新委托再核对</div></div></div>
+    <div><div class="lab">将发送的请求</div><div class="req mono"><span class="m">POST</span> /admin/v1/trading/halt<br>{ "scope": "all", "groups": "all", "ref": "INC-42", "reason": "交易所对手方异常，先停新委托再核对" }</div></div>
+    <div class="confirm"><p>请键入 <code>HALT-ALL</code> 以确认这是你要做的操作。</p><div class="inp ph-t">HALT-ALL</div><small>尚未输入，提交按钮不可用</small></div>
+  </div>
+  <div class="df"><span class="hint">审计：此操作会被记录</span><button class="btn-c">取消</button><button class="btn-d" disabled><span data-i="pause"></span>暂停全平台新委托</button></div>
+</div></div>
+<script src="shell.js"></script></body></html>

@@ -1,0 +1,267 @@
+/* 设计令牌（docs/specs/admin-web.md §3.1–3.2）。色值只在这里定义，组件只许用语义变量。
+   scripts/check-contrast.mjs 会解析本文件逐对验算对比度；深色值必须同时写在
+   @media 块与 [data-theme="dark"] 块里，两处必须一致（脚本也会核对）。 */
+
+:root {
+  color-scheme: light;
+
+  /* 颜色（浅色） */
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #eef1f6;
+  --border: #d9dee7;
+  --border-strong: #7f8a9e;
+  --text: #111827;
+  --text-2: #4b5563;
+  --muted: #5b6577;
+  --primary: #3730a3;
+  --on-primary: #ffffff;
+  --ok: #166534;
+  --ok-bg: #dcfce7;
+  --bad: #991b1b;
+  --bad-bg: #fee2e2;
+  --warn: #92400e;
+  --warn-bg: #fef3c7;
+  --idle: #475569;
+  --idle-bg: #f1f5f9;
+  --danger: #b91c1c;
+  --on-danger: #ffffff;
+  --scrim: rgb(0 0 0 / 50%); /* 对话框与抽屉的遮罩，与主题无关 */
+
+  /* 步骤 4b 采纳的原型令牌 */
+  --soft: #e9e8f9; /* 侧栏选中态底色 */
+  --soft-text: #3730a3;
+  --late-edge: #dc2626; /* 迟到行左侧红条 */
+  --hero-from: #ffffff; /* 关键指标主卡渐变两端：文字对两端各验一次 */
+  --hero-to: #f1f0fb;
+  --hero: linear-gradient(135deg, var(--hero-from) 0%, var(--hero-to) 100%);
+  --hairline: rgb(17 24 39 / 7%);
+  --avatar-bg: #3730a3;
+  --avatar-fg: #ffffff;
+  --card-shadow: 0 1px 2px rgb(17 24 39 / 5%), 0 8px 24px rgb(17 24 39 / 5%);
+  --shadow-pop: 0 12px 32px rgb(17 24 39 / 18%); /* 头像菜单、对话框、抽屉 */
+
+  /* 阴影：仅浅色用，深色用描边 */
+  --shadow-1: 0 1px 2px rgb(17 24 39 / 8%);
+  --shadow-2: 0 4px 16px rgb(17 24 39 / 12%);
+
+  /* 字体 */
+  --font-sans: -apple-system, blinkmacsystemfont, "PingFang SC", "Microsoft YaHei", inter, system-ui, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", menlo, consolas, "Liberation Mono", monospace;
+
+  /* 字号／行高阶梯 */
+  --fs-caption: 12px;
+  --lh-caption: 16px;
+  --fs-table: 13px;
+  --lh-table: 20px;
+  --fs-body: 14px;
+  --lh-body: 22px;
+  --fs-h3: 16px;
+  --lh-h3: 24px;
+  --fs-h2: 20px;
+  --lh-h2: 28px;
+  --fs-metric: 28px;
+  --lh-metric: 36px;
+  --fs-page: 28px; /* 页标题 */
+  --lh-page: 36px;
+  --fs-hero: 40px;
+  --lh-hero: 48px;
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+
+  /* 间距（4px 刻度） */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+
+  /* 版面：页边距与卡片间距（窄屏在文件末尾的断点里收紧） */
+  --page-gutter: var(--sp-10);
+  --card-gap: var(--sp-5);
+  --page-max: 1360px;
+  --sidebar-width: 248px;
+
+  /* 形状 */
+  --radius-card: 12px;
+  --radius-lg: 14px;
+  --radius-control: 8px;
+  --radius-pill: 999px;
+
+  /* 对话框／抽屉／横幅（步骤 8 用，这里先备好） */
+  --dialog-width: 520px;
+  --drawer-width: 440px;
+  --dialog-pad: var(--sp-5);
+  --banner-pad-y: 14px;
+  --banner-pad-x: var(--sp-5);
+
+  /* 动效 */
+  --dur-fast: 120ms;
+  --dur-base: 160ms;
+  --dur-slow: 200ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* 焦点环：2px 主色外描边 */
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0b0f17;
+    --surface: #131a26;
+    --surface-2: #1b2433;
+    --border: #263146;
+    --border-strong: #66758f;
+    --text: #e6eaf2;
+    --text-2: #a3aec2;
+    --muted: #8b97ad;
+    --primary: #a5b4fc;
+    --on-primary: #0b0f17;
+    --ok: #86efac;
+    --ok-bg: #10301d;
+    --bad: #fca5a5;
+    --bad-bg: #3a1515;
+    --warn: #fcd34d;
+    --warn-bg: #3a2a0a;
+    --idle: #a3aec2;
+    --idle-bg: #1b2433;
+    --danger: #dc2626;
+    --on-danger: #ffffff;
+    --shadow-1: none;
+    --shadow-2: none;
+
+    --soft: #232d4a;
+    --soft-text: #c7d2fe;
+    --late-edge: #f87171;
+    --hero-from: #131a26;
+    --hero-to: #19213a;
+    --hero: linear-gradient(135deg, var(--hero-from) 0%, var(--hero-to) 100%);
+    --hairline: #263146;
+    --avatar-bg: #a5b4fc;
+    --avatar-fg: #0b0f17;
+    --card-shadow: none;
+    --shadow-pop: 0 12px 32px rgb(0 0 0 / 50%);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0f17;
+  --surface: #131a26;
+  --surface-2: #1b2433;
+  --border: #263146;
+  --border-strong: #66758f;
+  --text: #e6eaf2;
+  --text-2: #a3aec2;
+  --muted: #8b97ad;
+  --primary: #a5b4fc;
+  --on-primary: #0b0f17;
+  --ok: #86efac;
+  --ok-bg: #10301d;
+  --bad: #fca5a5;
+  --bad-bg: #3a1515;
+  --warn: #fcd34d;
+  --warn-bg: #3a2a0a;
+  --idle: #a3aec2;
+  --idle-bg: #1b2433;
+  --danger: #dc2626;
+  --on-danger: #ffffff;
+  --shadow-1: none;
+  --shadow-2: none;
+  --soft: #232d4a;
+  --soft-text: #c7d2fe;
+  --late-edge: #f87171;
+  --hero-from: #131a26;
+  --hero-to: #19213a;
+  --hero: linear-gradient(135deg, var(--hero-from) 0%, var(--hero-to) 100%);
+  --hairline: #263146;
+  --avatar-bg: #a5b4fc;
+  --avatar-fg: #0b0f17;
+  --card-shadow: none;
+  --shadow-pop: 0 12px 32px rgb(0 0 0 / 50%);
+}
+
+/* 基础重置 */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  font-weight: var(--fw-regular);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: var(--focus-ring-width) solid var(--primary);
+  outline-offset: var(--focus-ring-offset);
+}
+
+/* 工具类 */
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (max-width: 1279px) {
+  :root {
+    --page-gutter: var(--sp-6);
+  }
+}
+
+@media (max-width: 767px) {
+  :root {
+    --page-gutter: var(--sp-4);
+    --card-gap: var(--sp-3);
+  }
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

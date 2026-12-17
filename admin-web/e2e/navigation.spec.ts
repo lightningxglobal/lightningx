@@ -1,0 +1,22 @@
+import { expect, test } from '@playwright/test'
+
+test('搜索许可页面并使用键盘跳转', async ({ page }) => {
+  await page.goto('/login')
+  await page.getByTestId('name-input').locator('input').fill('mock:resumer')
+  await page.getByTestId('password-input').locator('input').fill('demo-password')
+  await page.getByTestId('submit').click()
+  await expect(page.getByTestId('overview-page')).toBeVisible()
+  await page.keyboard.press('Control+k')
+  const field = page.getByRole('dialog').getByRole('combobox')
+  await expect(field).toBeFocused()
+  await field.fill('/trading')
+  await expect(page.getByRole('dialog').getByRole('option')).toHaveCount(1)
+  await field.press('Enter')
+  await expect(page).toHaveURL(/\/trading$/)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByTestId('command-palette-button').click()
+  await field.fill('/roles')
+  await expect(page.getByRole('dialog').getByRole('option')).toHaveCount(0)
+  await field.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+})

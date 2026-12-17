@@ -1,0 +1,60 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>总览（原型）</title><link rel="stylesheet" href="proto.css"></head>
+<body data-active="总览" data-crumb="平台运行">
+<div class="shell"><aside class="side" id="side"></aside>
+<div><header class="top" id="top"></header>
+<main class="main">
+  <div class="ph"><div><h1>总览</h1><p>平台运行状况一览 · 全平台未停止新委托</p></div><div class="sp"></div>
+    <div class="acts" style="display:flex;gap:12px;align-items:center"><span class="live">正常 · 上次成功 15:29:37</span><span class="ghost" data-i="refresh">10 秒</span><span class="ghost" data-i="pause">暂停</span></div></div>
+
+  <div class="alert" role="alert"><span data-i="alert"></span><div><b>1 条意图有迟到结果，需要人工核对</b> &nbsp;<span class="mono">9000000000000000099 · late_applied</span></div><span class="ghost">去核对</span></div>
+
+  <div class="kpis">
+    <div class="card kpi hero"><div class="lab">24 小时成交额 <span class="pill p-flat">按计价币分栏</span></div>
+      <div class="big"><span class="unit">USDT</span>123.4<small>M</small></div>
+      <div class="quote"><span class="q-on"><b>USDT</b> 123.4M</span><span>USDC <b>8.2M</b></span><span>BTC <b>41.7</b></span></div>
+      <svg class="spark" viewBox="0 0 300 36" preserveAspectRatio="none"><polyline fill="none" stroke="var(--primary)" stroke-width="2" stroke-linejoin="round" points="0,28 25,24 50,26 75,18 100,21 125,14 150,17 175,10 200,15 225,8 250,12 275,6 300,9"/></svg></div>
+    <div class="card kpi"><div class="lab">风控组就绪</div><div class="big">2<small>/ 2</small></div><div class="sub"><span class="pill p-ok">● 全部就绪</span></div></div>
+    <div class="card kpi"><div class="lab">待办意图</div><div class="big">2</div><div class="sub">其中 1 条后台仍在重发</div></div>
+    <div class="card kpi bad"><div class="lab"><span data-i="alert"></span>迟到结果</div><div class="big">1</div><div class="sub">✕ 需人工核对，不会自行消失</div></div>
+  </div>
+
+  <section class="sec"><div class="sec-h"><h2>子系统状态</h2><small>行＝子系统，列＝站点；格内为最近一次成功探测时间</small><span class="sp"></span><a style="font-size:13px">查看全部 ›</a></div>
+  <div class="card matrix">
+    <div class="mx-head"><span>子系统</span><span>站 A</span><span>站 B</span></div>
+    <div class="mx-row"><div class="mx-name"><b>前置风控集群</b><small>riskd 集群 · 主 序号 8,812,001</small></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 A</span><span class="pill p-ok">● 健康</span><span class="t mono">15:29:37</span></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 B</span><span class="pill p-ok">● 健康</span><span class="t mono">15:29:36</span></div></div>
+    <div class="mx-row"><div class="mx-name"><b>撮合集群</b><small>matcherd 集群</small></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 A</span><span class="pill p-ok">● 健康</span><span class="t mono">15:29:37</span></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 B</span><span class="pill p-bad">▲ 异常</span><span class="t mono">15:28:51 · 落后 4,210</span></div></div>
+    <div class="mx-row"><div class="mx-name"><b>网关</b><small>交易者入口</small></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 A</span><span class="pill p-warn">◌ 不可达</span><span class="t mono">15:27:02 · 超时</span></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 B</span><span class="pill p-ok">● 健康</span><span class="t mono">15:29:35</span></div></div>
+    <div class="mx-row"><div class="mx-name"><b>公共网关</b><small>公开行情与查询入口</small></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 A</span><span class="pill p-warn">⏱ 过期</span><span class="t mono">15:21:10 · 已 8 分钟无更新</span></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 B</span><span class="pill p-ok">● 健康</span><span class="t mono">15:29:37</span></div></div>
+    <div class="mx-row"><div class="mx-name"><b>行情</b><small>行情分发服务</small></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 A</span><span class="pill p-ok">● 健康</span><span class="t mono">15:29:36</span></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 B</span><span class="pill p-warn">⏱ 过期</span><span class="t mono">15:24:40</span></div></div>
+    <div class="mx-row"><div class="mx-name"><b>中继</b><small>账本出账中继</small></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 A</span><span class="pill p-idle">┄ 未接入</span><span class="t">依赖：中继健康接口，工单评审中</span></div>
+      <div class="mx-cell"><span class="lbl-m muted">站 B</span><span class="pill p-idle">┄ 未接入</span><span class="t">同上</span></div></div>
+  </div></section>
+
+  <section class="sec"><div class="sec-h"><h2>风控组</h2><small>2 组 · 每组独立定序</small></div>
+  <div class="groups">
+    <div class="card grp"><div class="grp-h"><h3>风控组 1</h3><span class="role">主 · 站 A</span><span class="pill p-ok">● 就绪</span></div>
+      <div class="lag"><div class="lag-row"><span>已应用 / 日志末尾</span><span class="mono">落后 0</span></div><div class="bar"><i style="width:100%"></i></div></div>
+      <div class="kv"><div><small>状态</small><b>open</b></div><div><small>受理</small><b>是</b></div><div><small>已应用序号</small><b class="mono">8,812,001</b></div><div><small>日志末尾</small><b class="mono">8,812,001</b></div></div></div>
+    <div class="card grp"><div class="grp-h"><h3>风控组 2</h3><span class="role">主 · 站 A</span><span class="pill p-ok">● 就绪</span></div>
+      <div class="lag"><div class="lag-row"><span>已应用 / 日志末尾</span><span class="mono">落后 0</span></div><div class="bar"><i style="width:100%"></i></div></div>
+      <div class="kv"><div><small>状态</small><b>open</b></div><div><small>受理</small><b>是</b></div><div><small>已应用序号</small><b class="mono">8,811,990</b></div><div><small>日志末尾</small><b class="mono">8,811,990</b></div></div></div>
+  </div></section>
+
+  <section class="sec"><div class="sec-h"><h2>待办意图</h2><small>2 条 · 1 条迟到</small></div>
+  <div class="card tbl-wrap"><table class="tbl"><thead><tr><th>意图</th><th>组</th><th>种类 / 资源</th><th>操作员 / 引用</th><th>状态</th><th class="num">尝试</th><th>最近错误 / 下次重发</th><th>迟到结果</th></tr></thead><tbody>
+    <tr class="late"><td data-l="意图"><span class="mono">9000000000000000099</span><small>登记 11/22 16:40:00</small></td><td data-l="组">1</td><td data-l="种类 / 资源">service_close<small>service</small></td><td data-l="操作员 / 引用">mock-emergency-stopper<small>INC-41</small></td><td data-l="状态"><span class="pill p-ok">✓ applied</span></td><td class="num" data-l="尝试">5</td><td data-l="最近错误 / 下次重发"><span class="muted">—</span></td><td data-l="迟到结果"><span class="late-tag">✕ late_applied</span></td></tr>
+    <tr><td data-l="意图"><span class="mono">9000000000000000101</span><small>登记 11/22 17:00:00</small></td><td data-l="组">2</td><td data-l="种类 / 资源">trading_halt<small>trading:platform</small></td><td data-l="操作员 / 引用">mock-emergency-stopper<small>INC-42</small></td><td data-l="状态"><span class="pill p-warn">◌ pending</span></td><td class="num" data-l="尝试">3</td><td data-l="最近错误 / 下次重发">timeout<small>下次 11/22 17:03:30</small></td><td data-l="迟到结果"><span class="muted">—</span></td></tr>
+  </tbody></table></div></section>
+</main></div></div>
+<script src="shell.js"></script></body></html>

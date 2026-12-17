@@ -1,0 +1,174 @@
+{
+  "permissions": [
+    "service.close",
+    "service.open",
+    "account.status.set",
+    "mark.set",
+    "state.read",
+    "pending.cancel",
+    "trading.halt",
+    "trading.resume",
+    "trading.close_only",
+    "settlement.set",
+    "ledger.adjust",
+    "insurance.fund",
+    "liquidation.retry",
+    "mark.override",
+    "ledger.read",
+    "reconcile.read",
+    "risk.read",
+    "system.account.open",
+    "user.freeze",
+    "account.disposition.set",
+    "user.unfreeze",
+    "ledger.release_restricted",
+    "funds.close",
+    "audit.read",
+    "iam.read",
+    "iam.write",
+    "subsystem.pause",
+    "subsystem.resume",
+    "position.close",
+    "tier.pin",
+    "instrument.register",
+    "instrument.list",
+    "instrument.update",
+    "instrument.delist",
+    "instrument.endpoints",
+    "instrument.bootstrap",
+    "instrument.asset.register"
+  ],
+  "roles": {
+    "emergency-stopper": [
+      "trading.halt",
+      "trading.close_only",
+      "service.close",
+      "subsystem.pause",
+      "state.read",
+      "pending.cancel"
+    ],
+    "resumer": [
+      "trading.resume",
+      "service.open",
+      "subsystem.resume",
+      "state.read",
+      "pending.cancel"
+    ],
+    "adjuster": [
+      "ledger.adjust",
+      "insurance.fund",
+      "state.read",
+      "pending.cancel"
+    ],
+    "account-admin": [
+      "account.status.set",
+      "account.disposition.set",
+      "liquidation.retry",
+      "user.freeze",
+      "user.unfreeze",
+      "state.read",
+      "pending.cancel"
+    ],
+    "restricted-releaser": [
+      "ledger.release_restricted",
+      "state.read",
+      "pending.cancel"
+    ],
+    "funds-closer": [
+      "funds.close",
+      "state.read"
+    ],
+    "position-closer": [
+      "position.close",
+      "state.read",
+      "pending.cancel",
+      "risk.read"
+    ],
+    "tier-pinner": [
+      "tier.pin",
+      "risk.read",
+      "state.read",
+      "pending.cancel"
+    ],
+    "instrument-admin": [
+      "instrument.bootstrap",
+      "instrument.asset.register",
+      "instrument.register",
+      "instrument.list",
+      "instrument.update",
+      "instrument.delist",
+      "instrument.endpoints",
+      "state.read",
+      "pending.cancel"
+    ],
+    "mark-operator": [
+      "mark.set",
+      "state.read",
+      "pending.cancel"
+    ],
+    "settler": [
+      "settlement.set",
+      "state.read",
+      "pending.cancel"
+    ],
+    "mark-overrider": [
+      "mark.override",
+      "state.read"
+    ],
+    "risk-reader": [
+      "risk.read",
+      "state.read"
+    ],
+    "auditor": [
+      "audit.read",
+      "state.read"
+    ],
+    "system-account-operator": [
+      "system.account.open",
+      "state.read"
+    ],
+    "iam-reader": [
+      "iam.read",
+      "state.read"
+    ],
+    "super-admin": [
+      "service.close",
+      "service.open",
+      "account.status.set",
+      "mark.set",
+      "state.read",
+      "pending.cancel",
+      "trading.halt",
+      "trading.resume",
+      "trading.close_only",
+      "settlement.set",
+      "ledger.adjust",
+      "insurance.fund",
+      "liquidation.retry",
+      "mark.override",
+      "ledger.read",
+      "reconcile.read",
+      "risk.read",
+      "system.account.open",
+      "user.freeze",
+      "account.disposition.set",
+      "user.unfreeze",
+      "ledger.release_restricted",
+      "funds.close",
+      "audit.read",
+      "iam.read",
+      "iam.write",
+      "subsystem.pause",
+      "subsystem.resume",
+      "position.close",
+      "tier.pin",
+      "instrument.register",
+      "instrument.list",
+      "instrument.update",
+      "instrument.delist",
+      "instrument.endpoints",
+      "instrument.bootstrap",
+      "instrument.asset.register"
+    ]
+  }
+}

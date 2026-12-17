@@ -1,0 +1,53 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>结果列表（原型）</title><link rel="stylesheet" href="proto.css">
+<style>
+.res { padding: 0; overflow: hidden; }
+.rh { padding: 24px 28px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.rh h2 { margin: 0; font-size: 20px; line-height: 28px; }
+.rh .meta { color: var(--muted); font-size: 13px; }
+.concl { margin: 0 28px 24px; padding: 16px 20px; border-radius: 12px; display: flex; gap: 14px; align-items: flex-start; background: var(--warn-bg); color: var(--warn); }
+.concl b { font-size: 16px; line-height: 24px; display: block; }
+.concl span { font-size: 13px; }
+.concl.late { background: var(--bad-bg); color: var(--bad); }
+.rt { width: 100%; border-collapse: collapse; }
+.rt th { text-align: left; font-size: 12px; font-weight: var(--fw-medium); color: var(--muted); padding: 0 16px; height: 44px; background: var(--surface-2); white-space: nowrap; }
+.rt td { padding: 16px; font-size: 13px; line-height: 20px; border-top: 1px solid var(--proto-hairline); vertical-align: middle; height: 68px; }
+:root[data-theme="dark"] .rt td { border-color: var(--border); }
+.rt th:first-child, .rt td:first-child { padding-left: 28px; } .rt th:last-child, .rt td:last-child { padding-right: 28px; text-align: right; }
+.rt td small { display: block; color: var(--muted); font-size: 12px; line-height: 16px; }
+.rt tr.late td { background: var(--bad-bg); } .rt tr.late td:first-child { box-shadow: inset 4px 0 0 var(--proto-late-edge); }
+.rt tr.late td small { color: var(--bad); }
+.slowc { display: none; }
+body.slow .slowc { display: table-cell; }
+.na { color: var(--muted); }
+.acts2 { display: flex; gap: 12px; padding: 20px 28px; border-top: 1px solid var(--proto-hairline); background: var(--surface-2); align-items: center; flex-wrap: wrap; }
+.acts2 .note { margin-left: auto; font-size: 12px; color: var(--muted); }
+.mini { display: inline-flex; align-items: center; height: 30px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface); font-size: 12px; }
+.slow-note { margin: 0 28px 20px; font-size: 12px; color: var(--muted); }
+@media (max-width: 760px) {
+  .rh, .acts2 { padding-left: 16px; padding-right: 16px; } .concl { margin: 0 16px 16px; } .slow-note { margin: 0 16px 16px; }
+  .rt thead { display: none; } .rt, .rt tbody, .rt tr, .rt td { display: block; width: 100%; }
+  .rt tr { padding: 14px 16px; border-top: 1px solid var(--proto-hairline); }
+  .rt td, .rt td:first-child, .rt td:last-child { padding: 3px 0; border: 0 !important; height: auto; display: flex; justify-content: space-between; text-align: left; background: none !important; box-shadow: none !important; gap: 12px; }
+  .rt td::before { content: attr(data-l); color: var(--muted); font-size: 12px; flex: none; }
+  .rt td.slowc { display: none; } body.slow .rt td.slowc { display: flex; }
+  .rt tr.late { background: var(--bad-bg); box-shadow: inset 4px 0 0 var(--proto-late-edge); }
+}
+</style></head>
+<body data-active="待办与意图" data-crumb="平台运行">
+<div class="shell"><aside class="side" id="side"></aside><div><header class="top" id="top"></header>
+<main class="main"><div class="ph"><div><h1>操作结果</h1><p>逐组确认情况；重发在后台继续，直到每一组都有结论</p></div></div>
+<div class="card res">
+  <div class="rh"><h2>暂停全平台新委托</h2><span class="pill p-flat">审计降级：否</span><span class="meta mono">请求 req-7f3a91c2 · 引用 INC-42 · 15:29:40</span></div>
+  <div class="concl" role="alert"><span data-i="alert"></span><div><b>部分生效，后台仍在重发（不是全部确认）</b><span>5 组中 1 组已生效，1 组仍在重发；请不要当作全平台已停止。</span></div></div>
+  <table class="rt"><thead><tr><th>风控组</th><th>结果</th><th class="slowc">慢通道</th><th>尝试</th><th>说明</th><th>操作</th></tr></thead><tbody>
+    <tr><td data-l="风控组"><b>组 1</b></td><td data-l="结果"><span class="pill p-ok">✓ applied · 已生效</span></td><td class="slowc" data-l="慢通道"><span class="pill p-ok">✓ 已生效</span></td><td data-l="尝试">1</td><td data-l="说明"><span class="na">—</span></td><td data-l="操作"><span class="na">—</span></td></tr>
+    <tr><td data-l="风控组"><b>组 2</b></td><td data-l="结果"><span class="pill p-warn">◌ pending · 重发中</span></td><td class="slowc" data-l="慢通道"><span class="pill p-warn">◌ 重发中</span></td><td data-l="尝试">3</td><td data-l="说明">timeout<small>后台继续重发，下次 15:33:30</small></td><td data-l="操作"><span class="mini">取消该意图</span></td></tr>
+    <tr><td data-l="风控组"><b>组 3</b></td><td data-l="结果"><span class="pill p-bad">✕ failed · 失败</span></td><td class="slowc" data-l="慢通道"><span class="pill p-flat">不适用</span></td><td data-l="尝试">6</td><td data-l="说明">rejected: forbidden<small>已停止重发，需人工处理</small></td><td data-l="操作"><span class="mini">查看详情</span></td></tr>
+    <tr><td data-l="风控组"><b>组 4</b></td><td data-l="结果"><span class="pill p-flat">⇄ superseded · 已被取代</span></td><td class="slowc" data-l="慢通道"><span class="pill p-flat">⇄ 已被取代</span></td><td data-l="尝试">2</td><td data-l="说明">被 INC-43 取代<small>不再需要此次结果</small></td><td data-l="操作"><span class="na">—</span></td></tr>
+    <tr><td data-l="风控组"><b>组 5</b></td><td data-l="结果"><span class="pill p-flat">⊘ cancelled · 已取消</span></td><td class="slowc" data-l="慢通道"><span class="pill p-flat">⊘ 已取消</span></td><td data-l="尝试">1</td><td data-l="说明">操作员 zhang-ops 取消<small>15:31:02</small></td><td data-l="操作"><span class="na">—</span></td></tr>
+    <tr class="late"><td data-l="风控组"><b>组 6</b></td><td data-l="结果"><span class="late-tag">✕ late · 迟到</span></td><td class="slowc" data-l="慢通道"><span class="late-tag">✕ late</span></td><td data-l="尝试">5</td><td data-l="说明">late_applied<small>已取消后又生效，需人工核对</small></td><td data-l="操作"><span class="mini" style="border-color:var(--bad);color:var(--bad)">去核对</span></td></tr>
+  </tbody></table>
+  <div class="acts2"><span class="ghost primary" data-i="link">用原键重放核对</span><span class="ghost">去待办查看</span><span class="note">重放使用原幂等键，不会产生新的操作</span></div>
+</div></main></div></div>
+<script>if (new URLSearchParams(location.search).get('slow')) document.body.classList.add('slow');</script>
+<script src="shell.js"></script></body></html>

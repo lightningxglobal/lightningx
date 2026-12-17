@@ -1,0 +1,50 @@
+{
+  "name": "matching-admin-web",
+  "private": true,
+  "description": "管理后台前端（设计见 docs/admin_design.md）",
+  "//typescript": "typescript 钉在 ~6.0.3：typescript-eslint 的 peer 范围是 <6.1.0（同 web/）。",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build && node scripts/check-dist.mjs",
+    "test": "vitest run",
+    "lint": "eslint .",
+    "lint:css": "stylelint \"src/**/*.{css,vue}\" --allow-empty-input",
+    "check:contrast": "node scripts/check-contrast.mjs && node --test scripts/check-contrast.test.mjs",
+    "check": "vue-tsc --noEmit && eslint . && stylelint \"src/**/*.{css,vue}\" --allow-empty-input && npm run check:perms && npm run check:features && npm run check:api && vitest run --coverage && npm run check:contrast",
+    "e2e": "playwright test",
+    "gen:perms": "node scripts/gen-perms.mjs",
+    "check:perms": "node scripts/gen-perms.mjs --check",
+    "gen:features": "node scripts/gen-features.mjs",
+    "check:features": "node scripts/gen-features.mjs --check",
+    "gen:api": "node scripts/gen-api-types.mjs",
+    "check:api": "node scripts/gen-api-types.mjs --check"
+  },
+  "dependencies": {
+    "pinia": "^4.1.0",
+    "vue": "^3.5.46",
+    "vue-i18n": "^11.4.23",
+    "vue-router": "^5.5.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "1.64.0",
+    "@types/node": "^26.6.4",
+    "@vitejs/plugin-vue": "^6.0.11",
+    "@vitest/coverage-v8": "5.0.3",
+    "@vue/test-utils": "^2.6.0",
+    "eslint": "^10.12.0",
+    "eslint-plugin-vue": "^10.12.1",
+    "globals": "^17.13.0",
+    "jsdom": "^30.1.2",
+    "postcss-html": "^2.0.1",
+    "stylelint": "18.0.0",
+    "stylelint-config-html": "^2.0.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.71.1",
+    "vite": "^8.3.3",
+    "vitest": "^5.0.3",
+    "vue-eslint-parser": "^10.4.2",
+    "vue-tsc": "^3.3.14"
+  }
+}

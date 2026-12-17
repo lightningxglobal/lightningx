@@ -41,7 +41,12 @@ impl RiskEngine {
         side: PositionSide,
         remainder: crate::risk::LiquidationRemainder,
     ) {
-        if let Some(mut position) = self.positions.get_mut(&(user_id, symbol)) {
+        self.record_remainder_for(self.legacy_key(user_id, symbol), side, remainder);
+    }
+
+    pub fn record_remainder_for(&self, key: PositionKey, side: PositionSide, remainder: crate::risk::LiquidationRemainder) {
+        let user_id = key.0;
+        if let Some(mut position) = self.positions.get_mut(&key) {
             if position.side == side && remainder.qty_lots > 0 && remainder.order_id != 0 {
                 let remainder = Some(crate::risk::LiquidationRemainder {
                     qty_lots: remainder.qty_lots.min(position.qty_lots),
@@ -87,12 +92,13 @@ impl RiskEngine {
         let lazy_feed = self.feed_marks.get().filter(|_| self.lazy_valuation())
             .zip(self.lazy_symbols.get());
         let now_ms = lazy_feed.map(|(feed, _)| feed.clock.timestamp(Instant::now()));
-        let held: SmallVec<[(u16, i64); 8]> = match lazy_feed {
-            Some((_, symbols)) => symbols.iter().copied().collect(),
-            None => self.held_symbols(uid).into_iter().map(|symbol| (symbol, 0)).collect(),
+        let held: SmallVec<[(u16, MarginKind, i64); 16]> = match lazy_feed {
+            Some((_, symbols)) => symbols.iter().flat_map(|&(symbol, scale)|
+                MarginKind::ALL.map(|mode| (symbol, mode, scale))).collect(),
+            None => self.held_positions(uid).into_iter().map(|(symbol, mode)| (symbol, mode, 0)).collect(),
         };
-        for (symbol, scale) in held {
-            let Some(p) = self.positions.get(&(uid, symbol)).map(|p| p.clone()) else { continue };
+        for (symbol, mode, scale) in held {
+            let Some(p) = self.positions.get(&(uid, symbol, mode)).map(|p| p.clone()) else { continue };
             held_any = true;
             let mark = match lazy_feed {
                 Some((feed, _)) => {
@@ -115,7 +121,7 @@ impl RiskEngine {
                 None => p.unrealized_pnl,
             };
             upnl += i128::from(pnl);
-            if self.is_isolated(uid, symbol) {
+            if mode == MarginKind::Isolated {
                 let equity = i128::from(p.initial_margin) + i128::from(pnl);
                 let maint = i128::from(p.maintenance_margin);
                 isolated_equity += equity;
@@ -225,48 +231,51 @@ impl RiskEngine {
         let mut events = Vec::new();
 
         // Bankrupt holders of this symbol (cheap scan of the symbol index).
-        let holders: Vec<i64> = self
+        let holders: Vec<(i64, MarginKind)> = self
             .symbol_position_index
             .get(&symbol)
-            .map(|s| s.iter().copied().collect())
+            .map(|s| s.iter().copied().filter(|&(uid, mode)| {
+                // Legacy local ADL only handles single-mode holdings.
+                !MarginKind::ALL.into_iter().any(|other| other != mode && s.contains(&(uid, other)))
+            }).collect())
             .unwrap_or_default();
-        let bankrupts: Vec<(i64, PositionSide, i64, i64)> = holders
+        let bankrupts: Vec<(i64, MarginKind, PositionSide, i64, i64)> = holders
             .iter()
-            .filter(|uid| {
+            .filter(|(uid, _)| {
                 self.accounts
                     .get(uid)
                     .map(|a| a.status == RiskStatus::Bankruptcy && !a.liquidation_blocked && !a.has_closes())
                     .unwrap_or(false)
             })
-            .filter_map(|uid| {
-                let p = self.positions.get(&(*uid, symbol))?;
-                Some((*uid, p.side, p.qty_lots, p.bankruptcy_price_ticks))
+            .filter_map(|(uid, mode)| {
+                let p = self.positions.get(&(*uid, symbol, *mode))?;
+                Some((*uid, *mode, p.side, p.qty_lots, p.bankruptcy_price_ticks))
             })
             .collect();
         if bankrupts.is_empty() {
             return events;
         }
 
-        for (bankrupt_uid, b_side, mut qty_left, bkrpt_price) in bankrupts {
+        for (bankrupt_uid, b_mode, b_side, mut qty_left, bkrpt_price) in bankrupts {
             // Opposite-side candidates ranked by ADL score:
             // profit share × leverage proxy (uPnL relative to margin).
-            let mut candidates: Vec<(i64, i64, i128)> = holders
+            let mut candidates: Vec<(i64, MarginKind, i64, i128)> = holders
                 .iter()
-                .filter(|uid| **uid != bankrupt_uid)
-                .filter(|uid| self.accounts.get(uid).is_none_or(|account| !account.liquidation_blocked))
-                .filter_map(|uid| {
-                    let p = self.positions.get(&(*uid, symbol))?;
+                .filter(|(uid, _)| *uid != bankrupt_uid)
+                .filter(|(uid, _)| self.accounts.get(uid).is_none_or(|account| !account.liquidation_blocked))
+                .filter_map(|(uid, mode)| {
+                    let p = self.positions.get(&(*uid, symbol, *mode))?;
                     if p.side == b_side {
                         return None;
                     }
                     let score = (p.unrealized_pnl.max(0) as i128 * 10_000)
                         / p.initial_margin.max(1) as i128;
-                    Some((*uid, p.qty_lots, score))
+                    Some((*uid, *mode, p.qty_lots, score))
                 })
                 .collect();
-            candidates.sort_by_key(|&(_, _, score)| std::cmp::Reverse(score));
+            candidates.sort_by_key(|&(_, _, _, score)| std::cmp::Reverse(score));
 
-            for (cand_uid, cand_qty, _) in candidates {
+            for (cand_uid, cand_mode, cand_qty, _) in candidates {
                 if qty_left <= 0 {
                     break;
                 }
@@ -284,16 +293,16 @@ impl RiskEngine {
                     // Recheck the ranked candidate before either book changes.
                     if self.accounts.get(&cand_uid).is_none_or(|a|
                         a.liquidation_blocked || a.has_closes() || a.adl_reserved())
-                        || self.check_reduce_only(cand_uid, symbol, close_side_cand, take) != Ok(take)
+                        || self.check_reduce_only_for((cand_uid, symbol, cand_mode), close_side_cand, take) != Ok(take)
                     {
                         continue;
                     }
-                    self.on_fill(
-                        cand_uid,
-                        symbol,
+                    self.on_fill_for(
+                        (cand_uid, symbol, cand_mode),
                         close_side_cand,
                         bkrpt_price,
                         take,
+                        0,
                         0,
                         notional_scale,
                         leverage,
@@ -310,12 +319,12 @@ impl RiskEngine {
                 };
                 {
                     let _guard = lock_user(bankrupt_uid);
-                    self.on_fill(
-                        bankrupt_uid,
-                        symbol,
+                    self.on_fill_for(
+                        (bankrupt_uid, symbol, b_mode),
                         close_side_b,
                         bkrpt_price,
                         take,
+                        0,
                         0,
                         notional_scale,
                         leverage,
@@ -361,7 +370,7 @@ impl RiskEngine {
     /// on every tick; a write only for an account it moves.
     pub fn reprieve_solvent_bankrupts(&self, symbol: u16) -> usize {
         let holders: SmallVec<[i64; 16]> = match self.symbol_position_index.get(&symbol) {
-            Some(set) => set.iter().copied().collect(),
+            Some(set) => set.iter().map(|&(uid, _)| uid).collect(),
             None => return 0,
         };
         let solvent =
@@ -514,7 +523,7 @@ impl RiskEngine {
             holders.iter().next().copied()?
         };
         self.positions
-            .get(&(holder, symbol))
+            .get(&(holder.0, symbol, holder.1))
             .map(|p| p.entry_price_ticks)
     }
 
@@ -582,14 +591,14 @@ impl RiskEngine {
         }
 
         // Update unrealized PnL for every user with a position in this symbol.
-        let user_ids: Vec<i64> = self
+        let user_ids: Vec<_> = self
             .symbol_position_index
             .get(&symbol)
             .map(|v| v.iter().copied().collect())
             .unwrap_or_default();
 
-        for uid in user_ids {
-            let key = (uid, symbol);
+        for (uid, mode) in user_ids {
+            let key = (uid, symbol, mode);
             let upnl_delta = {
                 let Some(mut pos) = self.positions.get_mut(&key) else {
                     continue;

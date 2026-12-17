@@ -41,7 +41,7 @@ fn print_account(label: &str, engine: &RiskEngine, user_id: i64) {
 }
 
 fn print_position(label: &str, engine: &RiskEngine, user_id: i64, symbol: [u8; 16]) {
-    if let Some(p) = engine.positions.get(&(user_id, lightning_transport::wire::instruments::ensure(&symbol))) {
+    if let Some(p) = engine.positions.get(&engine.legacy_key(user_id, lightning_transport::wire::instruments::ensure(&symbol))) {
         let rules = SymbolRules::for_symbol("BTC_USDT");
         println!(
             "  [{}] side={:?} qty={} entry=${:.2} mark=${:.2} liq_price=${:.2}",
@@ -369,7 +369,7 @@ fn scenario_flip_accounting() {
     );
 
     let acct = engine.accounts.get(&user_id).unwrap();
-    let pos = engine.positions.get(&(user_id, lightning_transport::wire::instruments::ensure(&btc))).unwrap();
+    let pos = engine.positions.get(&engine.legacy_key(user_id, lightning_transport::wire::instruments::ensure(&btc))).unwrap();
 
     println!(
         "\n  After flip: pos.side={:?} qty={} used_margin={}",

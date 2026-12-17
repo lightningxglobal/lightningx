@@ -88,10 +88,11 @@ impl RiskEngine {
         }
         let symbol = reservation.instrument_id;
         let user = receipt.user_id;
-        let exposed = lots > 0 || self.held_symbols(user).into_iter().any(|held| held != symbol);
+        let key = self.legacy_key(user, symbol);
+        let exposed = lots > 0 || self.held_positions(user).into_iter().any(|held| held != (symbol, key.2));
         // Marks update the same position before adding their PnL delta to the
         // account. Add our own delta so an in-flight mark still applies once.
-        let Entry::Occupied(mut position) = self.positions.entry((user, symbol)) else { return None };
+        let Entry::Occupied(mut position) = self.positions.entry(key) else { return None };
         let mut account = self.accounts.get_mut(&user)?;
         let prior = position.get();
         if account.adl_reservation.as_deref() != Some(&reservation)
@@ -149,7 +150,7 @@ impl RiskEngine {
         drop(account);
 
         if lots == 0 && let Some(mut holders) = self.symbol_position_index.get_mut(&symbol) {
-            holders.remove(&user);
+            holders.remove(&(user, key.2));
         }
         if let Some(open_interest) = self.symbol_oi_lots.get(&symbol) {
             open_interest.fetch_sub(closed, Ordering::Relaxed);
@@ -205,7 +206,7 @@ mod tests {
         engine.update_external_admission();
 
         assert!(engine.install_adl_receipt(HOLD, receipt, (1, 100, 10), rules).is_some());
-        let position = engine.positions.get(&(USER, BTC)).unwrap();
+        let position = engine.positions.get(&engine.legacy_key(USER, BTC)).unwrap();
         assert_eq!((position.qty_lots, position.cost_atoms, position.initial_margin), (1, 100, 10));
         drop(position);
         assert_eq!(engine.symbol_oi_lots.get(&BTC).unwrap().load(Ordering::Relaxed), 1);
@@ -240,7 +241,7 @@ mod tests {
         assert!(engine.try_reserve_adl_account(USER, HOLD));
 
         assert!(engine.install_adl_receipt(HOLD, receipt, (0, 0, 0), rules).is_some());
-        assert!(!engine.positions.contains_key(&(USER, BTC)));
+        assert!(!engine.positions.contains_key(&engine.legacy_key(USER, BTC)));
         assert!(engine.symbol_position_index.get(&BTC).unwrap().is_empty());
         assert_eq!(engine.symbol_oi_lots.get(&BTC).unwrap().load(Ordering::Relaxed), 0);
         let account = engine.accounts.get(&USER).unwrap();

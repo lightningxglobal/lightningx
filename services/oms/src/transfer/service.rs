@@ -615,7 +615,7 @@ mod tests {
             engine.update_mark_price(lightning_transport::wire::instruments::ensure(&sym), 4_000_000, SCALE);
         }
         let _ = engine.run_risk_tick();
-        assert!(engine.positions.get(&(2, lightning_transport::wire::instruments::ensure(&sym))).is_some());
+        assert!(engine.positions.get(&engine.legacy_key(2, lightning_transport::wire::instruments::ensure(&sym))).is_some());
 
         let locks = crate::gateway_link::new_user_locks();
         let service = TransferService::new(locks.clone(), Default::default());

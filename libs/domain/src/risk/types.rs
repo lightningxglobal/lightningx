@@ -158,6 +158,7 @@ impl PositionSide {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CloseReservation {
+    pub mode: lightning_model::MarginKind,
     pub order: u64,
     pub symbol: u16,
     pub side: lightning_model::Side,
@@ -171,6 +172,10 @@ impl AccountRiskState {
 
     pub fn conflicts_with_close(&self, symbol: u16, side: lightning_model::Side) -> bool {
         self.closes.iter().any(|c| c.symbol == symbol && c.side == side)
+    }
+
+    pub fn conflicts_with_close_for(&self, symbol: u16, mode: lightning_model::MarginKind, side: lightning_model::Side) -> bool {
+        self.closes.iter().any(|c| c.symbol == symbol && c.mode == mode && c.side == side)
     }
 
 

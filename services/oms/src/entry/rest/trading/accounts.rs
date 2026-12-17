@@ -92,7 +92,7 @@ pub(crate) async fn handle_positions(
     let mut views: Vec<Value> = Vec::new();
     for symbol in s.valid_symbols.iter() {
         let key = pack_str16(symbol);
-        let Some(position) = s.risk_engine.positions.get(&(user_id, lightning_transport::wire::instruments::id_of(&key))) else {
+        let Some(position) = s.risk_engine.positions.get(&s.risk_engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(&key))) else {
             continue;
         };
         let (mark_ticks, upnl) = s.risk_engine.position_at_mark(&position);

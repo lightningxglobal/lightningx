@@ -660,7 +660,7 @@ mod tests {
             &config,
             &cache,
         );
-        let side = risk.positions.get(&(1, lightning_transport::wire::instruments::ensure(&symbol))).map(|p| p.side);
+        let side = risk.positions.get(&risk.legacy_key(1, lightning_transport::wire::instruments::ensure(&symbol))).map(|p| p.side);
         assert_eq!(side, Some(PositionSide::Long));
     }
 
@@ -722,13 +722,13 @@ mod tests {
             });
             std::thread::sleep(std::time::Duration::from_millis(100));
             assert!(
-                risk.positions.get(&(1, lightning_transport::wire::instruments::ensure(&symbol))).is_none(),
+                risk.positions.get(&risk.legacy_key(1, lightning_transport::wire::instruments::ensure(&symbol))).is_none(),
                 "settled while the lock was held"
             );
             drop(held);
             settled.join().unwrap();
         });
-        assert!(risk.positions.get(&(1, lightning_transport::wire::instruments::ensure(&symbol))).is_some());
+        assert!(risk.positions.get(&risk.legacy_key(1, lightning_transport::wire::instruments::ensure(&symbol))).is_some());
     }
 
     // ── Orders reserve margin in the trading account only ────────────────
@@ -2069,7 +2069,7 @@ mod tests {
             state
                 .risk_engine
                 .positions
-                .get(&(user, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
+                .get(&state.risk_engine.legacy_key(user, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                 .is_none()
                 && !cache.contains_key(&order_id)
         });
@@ -2196,7 +2196,7 @@ mod tests {
                 state
                     .risk_engine
                     .positions
-                    .get(&(uid, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
+                    .get(&state.risk_engine.legacy_key(uid, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                     .is_some()
             );
         }
@@ -2685,7 +2685,7 @@ mod tests {
             state
                 .risk_engine
                 .positions
-                .get(&(TAKER, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
+                .get(&state.risk_engine.legacy_key(TAKER, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                 .is_some(),
             "the fill settled"
         );
@@ -2914,7 +2914,7 @@ mod tests {
             [fill; 64], 1, &users, &persist, &risk, &config, &cache, None,
         );
 
-        assert!(risk.positions.get(&(1, lightning_transport::wire::instruments::ensure(&symbol))).is_some());
+        assert!(risk.positions.get(&risk.legacy_key(1, lightning_transport::wire::instruments::ensure(&symbol))).is_some());
         assert_eq!(pushed(&mut rx), vec![]);
     }
 
@@ -2959,7 +2959,7 @@ mod tests {
                 state
                     .risk_engine
                     .positions
-                    .get(&(MAKER, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
+                    .get(&state.risk_engine.legacy_key(MAKER, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                     .is_some()
             );
             assert_eq!(order_margin(&state, MAKER), 0);
@@ -3061,7 +3061,7 @@ mod tests {
             state
                 .risk_engine
                 .positions
-                .get(&(user, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
+                .get(&state.risk_engine.legacy_key(user, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                 .is_some()
                 && !cache.contains_key(&order_id)
         });
@@ -3144,7 +3144,7 @@ mod tests {
             state
                 .risk_engine
                 .positions
-                .get(&(user, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
+                .get(&state.risk_engine.legacy_key(user, lightning_transport::wire::instruments::ensure(&sym("BTC_USDT"))))
                 .is_some()
                 && !cache.contains_key(&order_id)
         });
@@ -5802,7 +5802,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                                 .state.lock().unwrap_or_else(|poison| poison.into_inner());
                             if !liquidation_orders_drained(user, &risk_engine_tick, &pending_meta_tick,
                                 &open_orders_tick, &order_cmd_tick, response_stream_id, true)
-                                || risk_engine_tick.positions.get(&(user, evt.instrument_id)).is_none_or(|p|
+                                || risk_engine_tick.positions.get(&risk_engine_tick.legacy_key(user, evt.instrument_id)).is_none_or(|p|
                                     p.qty_lots != evt.qty_lots || p.side != evt.side || p.liquidation_price_ticks != evt.liq_price_ticks)
                             {
                                 use lightning_domain::risk::RiskStatus;
@@ -5904,7 +5904,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             evt.side, evt.qty_lots, evt.liq_price_ticks, true,
                             rules.notional_scale, rules.maintenance_rate_bps) else { break 'admit };
                         let (cost, previous) = {
-                            let Some(pos) = risk_engine_tick.positions.get(&(uid, evt.instrument_id)) else { break 'admit };
+                            let Some(pos) = risk_engine_tick.positions.get(&risk_engine_tick.legacy_key(uid, evt.instrument_id)) else { break 'admit };
                             (pos.cost_atoms, pos.liquidation_remainder)
                         };
                         let worst = projection.insurance_delta_atoms.saturating_neg().saturating_add(

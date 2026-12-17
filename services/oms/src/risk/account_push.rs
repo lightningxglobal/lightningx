@@ -179,7 +179,7 @@ pub(crate) fn previous_side(
     let instrument = lightning_transport::wire::instruments::id_of(symbol);
     engine
         .positions
-        .get(&(user, instrument))
+        .get(&engine.legacy_key(user, instrument))
         .map(|p| p.side.to_u8())
 }
 
@@ -212,7 +212,7 @@ pub(crate) fn settled_fill(
         .map_or(0, |a| a.version.load(std::sync::atomic::Ordering::Acquire));
     let current = engine
         .positions
-        .get(&(user, fill.instrument_id))
+        .get(&engine.legacy_key(user, fill.instrument_id))
         .map(|p| PerpPositionUpdate {
             symbol,
             side: p.side.to_u8(),

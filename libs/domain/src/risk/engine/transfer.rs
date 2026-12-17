@@ -71,11 +71,12 @@ impl RiskEngine {
     /// holder index (kept with the positions map by `on_fill` and the
     /// hydrate): O(symbols), not a walk over every user's positions. Only
     /// the index's guards are held while it runs.
-    pub(super) fn held_symbols(&self, user_id: i64) -> SmallVec<[u16; 8]> {
+    pub(super) fn held_positions(&self, user_id: i64) -> SmallVec<[(u16, MarginKind); 8]> {
         self.symbol_position_index
             .iter()
-            .filter(|holders| holders.value().contains(&user_id))
-            .map(|holders| *holders.key())
+            .flat_map(|holders| MarginKind::ALL.into_iter().filter_map(move |mode| {
+                holders.contains(&(user_id, mode)).then_some((*holders.key(), mode))
+            }))
             .collect()
     }
 
@@ -109,13 +110,6 @@ impl RiskEngine {
         }
     }
 
-    /// Whether any held symbol has no usable mark.
-    fn holds_unmarked_symbol(&self, user_id: i64) -> bool {
-        self.held_symbols(user_id)
-            .iter()
-            .any(|symbol| self.usable_mark_state(*symbol).is_none())
-    }
-
     /// Unrealized PnL of the user's positions, each revalued at the
     /// symbol's current mark price — not the account's running total,
     /// which can drift, nor the position's stored value, which a fill
@@ -126,18 +120,18 @@ impl RiskEngine {
     /// an account guard; positions are copied out before the mark maps
     /// are read, so no two guards are ever held at once.
     fn positions_upnl(&self, user_id: i64) -> (i64, i64, bool) {
-        let held: SmallVec<[(PositionRiskState, u16); 8]> = self
-            .held_symbols(user_id)
+        let held: SmallVec<[(PositionRiskState, u16, MarginKind); 8]> = self
+            .held_positions(user_id)
             .into_iter()
-            .filter_map(|symbol| {
-                let position = self.positions.get(&(user_id, symbol))?;
-                Some((position.value().clone(), symbol))
+            .filter_map(|(symbol, mode)| {
+                let position = self.positions.get(&(user_id, symbol, mode))?;
+                Some((position.value().clone(), symbol, mode))
             })
             .collect();
         let mut upnl = 0;
         let mut cross_upnl = 0;
         let mut unmarked = false;
-        for (pos, symbol) in &held {
+        for (pos, symbol, mode) in &held {
             let valuation = self.usable_mark_state(*symbol).and_then(|mark| {
                 let price = if self.has_feed_marks() {
                     mark.price_ticks
@@ -160,7 +154,7 @@ impl RiskEngine {
                 }
             };
             upnl += pnl;
-            if !self.is_isolated(user_id, *symbol) { cross_upnl += pnl; }
+            if *mode == MarginKind::Cross { cross_upnl += pnl; }
         }
         (upnl, cross_upnl, unmarked)
     }
@@ -199,10 +193,11 @@ impl RiskEngine {
     /// it reports 0, as the transfer would refuse.
     pub fn stored_account_view(&self, user_id: i64) -> Option<AccountView> {
         // Read before the account guard (lock order).
-        if self.lazy_valuation() || self.isolated_markets.get().is_some_and(|m| m.contains_key(&user_id)) {
+        let held = self.held_positions(user_id);
+        if self.lazy_valuation() || held.iter().any(|(_, mode)| *mode == MarginKind::Isolated) {
             return self.account_view(user_id);
         }
-        let unmarked = self.holds_unmarked_symbol(user_id);
+        let unmarked = held.iter().any(|(symbol, _)| self.usable_mark_state(*symbol).is_none());
         let acct = self.accounts.get(&user_id)?;
         let available = acct.available_margin.load(Ordering::Relaxed);
         Some(AccountView {

@@ -6,7 +6,7 @@ pub mod mark_policy;
 pub mod mark_snapshot;
 pub mod types;
 
-pub use engine::RiskEngine;
+pub use engine::{PositionKey, RiskEngine};
 pub use types::{
     AccountRiskState, AccountSnapshot, AdlReservation, LiquidationEvent, LiquidationRemainder, PositionRiskState, PositionSide,
     RiskStatus,

@@ -11,7 +11,7 @@ pub(super) async fn close(s: &AppState, a: &Action, symbol: &str)
     let (close_side, qty) = {
         let _guard = lock.state.lock().unwrap_or_else(|p| p.into_inner());
         if !drained(s, user, false) { return Ok(("not_drained", None)); }
-        let Some(pos) = s.risk_engine.positions.get(&(user, instrument)) else {
+        let Some(pos) = s.risk_engine.positions.get(&s.risk_engine.legacy_key(user, instrument)) else {
             return Ok(("flat", Some(0)));
         };
         let side = match pos.side {
@@ -47,7 +47,7 @@ pub(super) async fn close(s: &AppState, a: &Action, symbol: &str)
         }
         let _guard = lock.state.lock().unwrap_or_else(|p| p.into_inner());
         if s.pending_meta.contains_key(&order_id) || s.live_orders.contains_key(&order_id) { continue; }
-        let left = s.risk_engine.positions.get(&(user, instrument)).map_or(0, |p| p.qty_lots);
+        let left = s.risk_engine.positions.get(&s.risk_engine.legacy_key(user, instrument)).map_or(0, |p| p.qty_lots);
         return Ok((if left == 0 { "completed" } else if left < qty { "partial" } else { "unfilled" }, Some(left)));
     }
 }

@@ -262,7 +262,7 @@ fn fill_off_mark_does_not_hide_a_floating_loss() {
     assert_eq!(
         engine
             .positions
-            .get(&(UID, sym(b"BTC_USDT")))
+            .get(&engine.legacy_key(UID, sym(b"BTC_USDT")))
             .unwrap()
             .unrealized_pnl,
         -1000

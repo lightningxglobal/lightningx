@@ -14,7 +14,7 @@ impl RiskEngine {
     }
 
     /// Per-user-per-symbol position cap. `max_position_lots == 0` disables.
-    /// O(1): one DashMap read. Conservative: counts the existing position
+    /// O(1): two mode-specific reads. Conservative: counts the existing position
     /// plus the full new order quantity (a closing order may be rejected
     /// near the cap — acceptable, the user can close in smaller clips).
     pub fn check_position_limit(
@@ -27,11 +27,9 @@ impl RiskEngine {
         if max_position_lots <= 0 {
             return Ok(());
         }
-        let current = self
-            .positions
-            .get(&(user_id, symbol))
-            .map(|p| p.qty_lots)
-            .unwrap_or(0);
+        let current = MarginKind::ALL.into_iter().filter_map(|mode|
+            self.positions.get(&(user_id, symbol, mode)).map(|p| p.qty_lots)
+        ).fold(0i64, i64::saturating_add);
         if current.saturating_add(additional_lots) > max_position_lots {
             return Err(OrderReason::PositionLimit);
         }
@@ -73,9 +71,12 @@ impl RiskEngine {
         order_side: Side,
         qty_lots: i64,
     ) -> Result<i64, OrderReason> {
-        let pos = self
-            .positions
-            .get(&(user_id, symbol))
+        self.check_reduce_only_for(self.legacy_key(user_id, symbol), order_side, qty_lots)
+    }
+
+    pub fn check_reduce_only_for(&self, key: PositionKey, order_side: Side, qty_lots: i64)
+        -> Result<i64, OrderReason> {
+        let pos = self.positions.get(&key)
             .ok_or(OrderReason::ReduceOnlyWouldIncrease)?;
         let reduces = match pos.side {
             PositionSide::Long => order_side == Side::Sell, // sell reduces a long
@@ -99,11 +100,10 @@ impl RiskEngine {
         if tiers.is_empty() {
             return Ok(());
         }
-        let current = self
-            .positions
-            .get(&(user_id, symbol))
-            .map(|p| calc::calc_notional_atoms(p.mark_price_ticks, p.qty_lots, notional_scale))
-            .unwrap_or(0);
+        let current = MarginKind::ALL.into_iter().filter_map(|mode|
+            self.positions.get(&(user_id, symbol, mode))
+                .map(|p| calc::calc_notional_atoms(p.mark_price_ticks, p.qty_lots, notional_scale))
+        ).fold(0i64, i64::saturating_add);
         let total = current.saturating_add(add_notional_atoms.max(0));
         if calc::max_leverage_for_notional(total, tiers) < used_leverage {
             // The position would outgrow the tier this leverage is allowed in.

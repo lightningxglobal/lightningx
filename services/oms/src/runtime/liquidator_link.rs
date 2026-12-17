@@ -28,7 +28,7 @@ fn snapshot(
     drop(acct);
     let mut positions = Vec::new();
     for &(symbol, notional_scale) in symbols {
-        let Some(p) = engine.positions.get(&(user_id, lightning_transport::wire::instruments::id_of(&symbol))).map(|p| p.clone()) else { continue };
+        let Some(p) = engine.positions.get(&engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(&symbol))).map(|p| p.clone()) else { continue };
         let mark_ticks = match max_age {
             Some(max_age) => engine.liquidation_mark_ticks(lightning_transport::wire::instruments::id_of(&symbol), max_age),
             None => engine.last_posted_mark_ticks(lightning_transport::wire::instruments::id_of(&symbol)),
@@ -47,7 +47,7 @@ fn snapshot(
     }
     // A zero-margin position can be missing without changing the margin total.
     let complete_for_adl = adl_inputs && engine.symbol_position_index.iter().all(|holders|
-        !holders.contains(&user_id) || positions.iter().any(|position| lightning_transport::wire::instruments::id_of(&position.symbol) == *holders.key()));
+        !holders.contains(&(user_id, engine.legacy_key(user_id, *holders.key()).2)) || positions.iter().any(|position| lightning_transport::wire::instruments::id_of(&position.symbol) == *holders.key()));
     Some(AccountFrame { owner, owner_epoch, sequence, user_id, trading_account_no: 0,
         account_version, cash_atoms, used_margin_atoms: complete_for_adl.then_some(used_margin), positions })
 }
@@ -195,7 +195,7 @@ impl CommandInput {
         let account_version = if after_cancel { current.account_version } else { cmd.account_version };
         let qty_lots = LiquidationCommand { account_version, ..*cmd }
             .rechecked_lots(&current, self.decision_epoch)?;
-        let position = engine.positions.get(&(cmd.user_id, lightning_transport::wire::instruments::id_of(&cmd.symbol)))?;
+        let position = engine.positions.get(&engine.legacy_key(cmd.user_id, lightning_transport::wire::instruments::id_of(&cmd.symbol)))?;
         Some(lightning_domain::risk::LiquidationEvent { user_id: cmd.user_id, instrument_id: lightning_transport::wire::instruments::id_of(&cmd.symbol),
             side: position.side, qty_lots, liq_price_ticks: position.liquidation_price_ticks })
     }
@@ -340,7 +340,7 @@ impl AdlOwnerCase {
             let account = engine.accounts.get(&self.user_id)?;
             (account.version.load(Ordering::Relaxed), account.cash(), account.used_margin)
         };
-        let position = engine.positions.get(&(self.user_id, lightning_transport::wire::instruments::id_of(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))))?;
+        let position = engine.positions.get(&engine.legacy_key(self.user_id, lightning_transport::wire::instruments::id_of(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))))?;
         if self.version.parse::<u64>() != Ok(account_version) {
             return None;
         }
@@ -759,7 +759,7 @@ fn install_receipt(
 ) -> Option<PerpPositionUpdate> {
     if user != leg.user_id { return None; }
     let (side, entry_price_ticks) = {
-        let before = engine.positions.get(&(user, lightning_transport::wire::instruments::id_of(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))))?;
+        let before = engine.positions.get(&engine.legacy_key(user, lightning_transport::wire::instruments::id_of(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))))?;
         (before.side, before.entry_price_ticks)
     };
     let account = AccountSnapshot {
@@ -842,7 +842,7 @@ mod tests {
         let events = run();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].counterparty_user_id, 9);
-        assert_eq!(engine.positions.get(&(8, lightning_transport::wire::instruments::ensure(&symbol))).unwrap().qty_lots, 1);
+        assert_eq!(engine.positions.get(&engine.legacy_key(8, lightning_transport::wire::instruments::ensure(&symbol))).unwrap().qty_lots, 1);
     }
 
     #[tokio::test]

@@ -8,16 +8,19 @@ use super::types::{
     AccountRiskState, AccountSnapshot, PositionRiskState, PositionSide, RiskStatus,
 };
 
+use lightning_model::MarginKind;
+pub type PositionKey = (i64, u16, MarginKind);
+
 pub struct RiskEngine {
     feed_marks: std::sync::OnceLock<Arc<super::mark_snapshot::FeedMarks>>,
     // Selected by the account owner before trading starts; absent entries use cross margin.
     isolated_markets: std::sync::OnceLock<std::collections::HashMap<i64, Vec<u16>>>,
     pub accounts: DashMap<i64, AccountRiskState>,
-    pub positions: DashMap<(i64, u16), PositionRiskState>,
+    pub positions: DashMap<PositionKey, PositionRiskState>,
     pub mark_prices: DashMap<u16, i64>,
-    // symbol → user_ids with open positions (for mark-price scan in Phase 3).
+    // symbol → (user, margin mode) pairs with open positions (for mark-price scan in Phase 3).
     // HashSet for O(1) insert/remove in on_fill (hot recv-spin path).
-    pub symbol_position_index: DashMap<u16, std::collections::HashSet<i64>>,
+    pub symbol_position_index: DashMap<u16, std::collections::HashSet<(i64, MarginKind)>>,
     /// Gross open interest per symbol in lots: Σ qty_lots over every open
     /// position. Maintained incrementally by on_fill (O(1)); read by the
     /// order-entry OI cap check.
@@ -88,6 +91,11 @@ impl RiskEngine {
 
     pub fn is_isolated(&self, user: i64, symbol: u16) -> bool {
         self.isolated_markets.get().and_then(|m| m.get(&user)).is_some_and(|symbols| symbols.contains(&symbol))
+    }
+
+    /// Only for single-mode inputs while migrating pre-mode orders.
+    pub fn legacy_key(&self, user: i64, symbol: u16) -> PositionKey {
+        (user, symbol, if self.is_isolated(user, symbol) { MarginKind::Isolated } else { MarginKind::Cross })
     }
 
     pub fn new() -> Arc<Self> {

@@ -1,5 +1,33 @@
 //! Shared data model: plain types only, no internal crate dependencies.
 
+/// Ordinary trading modes. The same instrument can have one net position in each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum MarginKind {
+    Cross = 1,
+    Isolated = 2,
+}
+
+impl MarginKind {
+    pub const ALL: [Self; 2] = [Self::Cross, Self::Isolated];
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Cross),
+            2 => Some(Self::Isolated),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cross => "cross",
+            Self::Isolated => "isolated",
+        }
+    }
+}
+
 pub mod account;
 pub(crate) mod codes;
 pub mod order;

@@ -47,7 +47,7 @@ pub fn margin_state_frames(
 fn position_frame(engine: &RiskEngine, user_id: i64, symbol: &[u8; 16]) -> PersistFrame {
     let instrument_id = lightning_transport::wire::instruments::id_of(symbol);
 
-    match engine.positions.get(&(user_id, instrument_id)) {
+    match engine.positions.get(&engine.legacy_key(user_id, instrument_id)) {
         Some(pos) => {
             PersistFrame::position_upsert(PositionUpsertPayload {
                 user_id,
@@ -415,8 +415,9 @@ async fn hydrate_on(
             calc::calc_liquidation_price_ticks(entry, leverage, rules.maintenance_rate_bps, side);
         let bkrpt = calc::calc_bankruptcy_price_ticks(entry, leverage, side);
 
+        let key = engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(&symbol));
         engine.positions.insert(
-            (user_id, lightning_transport::wire::instruments::id_of(&symbol)),
+            key,
             PositionRiskState {
                 user_id,
                 instrument_id: lightning_transport::wire::instruments::id_of(&symbol),
@@ -440,7 +441,7 @@ async fn hydrate_on(
             .symbol_position_index
             .entry(lightning_transport::wire::instruments::id_of(&symbol))
             .or_default()
-            .insert(user_id);
+            .insert((user_id, key.2));
         engine
             .symbol_oi_lots
             .entry(lightning_transport::wire::instruments::id_of(&symbol))
@@ -551,7 +552,7 @@ mod tests {
     fn margin_state_frames_carries_maintenance_bankruptcy_and_remainder() {
         let engine = engine_with_fill();
         {
-            let mut pos = engine.positions.get_mut(&(7, lightning_transport::wire::instruments::ensure(&SYM))).expect("position");
+            let mut pos = engine.positions.get_mut(&engine.legacy_key(7, lightning_transport::wire::instruments::ensure(&SYM))).expect("position");
             pos.maintenance_margin = 321;
             pos.bankruptcy_price_ticks = 45_000;
             pos.liquidation_remainder =
@@ -627,7 +628,7 @@ mod tests {
         let engine = RiskEngine::new();
         let instrument = lightning_transport::wire::instruments::ensure(&SYM);
         hydrate_on(&engine, &mut tx, None).await.unwrap();
-        let held = engine.positions.get(&(910021, instrument)).unwrap();
+        let held = engine.positions.get(&engine.legacy_key(910021, instrument)).unwrap();
         let r = held.liquidation_remainder.unwrap();
         assert_eq!((r.order_id, r.qty_lots), (99, 4));
         tx.rollback().await.unwrap();

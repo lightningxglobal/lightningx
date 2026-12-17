@@ -46,8 +46,16 @@ impl RiskEngine {
         &self, user_id: i64, symbol: u16, side: PositionSide, qty_lots: i64,
         settle_ticks: i64, bankrupt: bool, notional_scale: i64, maintenance_rate_bps: i64,
     ) -> Option<AdlClose> {
+        self.preview_close_for(self.legacy_key(user_id, symbol), side, qty_lots, settle_ticks, bankrupt, notional_scale, maintenance_rate_bps)
+    }
+
+    pub fn preview_close_for(
+        &self, key: PositionKey, side: PositionSide, qty_lots: i64, settle_ticks: i64,
+        bankrupt: bool, notional_scale: i64, maintenance_rate_bps: i64,
+    ) -> Option<AdlClose> {
+        let (user_id, symbol, mode) = key;
         if qty_lots <= 0 || settle_ticks <= 0 || notional_scale <= 0 { return None; }
-        let position = self.positions.get(&(user_id, symbol))?.clone();
+        let position = self.positions.get(&key)?.clone();
         if position.side != side || qty_lots > position.qty_lots { return None; }
         let close_side = match side {
             PositionSide::Long => PositionSide::Short,
@@ -57,7 +65,7 @@ impl RiskEngine {
             Some(&position), user_id, symbol, close_side, settle_ticks, self.fill_mark(symbol), qty_lots, 0,
             notional_scale, position.leverage, maintenance_rate_bps,
         );
-        let isolated = self.is_isolated(user_id, symbol);
+        let isolated = mode == MarginKind::Isolated;
         if isolated {
             consume_remaining_isolated_margin(remaining_position.as_mut(), &mut released_margin, realized_pnl_atoms);
         }
@@ -87,10 +95,10 @@ impl RiskEngine {
     /// stays protected. Return None if the account still has another cross leg.
     fn other_isolated_collateral(&self, user_id: i64, closing: u16) -> Option<i64> {
         let mut protected = 0;
-        for held in self.held_symbols(user_id) {
-            if held == closing { continue; }
-            let Some(p) = self.positions.get(&(user_id, held)) else { continue };
-            if !self.is_isolated(user_id, held) { return None; }
+        for (held, mode) in self.held_positions(user_id) {
+            if held == closing && mode == MarginKind::Cross { continue; }
+            let Some(p) = self.positions.get(&(user_id, held, mode)) else { continue };
+            if mode == MarginKind::Cross { return None; }
             protected += p.initial_margin;
         }
         Some(protected)
@@ -154,6 +162,16 @@ impl RiskEngine {
         maintenance_rate_bps: i64,
         liq_price_ticks: i64, // non-zero for forced-liquidation: user settled here, spread → insurance fund
     ) -> i64 {
+        self.on_fill_for(self.legacy_key(user_id, symbol), order_side, fill_price_ticks, fill_qty_lots,
+            fill_margin_atoms, order_margin_consumed_atoms, notional_scale, leverage, maintenance_rate_bps, liq_price_ticks)
+    }
+
+    pub fn on_fill_for(
+        &self, key: PositionKey, order_side: Side, fill_price_ticks: i64, fill_qty_lots: i64,
+        fill_margin_atoms: i64, order_margin_consumed_atoms: i64, notional_scale: i64,
+        leverage: u8, maintenance_rate_bps: i64, liq_price_ticks: i64,
+    ) -> i64 {
+        let (user_id, symbol, mode) = key;
         if fill_qty_lots <= 0 {
             return 0;
         }
@@ -162,7 +180,6 @@ impl RiskEngine {
             Side::Buy => PositionSide::Long,
             Side::Sell => PositionSide::Short,
         };
-        let key = (user_id, symbol);
 
         // For liquidation orders, the user is settled at liq_price_ticks (not the actual
         // fill price). The spread between fill and liq price is exchange revenue.
@@ -196,7 +213,7 @@ impl RiskEngine {
                 maintenance_rate_bps,
             )
         };
-        let isolated_close = closing && self.is_isolated(user_id, symbol);
+        let isolated_close = closing && mode == MarginKind::Isolated;
         if isolated_close {
             // A flipped leg has its own collateral. A partial reduction
             // consumes the original leg's remaining collateral before insurance.
@@ -369,9 +386,9 @@ impl RiskEngine {
             self.symbol_position_index
                 .entry(symbol)
                 .or_default()
-                .insert(user_id);
+                .insert((user_id, mode));
         } else if let Some(mut idx) = self.symbol_position_index.get_mut(&symbol) {
-            idx.remove(&user_id);
+            idx.remove(&(user_id, mode));
         }
         realized_pnl_cents
     }

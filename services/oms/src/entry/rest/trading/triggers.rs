@@ -33,6 +33,7 @@ pub(crate) async fn handle_place_trigger(
         return e.into_response();
     }
     use lightning_model::OrderReason;
+    let _control = crate::gateway_link::user_state_lock(&s.transfers.locks, user_id).control.lock().await;
     // Charge only the initial submission. Trigger firing is internal.
     let prepared = crate::gateway_link::admission::prepare(&s, user_id, move |s| {
         if !crate::gateway_link::admission::admit(&s.rate_limiter, user_id, 1, crate::runtime::now_ms()) {
@@ -87,6 +88,10 @@ pub(crate) async fn handle_place_trigger(
         }
         if let Err(reason) = s.catalog.check(&req.symbol, price_ticks, qty_lots, false) {
             return Err(reason);
+        }
+        if s.risk_engine.accounts.get(&user_id).is_some_and(|a|
+            !a.can_place_order() || a.close_only || a.max_leverage.is_some_and(|cap| rules.default_leverage > cap)) {
+            return Err(OrderReason::AccountRestricted);
         }
         let direction = match req.trigger_when.as_deref() {
             None => crate::risk::trigger::default_stop_loss_direction(side),

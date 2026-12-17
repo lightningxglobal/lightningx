@@ -436,7 +436,7 @@ pub(crate) fn run_order_send(
                         continue;
                     }
                     if let Err(reason) =
-                        risk_engine_send.check_and_reserve_margin(user_id, initial_margin_atoms)
+                        risk_engine_send.reserve_order(user_id, initial_margin_atoms, fwd_rules.default_leverage, false)
                     {
                         refuse_row(reason);
                         reject(reason);

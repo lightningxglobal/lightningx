@@ -33,7 +33,9 @@ pub(super) fn trading_routes() -> Router<AppState> {
             "/api/admin/config",
             get(handle_admin_get_config).post(handle_admin_set_config),
         )
-        .route("/api/admin/force-close", post(handle_admin_force_close))
+        .route("/api/admin/account-control", post(controls::account_control))
+        .route("/api/admin/cancel-all", post(controls::cancel_all))
+        .route("/api/admin/force-close", post(controls::force_close))
         .route("/api/deposit/credit", post(handle_deposit_credit))
         .route(
             "/api/withdrawals",

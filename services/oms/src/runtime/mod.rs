@@ -48,7 +48,7 @@ pub use priority_orders::PriorityOrders;
 use live_market::*;
 use orders::*;
 pub(crate) use orders::{
-    OrderRuntimeMeta, cancel_trigger, order_margin_by_user, order_meta_from_forward,
+    OrderRuntimeMeta, liquidation_orders_drained, cancel_trigger, order_margin_by_user, order_meta_from_forward,
     preload_open_orders, release_rejected_reservation, remember_runtime_order,
 };
 use os::*;
@@ -4910,6 +4910,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         Err(e) => panic!("risk hydrate failed — refusing to trade blind: {e}"),
     }
 
+    crate::entry::rest::controls::restore(&pool, &risk_engine, &user_locks, transfer_owner).await?;
     // Per-user order-entry rate limiter (WS_RL_* env; off by default).
     // Restore persisted buckets so a restart doesn't mint fresh budgets,
     // and snapshot them back to Redis every 2s.
@@ -5793,7 +5794,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             let ext = external.as_ref().expect("external liquidation input");
                             let now = tokio::time::Instant::now();
                             if !resuming {
-                                if ext.recheck(&risk_engine_tick, &cmd).is_none() { continue; }
+                                if risk_engine_tick.accounts.get(&user).is_some_and(|a| a.liquidation_blocked)
+                                    || ext.recheck(&risk_engine_tick, &cmd).is_none() { continue; }
                                 risk_engine_tick.set_liquidation_blocked(user, true);
                                 canceling.insert(user, (cmd, now));
                             }

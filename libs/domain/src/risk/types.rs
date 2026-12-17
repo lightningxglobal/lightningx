@@ -44,6 +44,8 @@ pub struct AccountRiskState {
     pub status: RiskStatus,
     /// OMS freezes admission while it drains ordinary orders and settles the forced IOC.
     pub liquidation_blocked: bool,
+    pub close_only: bool,
+    pub max_leverage: Option<u8>,
     /// B2: guard against stale-equity false liquidation after hydration.
     /// Set to true by update_mark_price() the first time mark is updated for
     /// any of this account's symbols. run_risk_tick() skips unhydrated accounts.
@@ -165,6 +167,8 @@ impl AccountRiskState {
             unrealized_pnl: 0,
             status: RiskStatus::Normal,
             liquidation_blocked: false,
+            close_only: false,
+            max_leverage: None,
             mark_price_ever_updated: false,
             adl_reservation: None,
             admission_key: AtomicU64::new(0),

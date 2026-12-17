@@ -399,7 +399,18 @@ fn prepare_order(
     }
     let sym16 = lightning_transport::pack_str16(&req.symbol);
     let instrument = lightning_transport::wire::instruments::id_of(&sym16);
+    let _close_guard = req.reduce_only.then(|| {
+        crate::gateway_link::user_state_lock(&s.transfers.locks, user_id)
+            .state.lock().unwrap_or_else(|p| p.into_inner())
+    });
     if req.reduce_only {
+        // Ordinary WS and REST orders never scan the books. Only a restricted
+        // REST close must also rule out live orders with zero remaining margin.
+        if s.risk_engine.accounts.get(&user_id).is_some_and(|a| a.close_only || a.max_leverage.is_some())
+            && (s.pending_meta.iter().any(|m| m.user_id == user_id)
+                || s.live_orders.iter().any(|m| m.user_id == user_id)) {
+            return Err(OrderReason::AccountRestricted);
+        }
         match s.risk_engine.check_reduce_only(user_id, instrument, engine_side, fixed_shape.quantity_lots) {
             Err(reason) => return Err(reason),
             // REST must preserve the requested quantity for idempotent retries.
@@ -432,7 +443,7 @@ fn prepare_order(
     }
     if let Err(reason) = s
         .risk_engine
-        .check_and_reserve_margin(user_id, initial_margin_atoms)
+        .reserve_order(user_id, initial_margin_atoms, rules.default_leverage, req.reduce_only)
     {
         return Err(reason);
     }
@@ -498,6 +509,7 @@ fn prepare_order(
         updated_at: now_utc,
     };
 
+    drop(_close_guard);
     // Mirror the new row to Redis L1 immediately, before the engine round-trip.
     // Standalone mode (persist_pub=None) skips this; Aeron mode keeps Redis
     // in sync without waiting for the DB worker's batch path.

@@ -119,7 +119,7 @@ pub(crate) enum Executor<'a> {
 
 pub struct TransferService {
     dedup: Dedup,
-    locks: Arc<[UserLock]>,
+    pub(crate) locks: Arc<[UserLock]>,
     user_tx: Arc<UserTxRegistry>,
 }
 
@@ -300,6 +300,7 @@ impl TransferService {
                     ),
                 ));
             }
+            Err(e) if e.to_string() == "account outflow blocked" => return Err((StatusCode::FORBIDDEN, e.to_string())),
             Err(e) => return Err(internal(e)),
         };
         if row.status != i16::from(TransferStatus::Pending.code()) {

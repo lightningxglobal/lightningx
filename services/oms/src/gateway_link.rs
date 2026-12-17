@@ -104,6 +104,7 @@ impl Config {
 
 #[derive(Default)]
 pub struct UserLock {
+    pub control: tokio::sync::Mutex<std::collections::HashMap<i64, String>>,
     pub state: Mutex<()>,
     pub replies: Mutex<()>,
 }

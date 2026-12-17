@@ -44,9 +44,10 @@ def exercise(root, env, sql, provider, messages, private):
     env.launch('risk-feed', **common, RISK_FEED_GRPC_ADDR=f'127.0.0.1:{feed}',
                RISK_FEED_TEST_MARKS_FILE=str(marks))
     coins=json.dumps(dict(amount_atoms=10**9,window_seconds=3600,cooldown_seconds=60,max_requests=2))
-    env.launch('oms', **common, OMS_TEST_COINS=coins, OMS_GATEWAY_IDS='7,8', OMS_SHARD_ID='0', OMS_ADMIN_PORT=str(admin),
+    oms_config = dict(common, OMS_TEST_COINS=coins, OMS_GATEWAY_IDS='7,8', OMS_SHARD_ID='0', OMS_ADMIN_PORT=str(admin),
                RISK_FEED_GRPC_URL=f'http://127.0.0.1:{feed}', MARK_STALE_MS='3600000',
                MGMT_ADDR=f'127.0.0.1:{management}')
+    oms = env.launch('oms', **oms_config)
     probe = Request(f'http://127.0.0.1:{management}/mgmt/v1/mark-prices',
                     headers={'Authorization': 'Bearer ' + common['OMS_MGMT_TOKEN']})
     wait(lambda: any(m['fresh'] for m in json.load(http.open(probe, timeout=1))['marks']))
@@ -69,6 +70,7 @@ def exercise(root, env, sql, provider, messages, private):
                                       alternates=[json.loads(alternate.read_text())["grpc"]])))
     gateway_config = dict(common, ACCOUNT_PROJECTION_CONFIG=str(client))
     del gateway_config["TEST_AUTH_SECRET"]
+    gateway_config["EXCHANGE_ADMIN_TOKEN"] = secrets.token_hex(32)
     maintenance = root / 'maintenance.json'
     maintenance.write_text(json.dumps(dict(instance_id='test-account')))
     peers.update(ACCOUNT_MAINTENANCE_CONFIG=str(maintenance))
@@ -198,6 +200,14 @@ def exercise(root, env, sql, provider, messages, private):
     child_token = trading_directory.verify(call, sql, uid, token, other['token'], int(second.split(':')[1]), order)
     administration.verify_coins(call,sql,uid,token,child_token)
     administration.verify(base, control['ACCOUNT_ADMIN_TOKEN'], token, uid, sql, call, int(second.split(':')[1]))
+    import oms_controls
+    def restart_oms():
+        stop(oms)
+        replacement = env.launch('oms', **oms_config)
+        wait(lambda: any(m['fresh'] for m in json.load(http.open(probe, timeout=1))['marks']))
+        assert replacement.poll() is None
+
+    oms_controls.verify(base, gateway_config["EXCHANGE_ADMIN_TOKEN"], call, sql, uid, token, other["token"], order, restart_oms)
     login = dict(login='ALICE', password=credentials['password'])
     other_session = call('POST', 'auth/login', login)
     sessions = call('GET', 'auth/sessions', token=token)['sessions']

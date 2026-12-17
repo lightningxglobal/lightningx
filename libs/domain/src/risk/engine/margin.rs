@@ -23,6 +23,13 @@ impl RiskEngine {
         user_id: i64,
         initial_margin_atoms: i64,
     ) -> Result<i64, lightning_model::OrderReason> {
+        self.reserve_order(user_id, initial_margin_atoms, u8::MAX, false)
+    }
+
+    /// Only the owner may set closing after validating direction and lots.
+    pub fn reserve_order(
+        &self, user_id: i64, initial_margin_atoms: i64, leverage: u8, closing: bool,
+    ) -> Result<i64, lightning_model::OrderReason> {
         use lightning_model::OrderReason;
         use std::sync::atomic::Ordering;
         if self.lazy_valuation() {
@@ -34,8 +41,15 @@ impl RiskEngine {
             .accounts
             .get(&user_id)
             .ok_or(OrderReason::InsufficientMargin)?;
-        if !entry.can_place_order() {
-            // In liquidation: no new exposure until it is resolved.
+        let restricted = if closing {
+            // A REST close always reserves positive margin. Serialize restricted
+            // closes with any earlier reservation, including one awaiting publication.
+            (entry.close_only || entry.max_leverage.is_some())
+                && (initial_margin_atoms <= 0 || entry.order_margin.load(Ordering::Relaxed) != 0)
+        } else {
+            entry.close_only || entry.max_leverage.is_some_and(|cap| leverage > cap)
+        };
+        if restricted || !entry.can_place_order() {
             return Err(OrderReason::AccountRestricted);
         }
         loop {

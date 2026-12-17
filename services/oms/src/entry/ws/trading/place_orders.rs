@@ -255,7 +255,7 @@ pub(super) async fn ws_place_orders(
                 .and_then(|()| {
                     state
                         .risk_engine
-                        .check_and_reserve_margin(user_id, v.initial_margin_atoms)
+                        .reserve_order(user_id, v.initial_margin_atoms, rules.default_leverage, false)
                 });
             if let Err(reason) = limits {
                 sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(reason));
@@ -421,6 +421,25 @@ mod tests {
             next_id,
             "no id allocated"
         );
+    }
+
+    #[tokio::test]
+    async fn controls_restrict_each_batch_order_before_reservation() {
+        let state = crate::entry::rest::test_state(7);
+        state.risk_engine.initialize_account(7, 1_000_000 * 100_000_000);
+        let mut session = WsSession::new();
+        session.user_id = Some(7);
+        for close_only in [true, false] {
+            {
+                let mut a = state.risk_engine.accounts.get_mut(&7).unwrap();
+                a.close_only = close_only;
+                a.max_leverage = (!close_only).then_some(1);
+            }
+            let reply = ws_place_orders("b".into(), batch_of(2), &mut session, &state, None).await.unwrap();
+            assert_eq!(entries(&reply), vec![(100, 0, 6, 36), (101, 0, 6, 36)]);
+            assert_eq!(state.risk_engine.account_snapshot(7).unwrap().order_margin, 0);
+            assert!(state.pending_meta.is_empty() && state.aeron_cmd_tx.is_empty());
+        }
     }
 
     #[tokio::test]

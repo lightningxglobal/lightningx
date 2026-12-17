@@ -50,6 +50,8 @@ pub fn restore_account(
             other => other,
         },
         liquidation_blocked: false,
+        close_only: false,
+        max_leverage: None,
         // B2: run_risk_tick skips this account until update_mark_price()
         // sets it, preventing false liquidations from stale equity right
         // after hydration.

@@ -176,6 +176,7 @@ impl<'a> AccountRepository<'a> {
         .await
         .map_err(|_| anyhow!("account status unavailable"))?;
         check_withdrawal_access(flags)?;
+        super::transfer_repository::check_outflow(&mut tx, user_id).await?;
         // Freeze the total (amount + fee) atomically — only succeeds if
         // spendable (balance - frozen) covers it.
         let row: Option<(i64, i64)> = sqlx::query_as(

@@ -26,6 +26,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 mod admin;
+pub(crate) mod controls;
 mod market;
 mod router;
 mod state;

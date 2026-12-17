@@ -279,7 +279,7 @@ pub(super) async fn ws_place_order(
         });
         if let Err(reason) = state
             .risk_engine
-            .check_and_reserve_margin(user_id, initial_margin_atoms)
+            .reserve_order(user_id, initial_margin_atoms, rules.default_leverage, false)
         {
             return reject(reason);
         }

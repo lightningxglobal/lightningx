@@ -9,7 +9,7 @@ impl RiskEngine {
     pub fn try_reserve_adl_account(&self, user_id: i64, reservation: AdlReservation) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(mut account) = self.accounts.get_mut(&user_id) else { return false };
-        if account.adl_reserved() || account.order_margin.load(Relaxed) != 0 {
+        if account.liquidation_blocked || account.adl_reserved() || account.order_margin.load(Relaxed) != 0 {
             return false;
         }
         account.adl_reservation = Some(Box::new(reservation));
@@ -652,7 +652,7 @@ impl RiskEngine {
                 // B2: skip accounts whose mark price has never been updated — their
                 // equity is stale (mark == entry_price, unrealized_pnl == 0) and
                 // checking them would produce false liquidations.
-                if !acct.mark_price_ever_updated {
+                if acct.liquidation_blocked || !acct.mark_price_ever_updated {
                     return None;
                 }
                 if matches!(

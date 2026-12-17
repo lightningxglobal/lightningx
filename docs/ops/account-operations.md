@@ -74,3 +74,29 @@ ACCOUNT_MAINTENANCE_CONFIG 示例为 `{"instance_id":"account-a","paused":false}
 ## 监控
 
 Prometheus 采集各账户实例 /metrics 和网关 /internal/v1/authorization/metrics。网关使用 ACCOUNT_ADMIN_TOKEN 的 Bearer 认证，采集路径仅开放给受控内网。导入 [ops/grafana/account.json](../../ops/grafana/account.json)，选择 Prometheus 数据源。加载 [ops/grafana/account.rules.yml](../../ops/grafana/account.rules.yml)，接入值班通知。分别检查目标在线、授权过期、积压、邮件延迟、重载失败、清理和归档。测试环境注入过期后恢复，确认收到触发和恢复两次通知。
+
+## OMS 交易账户控制
+
+仅部署到内网管理入口。先执行 `migrations/086_oms_controls.sql`，升级所有 OMS，再升级 pri-gateway。每台私有网关配置一致的 `EXCHANGE_ADMIN_TOKEN`（至少 32 字节），用 Bearer 认证。禁止通过公网代理暴露 `/internal/`。普通用户的 JWT、API Key 和 Account 管理令牌均不用于这些操作。
+
+请求使用 POST 和 JSON。网关按交易账户 `user_id` 选择 OMS。一次只指定一个交易账户。修改经 OMS 执行，禁止直接更新数据库中的控制表，运行中 OMS 不轮询此表。
+
+| 内部接口 | 请求示例 | 效果 |
+|---|---|---|
+| `/internal/v1/admin/account-control` | `{"user_id":42}` | 查询持续策略 |
+| `/internal/v1/admin/account-control` | `{"user_id":42,"policy":{"close_only":true,"block_outflow":true,"max_leverage":5}}` | 整体替换策略，返回生效值 |
+| `/internal/v1/admin/account-control` | `{"user_id":42,"policy":{"close_only":false,"block_outflow":false,"max_leverage":null}}` | 清除三个限制，合约自身限制仍然有效 |
+| `/internal/v1/admin/cancel-all` | `{"user_id":42,"request_id":"incident-12-cancel"}` | 撤销该账户所有合约挂单及未触发条件单 |
+| `/internal/v1/admin/force-close` | `{"user_id":42,"request_id":"incident-12-close","symbol":"BTC_USDT"}` | 先全账户撤单并等终态，再按指定合约剩余净仓发一笔只减仓 IOC |
+| `/internal/v1/admin/account-control` | `{"user_id":42,"request_id":"incident-12-close"}` | 查询单次指令进度、订单号、委托和剩余手数 |
+
+交易准入与登录分离。下单由 OMS 在已有保证金检查中读取本地策略，成交结算、资金费和用户撤单继续处理。合约固定杠杆超过上限时禁止新增风险，不重算旧仓位。只平仓用 REST `reduce_only=true`，必须反向且数量不超过持仓。受限时先撤清其他委托再平仓，避免多笔委托合计反向开仓。当前 WS 下单未携带只减仓标记，按普通委托处理。变更策略不追撤已受理的订单，如需禁止再开仓并清空存量，先设置只平再强撤。
+
+禁转出阻止该交易账户转回钱包。主账户禁转出还限制共享钱包新提现及转入其他交易账户，仍允许钱包转入主交易账户、子账户转回钱包、已受理提现和已受理划转继续结算。变更记录在 `audit_log`。重启先恢复余额仓位，再加载本分片控制。
+
+单次操作以账户和 `request_id` 去重。网络超时用原编号查询或重试。相同编号换操作或合约返回 409。执行期间暂停普通下单，自动风控已接管时返回 `busy`。人工平仓复用 OMS 优先队列和成交结算，限价沿用标记价上下 5% 的保护范围，不动用保险基金，不发 ADL。Liquidator 的自动爆仓判定保持独立。
+
+- `draining`、`submitting` 表示尚在处理。撤单等待 10 秒超时返回 `cancel_timeout`，不发平仓单。
+- `completed` 或 `flat` 表示完成或已经空仓。`partial`、`unfilled` 保留真实余仓。核对后若要再次执行，使用新的请求编号。
+- `busy`、`no_mark`、`instrument_restricted`、`not_drained`、`cancel_failed`、`failed` 需检查账户、行情、合约或持久化状态。已撤的挂单不会恢复。
+- IOC 超过 10 秒未确认时标记 `unknown` 并继续监听。重启遇未决动作同样隔离该账户，不自动补发。根据 `order_id` 对照撮合终态、OMS 仓位和成交记录，确认没有在途委托且已对账，才向 `account-control` 发送 `{"user_id":42,"request_id":"incident-12-close","reconciled":true}` 解除隔离。仍有挂单或预留时会返回 409。解除隔离不清除持续策略，不替代资金和仓位对账。

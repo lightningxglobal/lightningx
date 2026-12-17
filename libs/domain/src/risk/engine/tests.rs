@@ -2497,3 +2497,23 @@ mod lazy_valuation {
         assert!(engine.check_and_reserve_margin(7, 1).is_ok());
     }
 }
+
+#[test]
+fn account_controls_gate_new_risk_without_blocking_close_or_settlement() {
+    use lightning_model::OrderReason::AccountRestricted;
+    let (engine, uid) = make_engine_with_account(1000);
+    let reserve = |leverage, closing| engine.reserve_order(uid, 10, leverage, closing);
+    engine.accounts.get_mut(&uid).unwrap().max_leverage = Some(5);
+    assert_eq!(reserve(10, false), Err(AccountRestricted));
+    assert_eq!(reserve(5, false), Ok(10));
+    engine.accounts.get_mut(&uid).unwrap().close_only = true;
+    assert_eq!(reserve(1, false), Err(AccountRestricted));
+    assert_eq!(reserve(10, true), Err(AccountRestricted));
+    engine.release_order_margin(uid, 10);
+    assert_eq!(reserve(10, true), Ok(10));
+    assert_eq!(reserve(10, true), Err(AccountRestricted));
+    engine.charge_fee(uid, 3);
+    assert_eq!(engine.accounts.get(&uid).unwrap().equity, 997);
+    engine.set_liquidation_blocked(uid, true);
+    assert_eq!(reserve(10, true), Err(AccountRestricted));
+}

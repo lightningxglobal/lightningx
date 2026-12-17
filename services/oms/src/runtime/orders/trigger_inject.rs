@@ -391,7 +391,7 @@ pub(crate) async fn inject_trigger_order(
         return false;
     }
     engine.ensure_account(user_id);
-    match engine.check_and_reserve_margin(user_id, margin) {
+    match engine.reserve_order(user_id, margin, rules.default_leverage, false) {
         Ok(_) => {}
         Err(OrderReason::AccountRestricted) => return true,
         Err(reason) => {

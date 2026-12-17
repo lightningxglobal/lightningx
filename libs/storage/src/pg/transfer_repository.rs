@@ -22,6 +22,16 @@ pub(crate) async fn wallet_owner(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,id
         .bind(id).fetch_one(&mut **tx).await
 }
 
+pub(crate) async fn check_outflow(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, user: i64) -> Result<()> {
+    sqlx::query("SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(user).fetch_one(&mut **tx).await?;
+    if sqlx::query_scalar::<_, bool>("SELECT block_outflow FROM oms_account_controls WHERE user_id=$1")
+        .bind(user).fetch_optional(&mut **tx).await?.unwrap_or(false) {
+        bail!("account outflow blocked");
+    }
+    Ok(())
+}
+
 const COLUMNS: &str = "id, user_id, trading_account_no, asset, direction, amount_atoms, status,
     reject_reason, client_transfer_id, created_at, finished_at";
 
@@ -135,7 +145,11 @@ impl<'a> TransferRepository<'a> {
                 return Ok(existing);
             }
         };
-        let user = wallet_owner(&mut tx,user).await?;
+        let owner = wallet_owner(&mut tx,user).await?;
+        if owner != user {
+            check_outflow(&mut tx, owner).await?;
+        }
+        let user = owner;
         // Single conditional UPDATE: two concurrent begins cannot both pass.
         let debited = sqlx::query(
             "UPDATE accounts SET balance_atoms = balance_atoms - $3, updated_at = NOW()
@@ -185,6 +199,9 @@ impl<'a> TransferRepository<'a> {
             client_id,
         )
         .await?;
+        if matches!(begin, Begin::Created(_)) {
+            check_outflow(&mut tx, user).await?;
+        }
         tx.commit().await?;
         Ok(begin)
     }

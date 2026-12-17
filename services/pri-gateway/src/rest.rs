@@ -192,7 +192,7 @@ gateway_auth_last_change_ms {}
     *request.uri_mut() = if let Some(path) = uri.path().strip_prefix("/internal/v1/") {
         if !matches!(
             path,
-            "funding" | "deposit/credit" | "admin/force-close" | "admin/revoke"
+            "funding" | "deposit/credit" | "admin/force-close" | "admin/cancel-all" | "admin/account-control" | "admin/revoke"
                 | "admin/unrevoke" | "admin/config" | "debug/mark-price"
                 | "test-funds" | "robot-funds"
         ) && !(path.starts_with("withdrawals/") && path.ends_with("/status")) {
@@ -227,7 +227,7 @@ gateway_auth_last_change_ms {}
     let (mut parts, body) = request.into_parts();
     let service_token = bearer(&parts.headers);
     let (shard, uid, principal, body) = match path.as_str() {
-        "/api/deposit/credit" | "/api/admin/force-close" => {
+        "/api/deposit/credit" | "/api/admin/force-close" | "/api/admin/cancel-all" | "/api/admin/account-control" => {
             let (token_var, principal) = if path == "/api/deposit/credit" {
                 ("EXCHANGE_DEPOSIT_TOKEN", Principal::DepositWatcher)
             } else {

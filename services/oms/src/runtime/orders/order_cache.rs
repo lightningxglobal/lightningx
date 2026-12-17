@@ -30,6 +30,7 @@ pub(crate) struct OrderRuntimeMeta {
     /// An interrupted trigger child restored as pending can still be retired
     /// by its owner's recovery cancel when the engine never received it.
     pub(crate) recovered_pending_trigger: bool,
+    pub(crate) reduce_only: bool,
     /// Narrows the engine's coarse "not filled" reject code when the
     /// placement metadata is gone (see `engine_reject_reason`).
     pub(crate) time_in_force: TimeInForce,
@@ -65,6 +66,7 @@ pub(crate) fn remember_runtime_order(
         remaining_margin_atoms: initial_margin_atoms,
         cancel_reason,
         recovered_pending_trigger: false,
+        reduce_only: false,
         time_in_force,
         client_order_id,
     };
@@ -123,7 +125,7 @@ pub(crate) fn liquidation_orders_drained(
         }
     }
     all_terminal && engine.accounts.get(&user).is_some_and(|account| {
-        account.order_margin.load(Ordering::Relaxed) == 0
+        !account.has_closes() && account.order_margin.load(Ordering::Relaxed) == 0
     })
 }
 
@@ -216,12 +218,13 @@ pub(crate) async fn preload_open_orders(
         f64,
         Option<String>,
         bool,
+        bool,
     )> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, time_in_force,
                 price_atoms::float8 / 1e8::float8 AS freeze_price,
                 quantity_atoms::float8 / 1e8::float8 AS quantity,
                 filled_atoms::float8 / 1e8::float8 AS filled,
-                client_order_id, status = 1 AND source = 3
+                client_order_id, (flags & 1) <> 0, status = 1 AND source = 3
                     AND EXISTS (SELECT 1 FROM orders p WHERE p.id = o.parent_order_id
                                 AND p.status = 5 AND p.reason = 9)
                     AND NOT EXISTS (SELECT 1 FROM orders_active a WHERE a.user_id = o.user_id
@@ -265,6 +268,7 @@ pub(crate) async fn preload_open_orders(
         quantity,
         filled,
         coid,
+        reduce_only,
         recovered_pending_trigger,
     ) in rows
     {
@@ -296,7 +300,7 @@ pub(crate) async fn preload_open_orders(
         let immediate = [ModelTif::IOC, ModelTif::FOK]
             .iter()
             .any(|tif| time_in_force == i16::from(tif.code()));
-        let remaining_margin_atoms = if market || immediate || freeze_price.is_none() {
+        let remaining_margin_atoms = if reduce_only || market || immediate || freeze_price.is_none() {
             executions.remove(&id);
             0
         } else {
@@ -330,6 +334,7 @@ pub(crate) async fn preload_open_orders(
                 remaining_margin_atoms,
                 cancel_reason: None,
                 recovered_pending_trigger,
+                reduce_only,
                 time_in_force: u8::try_from(time_in_force)
                     .ok()
                     .and_then(TimeInForce::from_code)

@@ -106,6 +106,7 @@ fn settle_staged(
         // on_fill_reserved takes the rest of the fill's margin from available.
         let consumed = fill_margin.max(0).min(meta.remaining_margin_atoms);
         meta.remaining_margin_atoms -= consumed;
+        let reduce_only = meta.reduce_only;
         let complete = filled_lots >= total_lots;
         let client_order_id = meta.client_order_id;
         drop(meta);
@@ -155,6 +156,9 @@ fn settle_staged(
             rules.maintenance_rate_bps,
             0, // makers are never the liquidation order
         );
+        if reduce_only {
+            risk_engine.release_close(e.maker_uid, e.maker_id as u64, Some(fq_lots));
+        }
         // S7: maker fee on this fill's notional → insurance fund.
         let (maker_rate_e6, _) = exchange_config_pdc.fee_rates_e6(sym_str);
         let fill_notional = lightning_domain::risk::calc::calc_notional_atoms(

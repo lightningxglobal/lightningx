@@ -279,7 +279,7 @@ pub(super) async fn ws_place_order(
         });
         if let Err(reason) = state
             .risk_engine
-            .reserve_order(user_id, initial_margin_atoms, rules.default_leverage, false)
+            .reserve_order(user_id, initial_margin_atoms, rules.default_leverage, Some((lightning_transport::wire::instruments::id_of(&sym16), engine_side)))
         {
             return reject(reason);
         }

@@ -34,6 +34,7 @@ pub struct AdlReservation {
 /// DashMap read-lock (`get`) instead of an exclusive write-lock (`get_mut`).
 /// All other fields are only written under `get_mut` (on_fill, risk_tick).
 pub struct AccountRiskState {
+    pub(super) closes: Vec<CloseReservation>,
     pub user_id: i64,
     pub equity: i64,
     pub available_margin: AtomicI64,
@@ -155,7 +156,24 @@ impl PositionSide {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CloseReservation {
+    pub order: u64,
+    pub symbol: u16,
+    pub side: lightning_model::Side,
+    pub lots: i64,
+}
+
 impl AccountRiskState {
+    pub fn has_closes(&self) -> bool {
+        !self.closes.is_empty()
+    }
+
+    pub fn conflicts_with_close(&self, symbol: u16, side: lightning_model::Side) -> bool {
+        self.closes.iter().any(|c| c.symbol == symbol && c.side == side)
+    }
+
+
     pub fn new(user_id: i64, usdt_balance_atoms: i64) -> Self {
         Self {
             user_id,
@@ -170,6 +188,7 @@ impl AccountRiskState {
             close_only: false,
             max_leverage: None,
             mark_price_ever_updated: false,
+            closes: Vec::new(),
             adl_reservation: None,
             admission_key: AtomicU64::new(0),
             version: AtomicU64::new(0),

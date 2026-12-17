@@ -91,6 +91,12 @@ pub(crate) fn run_order_send(
     let counter_forward_publish_failures = AtomicU64::new(0);
     let local_publish_failures = AtomicU64::new(0);
     let local_replies_lost = AtomicU64::new(0);
+    // Register in the live cache first. A concurrent close will either see the
+    // order there or already own the lots when the sender checks the account.
+    let conflicts = |uid: i64, symbol: &[u8; 16], side: Side| {
+        risk_engine_send.accounts.get(&uid).is_some_and(|account| account.has_closes()
+            && account.conflicts_with_close(lightning_transport::wire::instruments::id_of(symbol), side))
+    };
     let submit_local =
         |req: &lightning_transport::wire::sbe::NewOrderRequest,
          publishers: &mut HashMap<String, DeskOrderPublisher>| {
@@ -106,7 +112,7 @@ pub(crate) fn run_order_send(
                 publishers.get_mut(sym),
             ) {
                 (None, _) => OrderReason::InvalidSide,
-                (Some(side), Some(publisher)) => {
+                (Some(side), Some(publisher)) => 'publish: {
                     let freeze = match side {
                         Side::Buy => rules.ticks_to_price(req.price_ticks),
                         Side::Sell => 0.0,
@@ -125,6 +131,13 @@ pub(crate) fn run_order_send(
                         // Recorded from the placement meta on ACCEPTED.
                         None,
                     );
+                    if req.reduce_only != 0 {
+                        if let Some(mut m) = order_meta_cache.get_mut(&coid) {
+                            m.reduce_only = true;
+                        }
+                    } else if conflicts(uid as i64, &req.symbol, side) {
+                        break 'publish OrderReason::ReduceOnlyWouldIncrease;
+                    }
                     // A failed claim has not entered matching. Refuse it locally
                     // instead of holding the shared sender on an unavailable symbol.
                     match if oms_mode {
@@ -243,6 +256,11 @@ pub(crate) fn run_order_send(
                     lightning_model::TimeInForce::IOC,
                     None, // system order
                 );
+                if liq_ticks == 0 && conflicts(participant_id as i64, &symbol, side) {
+                    refuse_unpublished_order(order_id, &pending_meta, &order_meta_cache, &risk_engine_send,
+                        &persist_local_rejection, OrderReason::ReduceOnlyWouldIncrease);
+                    continue;
+                }
                 if liq_ticks != 0 {
                     req = req.with_forced_liquidation();
                     if let Some(mut m) = order_meta_cache.get_mut(&order_id) {
@@ -436,7 +454,7 @@ pub(crate) fn run_order_send(
                         continue;
                     }
                     if let Err(reason) =
-                        risk_engine_send.reserve_order(user_id, initial_margin_atoms, fwd_rules.default_leverage, false)
+                        risk_engine_send.reserve_order(user_id, initial_margin_atoms, fwd_rules.default_leverage, Some((lightning_transport::wire::instruments::id_of(&symbol), side)))
                     {
                         refuse_row(reason);
                         reject(reason);
@@ -456,7 +474,9 @@ pub(crate) fn run_order_send(
                     );
                     pending_meta.insert(order_id, row_meta);
                     forward_origin_send.insert(order_id, ingress_desk_id);
-                    let refused = match order_pubs
+                    let refused = if conflicts(user_id, &symbol, side) {
+                        Some(OrderReason::ReduceOnlyWouldIncrease)
+                    } else { match order_pubs
                         .get_mut(sym)
                         .map(|pub_| pub_.publish_new_order(&req))
                     {
@@ -469,7 +489,7 @@ pub(crate) fn run_order_send(
                             Some(OrderReason::SystemBusy)
                         }
                         None => Some(OrderReason::InvalidSymbol),
-                    };
+                    }};
                     if let Some(reason) = refused {
                         forward_origin_send.remove(&order_id);
                         refuse_unpublished_order(

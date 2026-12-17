@@ -448,6 +448,10 @@ mod tests {
         assert!(!drained(), "the reserve still has to be released");
         engine.release_order_margin(user, 20);
         assert!(drained());
+        engine.restore_close(user, 50, eth, Side::Sell, 10);
+        assert!(!drained(), "a zero-margin close must drain before the local or external IOC");
+        engine.release_close(user, 50, None);
+        assert!(drained());
     }
 
     #[test]
@@ -5784,7 +5788,21 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     {
                     let _owner_guard;
                     let (evt, submission) = match input {
-                        Input::Local(evt) => (evt, None),
+                        Input::Local(evt) => {
+                            let user = evt.user_id;
+                            _owner_guard = crate::gateway_link::user_state_lock(&user_locks_tick, user)
+                                .state.lock().unwrap_or_else(|poison| poison.into_inner());
+                            if !liquidation_orders_drained(user, &risk_engine_tick, &pending_meta_tick,
+                                &open_orders_tick, &order_cmd_tick, response_stream_id, true)
+                                || risk_engine_tick.positions.get(&(user, evt.instrument_id)).is_none_or(|p|
+                                    p.qty_lots != evt.qty_lots || p.side != evt.side || p.liquidation_price_ticks != evt.liq_price_ticks)
+                            {
+                                use lightning_domain::risk::RiskStatus;
+                                risk_engine_tick.set_account_status_if(user, RiskStatus::LiquidationPending, RiskStatus::MarginCall);
+                                continue;
+                            }
+                            (evt, None)
+                        }
                         Input::External(cmd, resuming) => {
                             let user = cmd.user_id;
                             if !resuming && (!liquidation_sequences.accept(cmd)

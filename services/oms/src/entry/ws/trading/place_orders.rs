@@ -255,7 +255,7 @@ pub(super) async fn ws_place_orders(
                 .and_then(|()| {
                     state
                         .risk_engine
-                        .reserve_order(user_id, v.initial_margin_atoms, rules.default_leverage, false)
+                        .reserve_order(user_id, v.initial_margin_atoms, rules.default_leverage, Some((lightning_transport::wire::instruments::id_of(&v.meta.symbol), v.meta.side)))
                 });
             if let Err(reason) = limits {
                 sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(reason));

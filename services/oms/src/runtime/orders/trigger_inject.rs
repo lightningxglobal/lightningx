@@ -391,7 +391,7 @@ pub(crate) async fn inject_trigger_order(
         return false;
     }
     engine.ensure_account(user_id);
-    match engine.reserve_order(user_id, margin, rules.default_leverage, false) {
+    match engine.reserve_order(user_id, margin, rules.default_leverage, Some((lightning_transport::wire::instruments::id_of(&sym16), side))) {
         Ok(_) => {}
         Err(OrderReason::AccountRestricted) => return true,
         Err(reason) => {

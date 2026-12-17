@@ -743,6 +743,21 @@ fn adl_clears_bankrupt_position_and_conserves() {
         "position hangs pre-ADL"
     );
 
+    engine.restore_close(1, 92, btc_sym(), Side::Sell, 1);
+    let drain = engine.run_risk_tick();
+    assert!(drain.iter().any(|event| event.user_id == 1));
+    engine.release_close(1, 92, None);
+    engine.run_risk_tick();
+    assert_eq!(engine.accounts.get(&1).unwrap().status, RiskStatus::Bankruptcy);
+    for user in [2, 3] {
+        engine.reserve_close(user, 10 + user as u64, btc_sym(), Side::Buy, 1).unwrap();
+    }
+    assert!(engine.run_adl(btc_sym(), NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, |_| ()).is_empty());
+    assert_eq!(engine.positions.get(&(1, btc_sym())).unwrap().qty_lots, QTY_LOTS);
+    assert_eq!(engine.insurance_fund_atoms.load(Relaxed), 0);
+    for user in [2, 3] {
+        engine.release_close(user, 10 + user as u64, None);
+    }
     let events = engine.run_adl(btc_sym(), NOTIONAL_SCALE, LEVERAGE, MAINT_BPS, |_| ());
     assert!(!events.is_empty(), "ADL must fire");
     // Highest score (user 2: bigger uPnL per margin) deleverages first.
@@ -2502,20 +2517,22 @@ mod lazy_valuation {
 fn account_controls_gate_new_risk_without_blocking_close_or_settlement() {
     use lightning_model::OrderReason::AccountRestricted;
     let (engine, uid) = make_engine_with_account(1000);
-    let reserve = |leverage, closing| engine.reserve_order(uid, 10, leverage, closing);
+    engine.on_fill(uid, 1, Side::Buy, 100, 10, 0, NOTIONAL_SCALE, 10, 50, 0);
+    let reserve = |leverage| engine.reserve_order(uid, 10, leverage, Some((1, Side::Buy)));
+    let close = || engine.reserve_close(uid, 42, 1, Side::Sell, 5);
     engine.accounts.get_mut(&uid).unwrap().max_leverage = Some(5);
-    assert_eq!(reserve(10, false), Err(AccountRestricted));
-    assert_eq!(reserve(5, false), Ok(10));
+    assert_eq!(reserve(10), Err(AccountRestricted));
+    assert_eq!(reserve(5), Ok(10));
     engine.accounts.get_mut(&uid).unwrap().close_only = true;
-    assert_eq!(reserve(1, false), Err(AccountRestricted));
-    assert_eq!(reserve(10, true), Err(AccountRestricted));
+    assert_eq!(reserve(1), Err(AccountRestricted));
+    assert_eq!(close(), Err(AccountRestricted));
     engine.release_order_margin(uid, 10);
-    assert_eq!(reserve(10, true), Ok(10));
-    assert_eq!(reserve(10, true), Err(AccountRestricted));
+    assert_eq!(close(), Ok(()));
+    assert_eq!(close(), Err(AccountRestricted));
     engine.charge_fee(uid, 3);
     assert_eq!(engine.accounts.get(&uid).unwrap().equity, 997);
     engine.set_liquidation_blocked(uid, true);
-    assert_eq!(reserve(10, true), Err(AccountRestricted));
+    assert_eq!(close(), Err(AccountRestricted));
 }
 
 #[test]
@@ -2540,4 +2557,27 @@ fn fill_uses_posted_mark_for_open_add_partial_and_flip() {
     assert_eq!(engine.account_snapshot(uid).unwrap().cash, 600_000_000);
     fill(Side::Sell, 7900, 2_000_000);
     check(-100_000_000);
+}
+
+#[test]
+fn reserved_close_lots_survive_partial_fills_and_block_conflicting_trades_and_adl() {
+    use lightning_model::OrderReason;
+    use crate::risk::AdlReservation;
+    let (engine, uid) = make_engine_with_account(1000);
+    engine.on_fill(uid, 1, Side::Buy, 8000, 10, 0, NOTIONAL_SCALE, 10, 50, 0);
+    let close = |id, qty| engine.reserve_close(uid, id, 1, Side::Sell, qty);
+    close(10, 6).unwrap();
+    close(11, 4).unwrap();
+    assert_eq!(engine.reserve_order(uid, 1, 10, Some((1, Side::Sell))), Err(OrderReason::AccountRestricted));
+    let adl = AdlReservation { instrument_id: 1, bankrupt_user_id: 11, bankrupt_epoch: 1, ioc_order_id: 9, bankrupt: false };
+    assert!(!engine.try_reserve_adl_account(uid, adl));
+    engine.on_fill(uid, 1, Side::Sell, 8000, 2, 0, NOTIONAL_SCALE, 10, 50, 0);
+    engine.release_close(uid, 10, Some(2));
+    assert_eq!(close(12, 1), Err(OrderReason::ReduceOnlyWouldIncrease));
+    engine.release_close(uid, 10, None);
+    close(12, 4).unwrap();
+    engine.release_close(uid, 11, None);
+    engine.release_close(uid, 12, None);
+    assert!(engine.try_reserve_adl_account(uid, adl));
+    assert_eq!(close(13, 1), Err(OrderReason::AccountRestricted));
 }

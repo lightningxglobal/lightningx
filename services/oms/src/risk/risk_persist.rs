@@ -293,6 +293,15 @@ pub(crate) async fn hydrate_with_pending_transfers(
         .await?;
     let stats = hydrate_on(engine, &mut tx, shard).await?;
     crate::runtime::preload_open_orders(&mut tx, shard, open_orders).await?;
+    for m in open_orders.iter().filter(|m| m.reduce_only) {
+        let symbol = lightning_transport::unpack_str16(&m.symbol).unwrap();
+        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
+        let ordered = rules.quantity_to_lots(m.quantity).map_err(anyhow::Error::msg)?;
+        let filled = if m.filled == 0.0 { 0 } else { rules.quantity_to_lots(m.filled).map_err(anyhow::Error::msg)? };
+        let lots = ordered - filled;
+        anyhow::ensure!(lots > 0, "invalid outstanding close quantity for order {}", m.key());
+        engine.restore_close(m.user_id, *m.key(), lightning_transport::wire::instruments::id_of(&m.symbol), m.side, lots);
+    }
     super::adl_reservation::restore_committed(&mut tx, engine, shard, external_adl, open_orders).await?;
     let pending = TransferRepository::pending_for_shard_on(
         &mut *tx,

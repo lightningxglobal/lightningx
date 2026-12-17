@@ -23,12 +23,51 @@ impl RiskEngine {
         user_id: i64,
         initial_margin_atoms: i64,
     ) -> Result<i64, lightning_model::OrderReason> {
-        self.reserve_order(user_id, initial_margin_atoms, u8::MAX, false)
+        self.reserve_order(user_id, initial_margin_atoms, u8::MAX, None)
     }
 
-    /// Only the owner may set closing after validating direction and lots.
+    /// The OMS serializes validation with fills under the account's state lock.
+    pub fn reserve_close(
+        &self, user: i64, order: u64, symbol: u16, side: lightning_model::Side, lots: i64,
+    ) -> Result<(), lightning_model::OrderReason> {
+        use lightning_model::OrderReason;
+        if self.lazy_valuation() {
+            self.refresh_admission(user);
+        }
+        let allowed = self.check_reduce_only(user, symbol, side, i64::MAX)?;
+        let mut account = self.accounts.get_mut(&user).ok_or(OrderReason::AccountRestricted)?;
+        if !account.can_place_order() || ((account.close_only || account.max_leverage.is_some())
+            && (account.has_closes() || account.order_margin.load(Ordering::Relaxed) != 0)) {
+            return Err(OrderReason::AccountRestricted);
+        }
+        let reserved: i64 = account.closes.iter().filter(|c| c.symbol == symbol).map(|c| c.lots).sum();
+        if lots <= 0 || lots > allowed - reserved {
+            return Err(OrderReason::ReduceOnlyWouldIncrease);
+        }
+        account.closes.push(super::super::types::CloseReservation { order, symbol, side, lots });
+        Ok(())
+    }
+
+    pub fn restore_close(&self, user: i64, order: u64, symbol: u16, side: lightning_model::Side, lots: i64) {
+        if let Some(mut account) = self.accounts.get_mut(&user) {
+            account.closes.push(super::super::types::CloseReservation { order, symbol, side, lots });
+        }
+    }
+
+    /// None releases the remainder after cancellation, rejection or completion.
+    pub fn release_close(&self, user: i64, order: u64, fill: Option<i64>) {
+        let Some(mut account) = self.accounts.get_mut(&user) else { return };
+        let Some(i) = account.closes.iter().position(|c| c.order == order) else { return };
+        if let Some(lots) = fill {
+            account.closes[i].lots -= lots;
+            if account.closes[i].lots > 0 { return; }
+        }
+        account.closes.swap_remove(i);
+    }
+
     pub fn reserve_order(
-        &self, user_id: i64, initial_margin_atoms: i64, leverage: u8, closing: bool,
+        &self, user_id: i64, initial_margin_atoms: i64, leverage: u8,
+        market: Option<(u16, lightning_model::Side)>,
     ) -> Result<i64, lightning_model::OrderReason> {
         use lightning_model::OrderReason;
         use std::sync::atomic::Ordering;
@@ -41,14 +80,8 @@ impl RiskEngine {
             .accounts
             .get(&user_id)
             .ok_or(OrderReason::InsufficientMargin)?;
-        let restricted = if closing {
-            // A REST close always reserves positive margin. Serialize restricted
-            // closes with any earlier reservation, including one awaiting publication.
-            (entry.close_only || entry.max_leverage.is_some())
-                && (initial_margin_atoms <= 0 || entry.order_margin.load(Ordering::Relaxed) != 0)
-        } else {
-            entry.close_only || entry.max_leverage.is_some_and(|cap| leverage > cap)
-        };
+        let restricted = entry.close_only || entry.max_leverage.is_some_and(|cap| leverage > cap)
+            || (entry.has_closes() && market.is_none_or(|(symbol, side)| entry.conflicts_with_close(symbol, side)));
         if restricted || !entry.can_place_order() {
             return Err(OrderReason::AccountRestricted);
         }

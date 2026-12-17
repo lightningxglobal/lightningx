@@ -397,9 +397,10 @@ pub(crate) fn run_return_recv(
                         );
                         // remember_runtime_order always zeros liq_price_ticks;
                         // restore it so on_fill settles the user at the correct price.
-                        if meta_ref.liq_price_ticks != 0 {
+                        if meta_ref.liq_price_ticks != 0 || meta_ref.terms.flags.reduce_only() {
                             if let Some(mut entry) = order_meta_cache.get_mut(&order_id) {
                                 entry.liq_price_ticks = meta_ref.liq_price_ticks;
+                                entry.reduce_only = meta_ref.terms.flags.reduce_only();
                             }
                         }
                     }
@@ -495,6 +496,7 @@ pub(crate) fn run_return_recv(
                         liq_price_ticks: m.liq_price_ticks,
                         cancel_reason: None,
                         recovered_pending_trigger: false,
+                        reduce_only: m.terms.flags.reduce_only(),
                         time_in_force: m.terms.time_in_force,
                         client_order_id: m.client_order_id,
                     })
@@ -1028,6 +1030,9 @@ pub(crate) fn run_return_recv(
                                 }
                                 None => count_fill_missing_trade_id(order_id),
                             }
+                            if meta.reduce_only {
+                                risk_engine.release_close(meta.user_id, order_id, Some(fq_lots));
+                            }
                             risk_engine.charge_fee(meta.user_id, taker_fee);
                             // S1.3: persist the margin state this fill
                             // produced. Absolute-state frames (position
@@ -1124,6 +1129,12 @@ pub(crate) fn run_return_recv(
                         public_to_engine_recv.remove(&client_order_id)
                     {
                         engine_to_public_recv.remove(&engine_order_id);
+                    }
+                    if let Some(meta) = audit_meta.filter(|m| m.reduce_only) {
+                        risk_engine.release_close(meta.user_id, client_order_id, None);
+                        if order_id != client_order_id {
+                            risk_engine.release_close(meta.user_id, order_id, None);
+                        }
                     }
                     remove_runtime_order(&order_meta_cache, order_id, client_order_id);
                 }

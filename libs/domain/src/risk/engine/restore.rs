@@ -56,6 +56,7 @@ pub fn restore_account(
         // sets it, preventing false liquidations from stale equity right
         // after hydration.
         mark_price_ever_updated: false,
+        closes: Vec::new(),
         adl_reservation: None,
         admission_key: AtomicU64::new(0),
         version: AtomicU64::new(version),
@@ -95,7 +96,7 @@ impl RiskEngine {
         let prior = position.get();
         if account.adl_reservation.as_deref() != Some(&reservation)
             || account.version.load(Ordering::Relaxed).checked_add(1)? != receipt.version
-            || account.order_margin.load(Ordering::Relaxed) != 0
+            || account.has_closes() || account.order_margin.load(Ordering::Relaxed) != 0
             || lots >= prior.qty_lots || cost > prior.cost_atoms || position_margin > prior.initial_margin
             || account.used_margin.checked_sub(prior.initial_margin - position_margin)? != receipt.used_margin
             || receipt.used_margin < 0

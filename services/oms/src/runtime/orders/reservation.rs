@@ -15,6 +15,9 @@ pub(crate) fn release_rejected_reservation(
     if meta.initial_margin_atoms > 0 && meta.liq_price_ticks == 0 {
         risk_engine.release_order_margin(meta.user_id, meta.initial_margin_atoms);
     }
+    if meta.terms.flags.reduce_only() {
+        risk_engine.release_close(meta.user_id, order_id, None);
+    }
     if meta.liq_price_ticks != 0 {
         risk_engine.rearm_liquidation(meta.user_id);
     }

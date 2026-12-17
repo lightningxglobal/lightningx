@@ -312,6 +312,15 @@ pub(crate) async fn handle_place_order(
     }
 }
 
+// REST may be dropped before its async continuation ever reaches the send queue.
+struct PendingClose(Arc<lightning_domain::risk::RiskEngine>, i64, u64);
+
+impl Drop for PendingClose {
+    fn drop(&mut self) {
+        if self.2 != 0 { self.0.release_close(self.1, self.2, None); }
+    }
+}
+
 fn prepare_order(
     s: AppState,
     user_id: i64,
@@ -441,16 +450,28 @@ fn prepare_order(
     if !crate::runtime::persist_admits(s.persist_pub.as_deref()) {
         return Err(OrderReason::SystemBusy);
     }
-    if let Err(reason) = s
-        .risk_engine
-        .reserve_order(user_id, initial_margin_atoms, rules.default_leverage, req.reduce_only)
-    {
-        return Err(reason);
-    }
-
+    let initial_margin_atoms = if req.reduce_only {
+        0
+    } else {
+        s.risk_engine.reserve_order(user_id, initial_margin_atoms, rules.default_leverage,
+            Some((instrument, engine_side)))?
+    };
     let Some(id) = s.next_order_id.take() else {
         s.risk_engine.release_order_margin(user_id, initial_margin_atoms);
         return Err(OrderReason::SystemBusy);
+    };
+    let pending_close = if req.reduce_only {
+        s.risk_engine.reserve_close(user_id, id, instrument, engine_side, fixed_shape.quantity_lots)?;
+        let guard = PendingClose(s.risk_engine.clone(), user_id, id);
+        // A normal order can trade first and invalidate a resting close. Check
+        // after reserving lots, paired with the sender's check after insertion.
+        if s.live_orders.iter().any(|m| m.user_id == user_id && m.symbol == sym16
+            && m.side == engine_side && !m.reduce_only) {
+            return Err(OrderReason::ReduceOnlyWouldIncrease);
+        }
+        Some(guard)
+    } else {
+        None
     };
     let rest_order_id = id as i64;
     let db_order_id = rest_order_id;
@@ -540,6 +561,10 @@ fn prepare_order(
         // REST POST no longer does its own synchronous INSERT, the spin
         // thread is the sole writer to PG for these rows.
         s.pending_meta.insert(db_order_id as u64, meta);
+        // From here the normal rejection and terminal handlers own the reservation.
+        if let Some(mut guard) = pending_close {
+            guard.2 = 0;
+        }
 
         let (tx, rx) = oneshot::channel::<OrderUpdateMsg>();
         s.pending_orders.insert(db_order_id as u64, tx);
@@ -834,6 +859,28 @@ mod client_order_id_tests {
         let response = place_request(&state, uid, req).await.unwrap();
         assert_eq!(body(response).await["reason"], OrderReason::ReduceOnlyWouldIncrease.name());
         assert!(state.aeron_cmd_tx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reduce_only_without_free_cash_reserves_lots_once() {
+        for fee in [0, 1] {
+            let uid = 7;
+            let state = crate::entry::rest::test_state(uid);
+            let id = lightning_transport::wire::instruments::ensure(&lightning_transport::pack_str16("BTC_USDT"));
+            let engine = &state.risk_engine;
+            engine.initialize_account(uid, 50 * ONE_USDT);
+            engine.check_and_reserve_margin(uid, 50 * ONE_USDT).unwrap();
+            engine.on_fill(uid, id, Side::Sell, 5_000_000, 10_000, 50 * ONE_USDT, 1_000_000, 10, 50, 0);
+            engine.charge_fee(uid, fee);
+            let close = || prepare_order(state.clone(), uid, PlaceOrderRequest {
+                reduce_only: true, ..request("close")
+            }, chrono::Utc::now());
+            let pending = close().expect("a pure close does not need spare collateral");
+            assert_eq!(engine.account_snapshot(uid).unwrap().order_margin, 0);
+            assert!(matches!(close(), Err(OrderReason::ReduceOnlyWouldIncrease)));
+            drop(pending);
+            assert!(close().is_ok(), "dropping before submission returns the lots");
+        }
     }
 
     #[tokio::test]

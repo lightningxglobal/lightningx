@@ -9,7 +9,7 @@ impl RiskEngine {
     pub fn try_reserve_adl_account(&self, user_id: i64, reservation: AdlReservation) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(mut account) = self.accounts.get_mut(&user_id) else { return false };
-        if account.liquidation_blocked || account.adl_reserved() || account.order_margin.load(Relaxed) != 0 {
+        if account.liquidation_blocked || account.has_closes() || account.adl_reserved() || account.order_margin.load(Relaxed) != 0 {
             return false;
         }
         account.adl_reservation = Some(Box::new(reservation));
@@ -235,7 +235,7 @@ impl RiskEngine {
             .filter(|uid| {
                 self.accounts
                     .get(uid)
-                    .map(|a| a.status == RiskStatus::Bankruptcy && !a.liquidation_blocked)
+                    .map(|a| a.status == RiskStatus::Bankruptcy && !a.liquidation_blocked && !a.has_closes())
                     .unwrap_or(false)
             })
             .filter_map(|uid| {
@@ -280,6 +280,14 @@ impl RiskEngine {
                 };
                 {
                     let _guard = lock_user(cand_uid);
+                    // Bankruptcy already blocks new orders on the first leg.
+                    // Recheck the ranked candidate before either book changes.
+                    if self.accounts.get(&cand_uid).is_none_or(|a|
+                        a.liquidation_blocked || a.has_closes() || a.adl_reserved())
+                        || self.check_reduce_only(cand_uid, symbol, close_side_cand, take) != Ok(take)
+                    {
+                        continue;
+                    }
                     self.on_fill(
                         cand_uid,
                         symbol,
@@ -324,6 +332,7 @@ impl RiskEngine {
                 qty_left -= take;
             }
 
+            if qty_left != 0 { continue; }
             // Socialize whatever deficit remains: the account is zeroed,
             // the fund absorbs the loss (possibly going negative).
             let _guard = lock_user(bankrupt_uid);
@@ -657,8 +666,8 @@ impl RiskEngine {
                 }
                 if matches!(
                     acct.status,
-                    RiskStatus::Liquidating | RiskStatus::Liquidated | RiskStatus::Bankruptcy
-                ) {
+                    RiskStatus::Liquidating | RiskStatus::Liquidated
+                ) || (acct.status == RiskStatus::Bankruptcy && !acct.has_closes()) {
                     return None;
                 }
                 let equity = acct.equity;
@@ -671,6 +680,11 @@ impl RiskEngine {
                     crate::risk::assessment::margin_status(i128::from(equity), i128::from(maintenance_margin))
                 };
 
+                // A zero-margin close may still be executable. Route the account
+                // through cancellation before the local bankruptcy sweep.
+                let new_status = if new_status == RiskStatus::Bankruptcy && acct.has_closes() {
+                    RiskStatus::LiquidationPending
+                } else { new_status };
                 Some(Update {
                     user_id: acct.user_id,
                     old_status: acct.status,

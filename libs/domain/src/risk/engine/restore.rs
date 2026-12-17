@@ -109,6 +109,9 @@ impl RiskEngine {
             remaining.cost_atoms = cost;
             remaining.initial_margin = position_margin;
             remaining.liquidation_remainder = None;
+            if let Some(mark) = self.fill_mark(symbol) {
+                remaining.mark_price_ticks = mark;
+            }
             refresh_risk_fields(&mut remaining, rules.notional_scale, rules.maintenance_rate_bps);
             refresh_unrealized_pnl(&mut remaining, rules.notional_scale);
             remaining

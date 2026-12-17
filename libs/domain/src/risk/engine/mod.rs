@@ -227,12 +227,15 @@ fn compute_position_update(
     symbol: u16,
     fill_side: PositionSide,
     fill_price_ticks: i64,
+    mark: Option<i64>,
     fill_qty_lots: i64,
     fill_margin_atoms: i64,
     notional_scale: i64,
     leverage: u8,
     maintenance_rate_bps: i64,
 ) -> (Option<PositionRiskState>, i64, i64) {
+    let mark_price_ticks = mark.or_else(|| existing.map(|p| p.mark_price_ticks))
+        .filter(|&price| price > 0).unwrap_or(fill_price_ticks);
     let Some(pos) = existing else {
         // No existing position — open new.
         let notional = calc::calc_notional_atoms(fill_price_ticks, fill_qty_lots, notional_scale);
@@ -252,8 +255,10 @@ fn compute_position_update(
                 qty_lots: fill_qty_lots,
                 cost_atoms: notional, // open cost = fill value
                 entry_price_ticks: fill_price_ticks,
-                mark_price_ticks: fill_price_ticks,
-                unrealized_pnl: 0,
+                mark_price_ticks,
+                unrealized_pnl: calc::pnl_from_cost_atoms(
+                    fill_side, fill_qty_lots, notional, mark_price_ticks, notional_scale,
+                ),
                 initial_margin: fill_margin_atoms,
                 maintenance_margin: maint,
                 liquidation_price_ticks: liq,
@@ -267,7 +272,7 @@ fn compute_position_update(
     };
 
     let mut updated = pos.clone();
-    updated.mark_price_ticks = fill_price_ticks;
+    updated.mark_price_ticks = mark_price_ticks;
     updated.liquidation_remainder = None;
 
     if pos.side == fill_side {
@@ -331,8 +336,10 @@ fn compute_position_update(
                 qty_lots: remaining_qty,
                 cost_atoms: notional, // fresh side opens at the fill value
                 entry_price_ticks: fill_price_ticks,
-                mark_price_ticks: fill_price_ticks,
-                unrealized_pnl: 0,
+                mark_price_ticks,
+                unrealized_pnl: calc::pnl_from_cost_atoms(
+                    fill_side, remaining_qty, notional, mark_price_ticks, notional_scale,
+                ),
                 initial_margin: flip_margin,
                 maintenance_margin: maint,
                 liquidation_price_ticks: liq,

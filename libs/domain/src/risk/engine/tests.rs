@@ -2517,3 +2517,27 @@ fn account_controls_gate_new_risk_without_blocking_close_or_settlement() {
     engine.set_liquidation_blocked(uid, true);
     assert_eq!(reserve(10, true), Err(AccountRestricted));
 }
+
+#[test]
+fn fill_uses_posted_mark_for_open_add_partial_and_flip() {
+    let (engine, uid) = make_engine_with_account(24 * 100_000_000);
+    engine.set_mark_price(1, 8000, NOTIONAL_SCALE);
+    let fill = |side, ticks, lots| engine.on_fill_reserved(
+        uid, 1, side, ticks, lots, 0, 0, NOTIONAL_SCALE, 10, 50, 0);
+    let check = |upnl| {
+        let p = engine.positions.get(&(uid, 1)).unwrap();
+        assert_eq!(p.mark_price_ticks, 8000);
+        assert_eq!(p.unrealized_pnl, upnl);
+        let s = engine.account_snapshot(uid).unwrap();
+        assert_eq!(s.equity, s.cash + upnl);
+    };
+    fill(Side::Buy, 7900, 1_000_000);
+    check(100_000_000);
+    fill(Side::Buy, 8100, 1_000_000);
+    check(0);
+    fill(Side::Sell, 6200, 1_000_000);
+    check(0);
+    assert_eq!(engine.account_snapshot(uid).unwrap().cash, 600_000_000);
+    fill(Side::Sell, 7900, 2_000_000);
+    check(-100_000_000);
+}

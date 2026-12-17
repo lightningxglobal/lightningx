@@ -23,6 +23,15 @@ fn consume_remaining_isolated_margin(
 }
 
 impl RiskEngine {
+    // Read the local quote before taking a position guard. Executions determine
+    // cost and realized PnL only. They must not reprice the remaining position.
+    pub(super) fn fill_mark(&self, symbol: u16) -> Option<i64> {
+        if let Some(feed) = self.feed_marks.get() {
+            return feed.eligible_price(symbol, self.mark_stale_after_ms.load(Ordering::Relaxed));
+        }
+        self.mark_updated_symbols.get(&symbol).map(|m| m.price_ticks)
+    }
+
     /// Project one forced close at the agreed price while the OMS holds the
     /// account's state lock. Both legs use the same price and quantity.
     pub fn preview_adl_close(
@@ -37,7 +46,7 @@ impl RiskEngine {
             PositionSide::Short => PositionSide::Long,
         };
         let (mut remaining_position, mut released_margin, realized_pnl_atoms) = compute_position_update(
-            Some(&position), user_id, symbol, close_side, settle_ticks, qty_lots, 0,
+            Some(&position), user_id, symbol, close_side, settle_ticks, self.fill_mark(symbol), qty_lots, 0,
             notional_scale, position.leverage, maintenance_rate_bps,
         );
         let isolated = self.is_isolated(user_id, symbol);
@@ -162,6 +171,7 @@ impl RiskEngine {
             .map(|p| (p.unrealized_pnl, p.maintenance_margin, p.qty_lots, p.side != fill_side))
             .unwrap_or((0, 0, 0, false));
 
+        let mark = self.fill_mark(symbol);
         let (mut new_pos, mut released_used_margin, realized_pnl_cents) = {
             let existing = self.positions.get(&key);
             compute_position_update(
@@ -170,6 +180,7 @@ impl RiskEngine {
                 symbol,
                 fill_side,
                 settlement_price_ticks,
+                mark,
                 fill_qty_lots,
                 fill_margin_atoms,
                 notional_scale,

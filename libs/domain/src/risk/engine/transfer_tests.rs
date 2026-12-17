@@ -257,7 +257,7 @@ fn fill_off_mark_does_not_hide_a_floating_loss() {
     let engine = engine_with(10_000);
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
     engine.update_mark_price(sym(b"BTC_USDT"), 500, SCALE); // first mark: exactly 500
-    // Adding a lot at 1000 revalues the stored position at the fill price.
+    // Adding at 1000 keeps both lots valued at the mark of 500.
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
     assert_eq!(
         engine
@@ -265,7 +265,7 @@ fn fill_off_mark_does_not_hide_a_floating_loss() {
             .get(&(UID, sym(b"BTC_USDT")))
             .unwrap()
             .unrealized_pnl,
-        0
+        -1000
     );
     let view = engine.account_view(UID).unwrap();
     assert_eq!(view.unrealized_pnl, -1000); // 2 lots × (500 − 1000)
@@ -315,17 +315,18 @@ fn stored_view_matches_the_marked_view_once_marks_are_applied() {
     assert_eq!(engine.stored_account_view(2), None);
 }
 
-/// The stored view is indicative between a fill and the next mark tick: a
-/// long bought above the mark carries no stored loss yet, so its pushed
-/// `transferable` exceeds what a transfer out allows, and the transfer
-/// re-checks at the mark and refuses it.
+/// The fill snapshot uses the current mark. A subsequent price drop can
+/// still lower transferable cash before the customer submits a transfer.
 #[test]
 fn stored_transferable_is_indicative_and_the_transfer_rechecks() {
     let engine = engine_with(1000);
     engine.update_mark_price(sym(b"BTC_USDT"), 950, SCALE);
     open_long(&engine, sym(b"BTC_USDT"), 1000, 100);
     let stored = engine.stored_account_view(UID).unwrap();
+    assert_eq!(stored.transferable, 850);
+    engine.set_mark_price(sym(b"BTC_USDT"), 900, SCALE);
     let marked = engine.account_view(UID).unwrap();
+    assert_eq!(marked.transferable, 800);
     assert!(
         stored.transferable > marked.transferable,
         "{stored:?} vs {marked:?}"

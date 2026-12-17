@@ -10,6 +10,7 @@ export default {
     saved: 'Anti-phishing code saved', removed: 'Anti-phishing code turned off',
   },
   passkeys: {
+    rename: 'Rename', save: 'Save name', unused: 'Never used', label: 'Device name (optional, up to 64 characters)',
     title: 'Passkeys', name: 'Passkey', manage: 'Manage', login: 'Sign in with a passkey',
     description: 'Use a fingerprint, face scan or device PIN to sign in.',
     warning: 'Changing passkeys signs out other sessions and pauses withdrawals for 24 hours.',

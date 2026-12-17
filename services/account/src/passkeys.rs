@@ -49,7 +49,7 @@ pub async fn list(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>
     let (a, mut tx) = authorize(&s.db, &h).await?;
     let keys: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',id::text,'created_at',created_at,
-        'last_used',last_used) FROM account_passkeys WHERE user_id=$1 ORDER BY id DESC",
+        'name',display_name,'last_used',last_used) FROM account_passkeys WHERE user_id=$1 ORDER BY id DESC",
     )
     .bind(a.uid)
     .fetch_all(&mut *tx)
@@ -90,6 +90,8 @@ pub async fn register_start(State(s): State<AppState>, h: HeaderMap) -> Result<J
 pub struct Registration {
     ticket: Uuid,
     credential: RegisterPublicKeyCredential,
+    #[serde(default)]
+    name: String,
     code: String,
 }
 
@@ -99,6 +101,7 @@ pub async fn register_finish(
     JsonBody(req): JsonBody<Registration>,
 ) -> Result<Json<Value>> {
     let (a, mut tx) = authorize(&s.db, &h).await?;
+    let name = label(&req.name)?;
     let (_, version) = owner(&mut tx, a.uid).await?;
     let (state, handle): (sqlx::types::Json<PasskeyRegistration>, Uuid) = sqlx::query_as(
         "DELETE FROM account_webauthn WHERE ticket=$1 AND registration_sid=$2 AND security_version=$3
@@ -112,12 +115,13 @@ pub async fn register_finish(
         .check(tx, a.uid, None, &req.code, &req.code)
         .await?;
     sqlx::query(
-        "INSERT INTO account_passkeys(user_id,handle,credential_id,credential) VALUES($1,$2,$3,$4)",
+        "INSERT INTO account_passkeys(user_id,handle,credential_id,credential,display_name) VALUES($1,$2,$3,$4,$5)",
     )
     .bind(a.uid)
     .bind(handle)
     .bind(key.cred_id().as_slice())
     .bind(json!(key))
+    .bind(name)
     .execute(&mut *tx)
     .await?;
     sessions::security_changed(&mut tx, &a, "passkey_added").await?;
@@ -154,6 +158,52 @@ pub async fn remove(
     sessions::security_changed(&mut tx, &a, "passkey_removed").await?;
     tx.commit().await?;
     Ok(Json(json!({"removed":true})))
+}
+
+fn label(value: &str) -> Result<&str> {
+    let name = value.trim();
+    if name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(Failure::Input);
+    }
+    Ok(name)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rename {
+    id: String,
+    name: String,
+}
+
+// Renaming changes display metadata only, never credentials or privileges.
+pub async fn rename(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    JsonBody(req): JsonBody<Rename>,
+) -> Result<Json<Value>> {
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    let name = label(&req.name)?;
+    let id = req.id.parse::<i64>().map_err(|_| Failure::Input)?;
+    if sqlx::query("UPDATE account_passkeys SET display_name=$1 WHERE user_id=$2 AND id=$3")
+        .bind(name)
+        .bind(actor.uid)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        != 1
+    {
+        return Err(Failure::NotFound);
+    }
+    audit(&mut tx, actor.uid, "passkey_renamed").await?;
+    tx.commit().await?;
+    Ok(Json(json!({"id":req.id,"name":name})))
+}
+#[test]
+fn labels_are_short_and_single_line() {
+    assert_eq!(label(" Laptop ").unwrap(), "Laptop");
+    assert!(label("first\nsecond").is_err());
+    assert!(label(&"A".repeat(65)).is_err());
 }
 
 pub async fn login_start(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>> {

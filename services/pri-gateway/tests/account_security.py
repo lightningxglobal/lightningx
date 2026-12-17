@@ -157,8 +157,13 @@ def verify(root, env, call, sql, common, key, uid, seed):
     keys = 'auth/passkeys'
     start = call('POST', keys + '/register/start', {}, token)
     body = auth.respond(start, register=True)
-    call('POST', keys + '/register/finish', dict(body, code=otp()), token, alternate=True)
-    key_id = call('GET', keys, token=token)['keys'][0]['id']
+    call('POST', keys + '/register/finish', dict(body, code=otp(), name='Personal device'), token, alternate=True)
+    row = call('GET', keys, token=token)['keys'][0]
+    assert row['name']=='Personal device' and row['last_used'] is None
+    key_id = row['id']
+    call('PATCH', keys, dict(id=key_id,name='x'*65), token, 400)
+    call('PATCH', keys, dict(id=key_id,name='Other device'), user['token'],404)
+    call('PATCH', keys, dict(id=key_id,name='Office laptop'), token, alternate=True)
     assertion = auth.respond(call('POST', keys + '/login/start', {}))
     finish = keys + '/login/finish'
     frozen = auth.respond(call('POST', keys + '/login/start', {}))
@@ -168,10 +173,12 @@ def verify(root, env, call, sql, common, key, uid, seed):
     call('POST', finish, assertion, device='different', expected=401)
     token = complete(call('POST', finish, assertion, alternate=True))
     call('POST', finish, assertion, expected=401)
+    row = call('GET', keys, token=token)['keys'][0]
+    assert row['name']=='Office laptop' and row['last_used']
     call('DELETE', keys, dict(id=key_id, code=otp()), token)
     assert call('GET', keys, token=token)['keys'] == []
     events = call('GET', 'auth/history', token=token)['events']
-    assert {'passkey_added', 'passkey_removed'} <= {e['action'] for e in events}
+    assert {'passkey_added', 'passkey_removed', 'passkey_renamed'} <= {e['action'] for e in events}
     assert all(int(e['id']) < int(events[0]['id']) for e in call(
         'GET', 'auth/history?before=' + events[0]['id'], token=token)['events'])
     print('Passkey enrollment, MFA, replay rejection, removal and account history passed', flush=True)

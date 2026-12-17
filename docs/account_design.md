@@ -1,6 +1,6 @@
 # LightningX 用户账户与登录安全设计
 
-本文对应 Rust 账户服务及数据库迁移至 `077_account_security_upgrade` 的版本，供前端、后端、测试和运维共同使用。代码能力与部署状态分开记录。文中时间为当前实现值，测试环境的免验证和赠金开关不适用于生产。
+本文对应 Rust 账户服务及数据库迁移至 `081_passkey_name` 的版本，供前端、后端、测试和运维共同使用。代码能力与部署状态分开记录。文中时间为当前实现值，测试环境的免验证和赠金开关不适用于生产。
 
 **先看三个常见问题**
 
@@ -62,7 +62,7 @@ flowchart LR
 3. 用户、钱包、注册审计和初始会话共同提交。事务失败时不能留下半个账户。首次签发会话也会记录设备组合。
 4. 普通新账户未验证邮箱时，交易权限为只读。登录后调用 `POST auth/email/verify/send`，再调用 `POST auth/email/verify/confirm` 提交六位验证码。验证成功后刷新 JWT 并重连私有 WebSocket。已有用户及显式开启赠金的测试账户有过渡例外，不能只用测试账号验证准入。
 
-注册、Google 首次设密、改密和找回密码在所有环境要求至少 8 个 Unicode 字符，最多 128 个 UTF-8 字节，包含 ASCII 大写、小写、数字和标点各至少一项，拒绝常见密码 P@ssw0rd。新密码采用 Argon2id（19 MiB、2 轮、并行度 1，独立随机盐）。登录保留旧密码规则，PBKDF2-SHA256 或不足 72 字节的 bcrypt 密码验证成功后，在用户锁内核对原摘要再升级。bcrypt 的截断边界有歧义，达到或超过 72 字节须主动改密才能迁移。摘要升级不代替 MFA。密码计算放在阻塞任务池，每个进程最多并行 4 个，等待许可超过 2 秒返回忙。见 [services/account/src/identity.rs](../services/account/src/identity.rs)。
+注册、Google 首次设密、改密和找回密码在所有环境要求至少 8 个 Unicode 字符，最多 128 个 UTF-8 字节，包含 ASCII 大写、小写、数字和标点各至少一项，拒绝常见弱密码及其大小写、数字与符号前后缀、常用字符替换变体。新密码采用 Argon2id（默认 19 MiB、2 轮、并行度 1，独立随机盐）。登录保留旧密码规则，PBKDF2-SHA256 或不足 72 字节的 bcrypt 密码验证成功后，在用户锁内核对原摘要再升级。bcrypt 的截断边界有歧义，达到或超过 72 字节须主动改密才能迁移。摘要升级不代替 MFA。密码计算放在阻塞任务池，每个进程最多并行 4 个，等待许可超过 2 秒返回忙。见 [services/account/src/identity.rs](../services/account/src/identity.rs)。
 
 ### 3.2 密码和 Google 两个入口
 
@@ -453,7 +453,7 @@ python3 scripts/enable-gmail.py
 
 ## 密钥轮换与升级顺序
 
-先应用迁移 077，再升级全部账户副本。旧程序不能验证 Argon2id，切换写入后不可直接回滚到仅认识旧摘要的程序。升级前备份数据库及独立密钥，确保所有登录入口使用支持新摘要的实例。更新 pri-gateway、Nginx 私有路由和 web-exchange 后再开放 Passkey。
+先顺序应用迁移至 081，再升级全部账户副本。旧程序不能验证 Argon2id，切换写入后不可直接回滚到仅认识旧摘要的程序。升级前备份数据库及独立密钥，确保所有登录入口使用支持新摘要的实例。更新 pri-gateway、Nginx 私有路由和 web-exchange 后再开放 Passkey。
 
 1. 原有 `ACCOUNT_TOTP_KEY` 默认对应版本 1。为新版本生成独立的 32 字节随机密钥，以 64 位小写十六进制通过密钥管理系统注入 `ACCOUNT_TOTP_KEY_2`。不要覆盖旧版本。
 2. `ACCOUNT_TOTP_CONFIG` 指向私有 JSON 文件。先在每个副本配置 `{"active":1,"keys":{"1":"ACCOUNT_TOTP_KEY","2":"ACCOUNT_TOTP_KEY_2"}}`，确认每台的版本和密钥一致后，再将 active 改为 2 并滚动重启。启动时每个已有版本抽取一条密文验证。
@@ -464,3 +464,35 @@ python3 scripts/enable-gmail.py
 Prometheus 使用 job 名 `account-service` 抓取各副本内网 `/metrics`。在 rule_files 加载 [ops/alerts/exchange_alerts.yml](../ops/alerts/exchange_alerts.yml)，由 Alertmanager 处理 warning 和 page。不要经公网转发指标。失败、过期、配置不可用、积压、限频和密钥轮换失败分别告警。sent 只表示服务商接受或本地写入成功，不能确认进收件箱。限频计数反映应用拦截，供应商拒绝计入投递失败。队列指标只覆盖异步安全通知，多副本共享队列时取最大值，不能求和。
 
 开发或自动化测试可设置 `EXCHANGE_ENV=test` 或 `development`，用 `mktemp -d` 创建独立的 0700 目录。让 `ACCOUNT_MAIL_CONFIG` 指向 `{"mail":{"provider":"capture","directory":"/absolute/private/test-directory"}}`。服务只写 0600 的 JSON 文件，含 to、subject 和 text，不连接邮件服务。文件包含真实可用的测试验证码，只连接隔离测试库，测试后删除目录。未显式选择开发或测试环境时拒绝启动此模式。
+
+## 账户多网关部署与运维
+
+顺序执行 078（过期索引）、079（邮件投递）、080（登录分析索引）、081（Passkey 名称）。以下以 CONFIG 结尾的变量均指向启动时读取的 JSON 文件。先部署能发送凭据的网关，再切换账户服务，最后升级前端。网关认证仅用于账户 HTTP 转发，无需改动 OMS 或撮合。
+
+### 网关身份
+
+- 账户实例设置 ACCOUNT_GATEWAY_CONFIG，例如 `{"7":"ACCOUNT_GW7","8":"ACCOUNT_GW8"}`。在账户进程中分别注入两个不同的随机 32 字节密钥，编码为 64 个十六进制字符。不要把值写入配置仓库或访问日志。
+- 每个 pri-gateway 设置 GATEWAY_ID 及其自己的 GATEWAY_ACCOUNT_TOKEN，后者与对应的账户进程变量逐字符相同。只向本机回环地址允许 HTTP，跨机 GATEWAY_ACCOUNT_URL 必须使用 HTTPS，由内网 TLS 代理转至同机账户进程。禁止公网访问内部入口、健康和指标端点。
+- 除 /health、/metrics 外，账户服务检查网关身份，缺失或错误返回 403。密钥为可复用凭据，独立于用户登录和管理员授权。轮换时可用新 ID 加入信任表、重启加载、切流后再撤销旧 ID。仅 EXCHANGE_ENV 为 development 或 test 且账户监听回环地址时可以不配置认证。
+- 内部管理路径统一为 pri-gateway 的 `/internal/v1/account`，两端配置 ACCOUNT_ADMIN_TOKEN，账户端配置 ACCOUNT_ADMIN_ACTOR。管理员使用 Bearer 凭据，禁止向普通用户或浏览器暴露。
+
+### 数据保留与邮件排查
+
+ACCOUNT_RETENTION_CONFIG 默认 `{"interval_seconds":60,"batch":2000,"session_days":30}`。按表短事务清理，跳过已锁行。满批后 100 ms 继续。管理员 POST /retention/run 执行一轮并返回各表清理数。会话过期后保留 30 天，邮件限频记录保留 1 小时，投递元数据保留 30 天。过期登录票据、挑战、签名、验证码和未启用的验证器临时数据按失效时间清理，保留仍在锁定期的记录。已知设备和追加式审计仍会增长。导出有用户主体的审计行时，在受限目录按 UTC 日期执行，妥善保护导出的 IP 和详情。此命令不删除数据。
+
+```sh
+umask 077
+psql -X -q -v ON_ERROR_STOP=1 -v day=2026-12-17 -f scripts/export-account-audit.sql > account-2026-12-17.csv
+```
+
+管理员 GET /users/{uid}/mail 查看最近 50 条尝试，以最末 id 作为 before 翻页，pending 独立展示最近 50 条待投递通知。accepted 表示服务商接受，不能据此断定进入收件箱。captured 表示本地捕获，failed 表示失败，expired 表示超时。接口不返回邮箱、正文、验证码或防钓鱼码。POST /mail/{notice_id}/retry 只提前调度一小时内已失败且仍在等待重试的安全通知，尝试不足 60 次才允许。重复请求或不符合条件返回 409。验证码须由用户重新申请。
+
+### 密码和设备
+
+ACCOUNT_ARGON2_CONFIG 默认 `{"memory_kib":19456,"iterations":2,"parallelism":1,"slots":4,"wait_ms":2000}`。slots 限制单进程同时执行的哈希数，wait_ms 限制等待槽位的时间。登录成功后，仅在三个成本参数均不下降且至少一项提高时更新原 Argon2id 摘要。容量测量见 [docs/account_argon2_benchmark.md](account_argon2_benchmark.md)。
+
+安全历史在登录时记录新地址、新地址与浏览器组合、最近 15 分钟至少三次失败。标记供用户判断，共享出口、网络切换也会影响识别。Passkey 注册可传 name，修改名称用 PATCH /api/pri/v1/auth/passkeys，传字符串 id 和 name（最多 64 字符）。只允许修改本人的显示名称。列表显示创建时间和最后使用时间，空值显示从未使用。
+
+### 计划维护
+
+ACCOUNT_MAINTENANCE_CONFIG 可设置启动状态 `{"paused":true}`，默认开放。逐个实例 POST /maintenance 设置 paused，GET /maintenance 核对 pid、paused 和 in_flight，等待所有受控请求排空再升级。期间新登录、注册和普通写操作返回 503 account_maintenance，允许查询、退出、撤销会话、删除 API Key、自助冻结。后台投递和清理仍运行，不能据此认定数据库已停写。恢复时逐个 POST `{"paused":false}` 并检查查询和登录。运行中切换仅在该进程有效，重启重新读取启动配置。

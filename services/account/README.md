@@ -1,8 +1,10 @@
 # 账户服务与邮箱认证
 
-对外入口统一为 Nginx → pri-gateway → account-service。部署前通过现有迁移入口顺序执行至 `migrations/077_account_security_upgrade.sql`。只在内网开放账户服务，默认地址为 `127.0.0.1:4030`。网关的 `GATEWAY_ACCOUNT_URL` 指向该地址，网关、账户服务及查询服务使用同一套数据库与 JWT 签名配置。账户服务不可用时，网关返回 502。登录和邮件操作不经过 OMS。
+对外入口统一为 Nginx → pri-gateway → account-service。部署前通过现有迁移入口顺序执行至 `migrations/081_passkey_name.sql`。只在内网开放账户服务，默认地址为 `127.0.0.1:4030`。网关的 `GATEWAY_ACCOUNT_URL` 指向该地址，网关、账户服务及查询服务使用同一套数据库与 JWT 签名配置。账户服务不可用时，网关返回 502。登录和邮件操作不经过 OMS。
 
 ## 配置
+
+先按 [docs/account_design.md](../../docs/account_design.md#账户多网关部署与运维) 配置 ACCOUNT_GATEWAY_CONFIG 和各网关 GATEWAY_ACCOUNT_TOKEN。仅显式开发或测试环境的回环监听允许省略信任文件。
 
 - 在 Google Cloud 创建 Web 客户端，填入实际用户访问的前端来源，包含协议和非默认端口。将客户端 ID 写入账户服务的 `GOOGLE_CLIENT_ID`。前端按需加载 [Google Identity Services](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)，使用 JavaScript 回调。如果网关配置了内容安全策略，需允许 Google 登录脚本和弹窗。
 - 邮件配置见下方。未配置时，发送邮箱验证码返回 503。
@@ -31,7 +33,7 @@
 
 ## 二次验证
 
-按顺序执行迁移至 `migrations/077_account_security_upgrade.sql`，所有账户实例通过密钥管理系统注入同一 `ACCOUNT_TOTP_KEY`（32 字节随机密钥，64 个小写十六进制字符）。备份该密钥。丢失密钥会使已绑定账户无法完成验证，不能直接替换密钥。验证器按 30 秒时间步工作，服务主机需要对时。
+按顺序执行迁移至 `migrations/081_passkey_name.sql`，所有账户实例通过密钥管理系统注入同一 `ACCOUNT_TOTP_KEY`（32 字节随机密钥，64 个小写十六进制字符）。备份该密钥。丢失密钥会使已绑定账户无法完成验证，不能直接替换密钥。验证器按 30 秒时间步工作，服务主机需要对时。
 
 密码与 Google 登录返回 `kind=mfa` 时，客户端保留 ticket，5 分钟内向 `/api/pri/v1/auth/login/mfa` 提交 ticket 和 code。email 使用邮件码，totp 使用动态码或一次性恢复码，totp_email 还需提供 email_code。设备识别使用网关提供的来源地址及浏览器摘要。代理部署须配置可信代理与真实客户端地址。
 

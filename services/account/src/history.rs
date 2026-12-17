@@ -53,7 +53,7 @@ pub async fn list(
           'totp_enabled','totp_disabled','recovery_code_used','recovery_codes_regenerated',
           'self_frozen','self_unfrozen','email_changed','notification_prefs_changed',
           'anti_phishing_changed','withdrawal_address_added','withdrawal_address_removed',
-          'passkey_added','passkey_removed','key_created','key_revoked')
+          'passkey_added','passkey_renamed','passkey_removed','key_created','key_revoked')
          ORDER BY id DESC LIMIT 50")
         .bind(actor.uid).bind(page.before.unwrap_or(i64::MAX)).fetch_all(&mut *tx).await?;
     tx.commit().await?;

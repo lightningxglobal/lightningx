@@ -64,7 +64,7 @@ fn router(state: AppState) -> Router {
         .route("/api/auth/withdrawal-addresses",get(settings::addresses).post(settings::add))
         .route("/api/auth/withdrawal-addresses/:id",axum::routing::delete(settings::remove))
         .route("/api/auth/history",get(history::list))
-        .route("/api/auth/passkeys",get(passkeys::list).delete(passkeys::remove))
+        .route("/api/auth/passkeys",get(passkeys::list).patch(passkeys::rename).delete(passkeys::remove))
         .route("/api/auth/passkeys/register/start",post(passkeys::register_start))
         .route("/api/auth/passkeys/register/finish",post(passkeys::register_finish))
         .route("/api/auth/passkeys/login/start",post(passkeys::login_start))

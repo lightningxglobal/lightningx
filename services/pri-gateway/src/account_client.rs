@@ -31,7 +31,7 @@ pub(super) fn requires_token(path: &str, method: &Method) -> Option<Result<bool,
         "/api/auth/totp/pending" => (method == Method::DELETE,true),
         "/api/auth/recovery-codes" => (method == Method::GET,true),
         "/api/auth/history" => (method == Method::GET, true),
-        "/api/auth/passkeys" => (matches!(*method,Method::GET|Method::DELETE), true),
+        "/api/auth/passkeys" => (matches!(*method,Method::GET|Method::PATCH|Method::DELETE), true),
         "/api/auth/passkeys/register/start" | "/api/auth/passkeys/register/finish" => (method == Method::POST, true),
         "/api/auth/passkeys/login/start" | "/api/auth/passkeys/login/finish" |
         "/api/auth/login/mfa" | "/api/auth/google/nonce"

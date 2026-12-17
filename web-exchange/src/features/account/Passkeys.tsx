@@ -7,7 +7,7 @@ import { OTP_RE } from './common'
 import type { SignIn } from './GoogleButton'
 
 type Challenge<T> = { ticket: string; options: { publicKey: T } }
-type Key = { id: string; created_at: string; last_used: string | null }
+type Key = { name: string; id: string; created_at: string; last_used: string | null }
 type Keys = { enabled: boolean; keys: Key[] }
 
 function supported() {
@@ -42,6 +42,8 @@ export function PasskeyLogin({ onLogin }: { onLogin: (r: SignIn) => void }) {
 export function Passkeys({ token, totp }: { token: string; totp: boolean }) {
   const { t } = useTranslation('account')
   const [data, setData] = useState<Keys>()
+  const [name, setName] = useState('')
+  const [rename, setRename] = useState(false)
   const [operation, setOperation] = useState<string>()
   const [code, setCode] = useState('')
   const [error, setError] = useState<unknown>()
@@ -54,7 +56,9 @@ export function Passkeys({ token, totp }: { token: string; totp: boolean }) {
     })
     return () => controller.abort()
   }, [token, reload])
-  const select = (id?: string) => {
+  const select = (id?: string, label?: string) => {
+    setRename(label !== undefined)
+    setName(label ?? '')
     setCode('')
     setSent(false)
     setError(undefined)
@@ -69,12 +73,14 @@ export function Passkeys({ token, totp }: { token: string; totp: boolean }) {
         setSent(true)
         return
       }
-      if (adding) {
+      if (rename) {
+        await read('auth/passkeys', token, { id: operation, name }, undefined, 'PATCH')
+      } else if (adding) {
         const r = await read<Challenge<PublicKeyCredentialCreationOptionsJSON>>('auth/passkeys/register/start', token, {})
         const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(r.options.publicKey)
         const key = await navigator.credentials.create({ publicKey })
         if (!(key instanceof PublicKeyCredential)) return
-        await read('auth/passkeys/register/finish', token, { ticket: r.ticket, credential: key.toJSON(), code })
+        await read('auth/passkeys/register/finish', token, { ticket: r.ticket, credential: key.toJSON(), code, name })
       } else {
         await read('auth/passkeys', token, { id: operation, code }, undefined, 'DELETE')
       }
@@ -88,19 +94,24 @@ export function Passkeys({ token, totp }: { token: string; totp: boolean }) {
     {error !== undefined && <ErrorNotice error={error} />}
     {data && (!data.enabled || !supported()) && <Notice kind="warn">{t('passkeys.disabled')}</Notice>}
     {data?.keys.map((key) => <div className="acct-step" key={key.id}>
-      <strong>{t('passkeys.name')} #{key.id}</strong>
+      <strong><bdi>{key.name || t('passkeys.name')}</bdi> #{key.id}</strong>
       <p>{t('passkeys.created')} {new Date(key.created_at).toLocaleString()}</p>
       {key.last_used && <p>{t('passkeys.used')} {new Date(key.last_used).toLocaleString()}</p>}
+      {!key.last_used && <p>{t('passkeys.unused')}</p>}
+      {!operation && <Button onClick={() => select(key.id, key.name)}>{t('passkeys.rename')}</Button>}
       {!operation && <Button onClick={() => select(key.id)}>{t('passkeys.remove')}</Button>}
     </div>)}
     {operation ? <>
+      {(adding || rename) && <TextInput label={t('passkeys.label')} value={name} autoComplete="off" onChange={(e) => setName(e.target.value)} />}
+      {!rename && <>
       <Notice kind="warn">{t('passkeys.warning')}</Notice>
       <TextInput label={totp ? t('field.totp') : t('field.emailCode')} value={code} inputMode="numeric" autoComplete="one-time-code" onChange={(e) => setCode(e.target.value)} />
       {!totp && <Button disabled={pending} onClick={() => void submit(true)}>{sent ? t('email.resendCode') : t('email.sendCode')}</Button>}
+      </>}
       <div className="acct-actions">
         <Button disabled={pending} onClick={() => select()}>{t('passkeys.cancel')}</Button>
-        <Button variant="primary" loading={pending} disabled={!OTP_RE.test(code)} onClick={() => void submit(false)}>
-          {adding ? t('passkeys.add') : t('passkeys.remove') + ' #' + operation}
+        <Button variant="primary" loading={pending} disabled={(!rename && !OTP_RE.test(code)) || [...name.trim()].length > 64} onClick={() => void submit(false)}>
+          {rename ? t('passkeys.save') : adding ? t('passkeys.add') : t('passkeys.remove') + ' #' + operation}
         </Button>
       </div>
     </> : data?.enabled && supported() && <Button onClick={() => select('add')}>{t('passkeys.add')}</Button>}

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+lightning-authorization = { path = "../../libs/authorization" }
 ipnet = "2"
 data-encoding = "2"
 ring = "0.17"

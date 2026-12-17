@@ -1,0 +1,5 @@
+syntax = "proto3";
+package authorization;
+service Authorization { rpc Read(Cursor) returns (stream Batch); }
+message Cursor { int64 after = 1; }
+message Batch { int64 version = 1; bool snapshot = 2; repeated string changes = 3; }

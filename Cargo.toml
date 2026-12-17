@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "libs/catalog",
+    "libs/authorization",
     "libs/limits",
     "libs/domain",
     "libs/infra",
@@ -30,6 +31,7 @@ members = [
 # Root commands use the trading stack; --workspace also selects Redpanda.
 default-members = [
     "libs/catalog",
+    "libs/authorization",
     "libs/limits",
     "libs/domain",
     "libs/infra",

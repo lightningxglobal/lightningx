@@ -32,12 +32,21 @@ pub async fn scrape(State(s): State<AppState>) -> Result<String> {
           (SELECT count(*) FROM account_security_events WHERE created_at>now()-interval '5 minutes' AND action IN ('login_ok','login_mfa')),
           (SELECT count(*) FROM account_security_events WHERE created_at>now()-interval '5 minutes' AND action='login_failed')
          FROM account_auth_head").fetch_one(&*s.db).await?;
+    let (archive_started, archive_success, archive_failed): (i64, i64, bool) = sqlx::query_as(
+        "SELECT coalesce(extract(epoch FROM started_at)::bigint,0),
+                coalesce(extract(epoch FROM last_success)::bigint,0),failed FROM account_archive_job",
+    )
+    .fetch_one(&*s.db)
+    .await?;
     let extra = format!(
         "account_auth_revision {head}
 account_auth_pending {backlog}
 account_auth_enabled {}
 account_events_default {default_rows}
 account_archive_verified_seconds {last_archive}
+account_archive_started_seconds {archive_started}
+account_archive_success_seconds {archive_success}
+account_archive_failed {}
 account_login_ok_5m {ok}
 account_login_failed_5m {failed}
 account_maintenance {}
@@ -52,6 +61,7 @@ account_password_count_total {}
 account_password_busy_total {}
 ",
         u8::from(std::env::var_os("ACCOUNT_PROJECTION_CONFIG").is_some()),
+        u8::from(archive_failed),
         u8::from(gate["paused"].as_bool().unwrap_or(true)),
         gate["in_flight"],
         gateway_auth::REJECTED.load(Relaxed),

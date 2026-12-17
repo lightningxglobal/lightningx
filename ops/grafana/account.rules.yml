@@ -25,6 +25,13 @@ groups:
         expr: increase(account_trust_reload_errors_total[5m]) > 0
         annotations: {summary: "网关凭据配置重载失败，仍在使用上一版"}
       - alert: AccountArchiveLate
-        expr: time() - (account_archive_verified_seconds > 0) > 172800
+        expr: time() - (account_archive_success_seconds > 0) > 172800
         for: 1h
-        annotations: {summary: "归档超过两天未校验"}
+        annotations: {summary: "账户归档任务超过两天未成功运行"}
+      - alert: AccountArchiveFailed
+        expr: account_archive_failed == 1
+        annotations: {summary: "账户归档任务失败，请检查调度日志和归档存储"}
+      - alert: AccountArchiveStuck
+        expr: (account_archive_started_seconds > account_archive_success_seconds) and (account_archive_failed == 0)
+        for: 1h
+        annotations: {summary: "账户归档已启动超过一小时，仍未完成"}

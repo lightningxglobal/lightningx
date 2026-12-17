@@ -61,6 +61,8 @@ class Admin(Scenario):
 
     def configure(self, name, env):
         super().configure(name, env)
+        if self.args.mode == "halt":
+            self.halt.configure(name, env)
         if name.startswith("oms-"):
             self.endpoints.append(dict(id=name, service="oms", addr=env["MGMT_ADDR"],
                                        shard=int(env["OMS_SHARD_ID"]), token_env="OMS_MGMT_TOKEN"))
@@ -69,6 +71,8 @@ class Admin(Scenario):
 
     def setup(self, start, env, sql, children, ready, broker_id):
         self.start, self.env, self.ready = start, env, ready
+        if self.args.mode == "halt":
+            self.halt.start(start, env, children)
 
     def funded(self, ports, credentials, children, sql):
         if self.args.mode == "baseline":
@@ -122,6 +126,9 @@ class Admin(Scenario):
         def read(path):
             with urlopen(Request(url + path, headers={"Cookie": cookie}), timeout=5) as response:
                 return json.load(response)
+
+        if self.args.mode == "halt":
+            return self.halt.exercise(ports, credentials, children, sql, url, cookie, csrf, origin, totp)
 
         def measured_read(path):
             if sys.platform == "linux":
@@ -215,14 +222,14 @@ class Admin(Scenario):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["check", "perf", "load", "baseline"])
+    parser.add_argument("mode", choices=["halt", "check", "perf", "load", "baseline"])
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--aeronmd", type=Path, required=True)
     parser.add_argument("--interval", type=int, default=500)
     parser.set_defaults(client_timeout=90, ipc_term_length="64m")
     args = parser.parse_args()
     args.bin_dir = args.bin_dir.resolve()
-    check = args.mode == "check"
+    check = args.mode in ("check","halt")
     samples = 40000
     if args.mode in ("load", "baseline"):
         samples = 240000 if args.interval else 600000
@@ -231,6 +238,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="admin-check-") as tmp:
         root = Path(tmp)
         scenario = Admin(args, root)
+        if args.mode == "halt":
+            from admin_halt import Halt
+            os.environ["OMS_BENCH_MARKS"] = "liquidator"
+            scenario.halt = Halt(root, args.bin_dir)
         stats = run_case(case, "split", args, root, root / "ipc", scenario=scenario)
         if args.mode == "load":
             if not scenario.poller.cancelled():

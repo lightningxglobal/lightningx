@@ -1,6 +1,6 @@
 # LightningX 工程复盘与决策指南
 
-更新于 2026-12-16，代码基准 `8e3058be`。这份指南用来做设计、评审和发布决策。具体失误、反例、修复与原始记录收在 [docs/mistakes.md](mistakes.md)。历史压测数字只适用于各自的环境。
+更新于 2026-12-17。交易链路复盘基于 `8e3058be`，账户验证复盘截至 `db17c13e`。这份指南用来做设计、评审和发布决策。具体失误、反例、修复与原始记录收在 [docs/mistakes.md](mistakes.md)。历史压测数字只适用于各自的环境。
 
 **先读一个反例。** 72 万笔订单全部对上账，旧撮合却在交权时异常退出。修复停机顺序后，升级轮吞吐下降不到 1.2%，但受影响合约仍出现超过 120 ms 的回报间隔。于是“能热升级吗”要分成三个问题。
 
@@ -25,6 +25,27 @@
 先画一笔正常委托，再画一笔在撤单途中成交的委托。写下每一步谁有最终决定权、哪个数据可能已经过期、用户最后能看到什么。让独立评审者挑一个能推翻方案的具体时序。发现问题后把这个时序变成回归用例。
 
 相关记录见 [docs/web-exchange/migration.md](web-exchange/migration.md)、[docs/arch/overview.md](arch/overview.md) 和 [docs/mistakes.md · M-018](mistakes.md#m018)。
+
+### 2FA/MFA 复盘 · 每次验证之前，先问用户手里有什么
+
+同一个 Google 用户遇到了两个相反的问题。第一次绑定验证器时，页面要求他提供一个从未设置过的密码。绑定成功后，他只是想设置第一个密码，页面又弹出 Google 账号选择器。**评审时把登录方式、已绑定的凭据和本次操作分开列出来。** 对每种组合都要能说清用户拿什么完成操作，服务端又会拒绝哪些替代凭据。
+
+| 工程决策 | 当时漏掉的情况 | 留下的回归检查 |
+|---|---|---|
+| 首次绑定验证器（`24c8f70a`） | Google 用户没有本地密码，也还没有动态码，导致 Manage 按钮不可用 | 用同一 Google 身份重新验证，挑战绑定操作和会话。换网关可以确认绑定，换会话应拒绝。见 [services/pri-gateway/tests/second_factor.py](../services/pri-gateway/tests/second_factor.py) 的 `verify_google_only` |
+| 首次设置密码（`9e4e1bc8` → `db17c13e`） | 照搬绑定流程，让已经持有验证器的用户再次选 Google 账号。去掉弹窗后，旧接口仍因缺 Google 凭证返回 422 | 提交时由服务端重新判断。已绑定就要求未使用的六位动态码，未绑定就要求 `password_set` 专用邮件码。验证已有密码不可覆盖、当前会话保留、其他会话失效。见 [services/account/src/google.rs](../services/account/src/google.rs) 和 [services/pri-gateway/tests/second_factor.py](../services/pri-gateway/tests/second_factor.py) 的 `verify_first_password` |
+| 创建和撤销 API Key（`a8500aae`） | 旧逻辑只对转账权限调用 `Proof::OrRecovery`，只读和交易密钥直接跳过验证 | 用户创建或撤销有效密钥时统一用 `Proof::Required`。创建用过的码立即拿到另一网关撤销应返回 401。系统自动吊销仍能独立执行。见 [services/account/src/keys.rs](../services/account/src/keys.rs) 和 [services/pri-gateway/tests/public_keys.py](../services/pri-gateway/tests/public_keys.py) |
+
+**测试断言要覆盖承诺的时长。** [services/account/src/sessions.rs](../services/account/src/sessions.rs) 要求设密后暂停提现至少 24 小时，并保留更晚的原截止时间。`verify_first_password` 目前只检查截止时间晚于当前时间，误写成 1 分钟也会通过。完整验收还要比较设密前后的截止时间，覆盖原限制超过 24 小时的账户。
+
+**遇到“Google 验证失败”，先查失败发生在哪一步。** 页面曾把 Google 回调后的服务错误都显示成身份验证失败。实际复现中，Google 身份已通过，随后新设备验证需要发邮件，本机却没有配置邮件服务。修复 `993d7947` 后，前端能区分凭证失败、限流和 `503 login_email_unavailable`。见 [web-exchange/src/features/account/GoogleButton.test.tsx](../web-exchange/src/features/account/GoogleButton.test.tsx)。
+
+**同一台电脑也可能触发新设备验证。** 系统比较来源地址和浏览器标识摘要，换网络就可能改变结果。不要根据提示断言用户换了机器。旧逻辑在新设备上一律追加邮件码，导致有验证器的用户也被邮件故障挡住。修复 `5f9aa431` 后，把“关闭邮件服务”保留为验收条件。
+
+- 用 Google 和密码分别从新浏览器登录。已绑定验证器时应只收到 `factor=totp`。同一浏览器经另一网关提交有效动态码应成功，换浏览器使用同一票据或成功后重放都应失败。
+- 未绑定验证器且触发新设备验证时仍需邮件码。已绑定但选择恢复码时，才追加邮件验证。邮件不可用时不能签发会话，也不能提前消耗恢复码。登录后的安全提醒异步发送，验收时分开检查入队和实际送达。
+
+复现入口见 [services/pri-gateway/tests/account.py](../services/pri-gateway/tests/account.py) 的 `ACCOUNT_MAIL_FROM=''` 分支，设备判定见 [docs/account_design.md](account_design.md) 第 4 节。双网关联测使用隔离账号和测试签发的 Google 凭证，浏览器自动化模拟 Google 和 API 响应。真实 Google 弹窗和邮件送达仍需在配置好对应服务的环境中单独验收。
 
 ## 2. 设计先定职责，再选通信方式
 

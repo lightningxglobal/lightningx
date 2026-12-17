@@ -24,6 +24,7 @@
 //! degenerate behavior, not a hack.
 
 use crate::risk::{PositionSide, calc};
+use lightning_model::MarginKind;
 
 /// 1e-9 rate unit scale.
 pub const RATE_SCALE_E9: i128 = 1_000_000_000;
@@ -135,15 +136,16 @@ pub fn compute_payment(qty_lots: i64, mark_ticks: i64, notional_scale: i64, rate
     (value * rate_e9 as i128 / RATE_SCALE_E9) as i64
 }
 
-/// One user's settlement delta.
+/// One position's settlement delta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FundingDelta {
     pub user_id: i64,
+    pub margin_mode: MarginKind,
     /// Signed equity change in atoms (negative = paid).
     pub equity_delta_atoms: i64,
 }
 
-/// Settlement outcome over a position set: per-user deltas + the residue
+/// Settlement outcome over a position set: per-position deltas + the residue
 /// that keeps Σ(deltas) + residue == 0 exactly.
 #[derive(Debug, Default)]
 pub struct FundingSettlement {
@@ -154,8 +156,18 @@ pub struct FundingSettlement {
     pub residue_atoms: i64,
 }
 
+impl FundingSettlement {
+    pub fn account_totals(&self) -> std::collections::BTreeMap<i64, i64> {
+        let mut totals = std::collections::BTreeMap::new();
+        for leg in &self.deltas {
+            *totals.entry(leg.user_id).or_default() += leg.equity_delta_atoms;
+        }
+        totals
+    }
+}
+
 /// Compute the full settlement for one symbol from an iterator of
-/// (user_id, side, qty_lots). Pure — shared verbatim by pg-writer (rows
+/// (user_id, margin_mode, side, qty_lots). Pure — shared verbatim by pg-writer (rows
 /// from the positions table) and the desk (its in-memory DashMap).
 ///
 /// rate > 0: longs pay |payment|, shorts receive |payment|.
@@ -163,7 +175,7 @@ pub struct FundingSettlement {
 /// by a few atoms; the difference lands in `residue_atoms` (fund), so
 /// conservation is exact regardless of the partition of open interest.
 pub fn compute_settlement(
-    positions: impl Iterator<Item = (i64, PositionSide, i64)>,
+    positions: impl Iterator<Item = (i64, MarginKind, PositionSide, i64)>,
     mark_ticks: i64,
     notional_scale: i64,
     rate_e9: i64,
@@ -172,7 +184,7 @@ pub fn compute_settlement(
     if rate_e9 == 0 {
         return out;
     }
-    for (user_id, side, qty_lots) in positions {
+    for (user_id, margin_mode, side, qty_lots) in positions {
         let p = compute_payment(qty_lots, mark_ticks, notional_scale, rate_e9);
         // rate>0: long pays p, short receives p. rate<0: p is negative —
         // long "pays" a negative amount (receives), short mirrors.
@@ -190,6 +202,7 @@ pub fn compute_settlement(
         }
         out.deltas.push(FundingDelta {
             user_id,
+            margin_mode,
             equity_delta_atoms: delta,
         });
     }
@@ -207,8 +220,8 @@ pub fn compute_settlement(
 /// engine's own positions at the same instant the frame is published.
 pub fn apply_in_memory(engine: &crate::risk::RiskEngine, s: &FundingSettlement) {
     use std::sync::atomic::Ordering;
-    for d in &s.deltas {
-        apply_delta_in_memory(engine, d);
+    for (user_id, amount) in s.account_totals() {
+        apply_delta_in_memory(engine, user_id, amount);
     }
     if s.residue_atoms != 0 {
         engine
@@ -217,11 +230,11 @@ pub fn apply_in_memory(engine: &crate::risk::RiskEngine, s: &FundingSettlement) 
     }
 }
 
-pub fn apply_delta_in_memory(engine: &crate::risk::RiskEngine, delta: &FundingDelta) {
-    if let Some(mut account) = engine.accounts.get_mut(&delta.user_id) {
-        account.equity += delta.equity_delta_atoms;
+pub fn apply_delta_in_memory(engine: &crate::risk::RiskEngine, user_id: i64, amount: i64) {
+    if let Some(mut account) = engine.accounts.get_mut(&user_id) {
+        account.equity += amount;
         account.available_margin.fetch_add(
-            delta.equity_delta_atoms,
+            amount,
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -341,10 +354,10 @@ mod tests {
         // Long OI == short OI (venue invariant) but partitioned unevenly,
         // with quantities chosen so per-position truncation differs.
         let positions = vec![
-            (1, Long, 33_333),
-            (2, Long, 66_667), // longs: 100_000 total
-            (3, Short, 99_999),
-            (4, Short, 1), // shorts: 100_000 total
+            (1, MarginKind::Cross, Long, 33_333),
+            (2, MarginKind::Cross, Long, 66_667), // longs: 100_000 total
+            (3, MarginKind::Cross, Short, 99_999),
+            (4, MarginKind::Cross, Short, 1), // shorts: 100_000 total
         ];
         let s = compute_settlement(positions.into_iter(), 5_000_001, SCALE, 100_000);
         let sum: i64 = s.deltas.iter().map(|d| d.equity_delta_atoms).sum();
@@ -399,7 +412,7 @@ mod tests {
         engine.initialize_account(2, 1_000_000_000);
         let e0: i64 = engine.accounts.iter().map(|a| a.equity).sum();
         let s = compute_settlement(
-            vec![(1, Long, 33_333), (2, Short, 33_333)].into_iter(),
+            vec![(1, MarginKind::Cross, Long, 33_333), (2, MarginKind::Cross, Short, 33_333)].into_iter(),
             5_000_001,
             SCALE,
             100_000,
@@ -417,9 +430,23 @@ mod tests {
     }
 
     #[test]
+    fn dual_margin_keeps_each_rounded_payment_and_totals_cash_once() {
+        use lightning_model::MarginKind::{Cross, Isolated};
+        let settlement = compute_settlement(
+            [(7, Cross, Long, 1), (7, Isolated, Short, 1),
+             (8, Cross, Long, 1), (8, Isolated, Long, 1)].into_iter(),
+            19_999, SCALE, 100_000,
+        );
+        assert_eq!(settlement.deltas.len(), 4);
+        assert_eq!(settlement.deltas[1].margin_mode, Isolated);
+        assert_eq!(settlement.account_totals().into_iter().collect::<Vec<_>>(), [(7, 0), (8, -2)]);
+        assert_eq!(settlement.residue_atoms, 2);
+    }
+
+    #[test]
     fn zero_rate_settles_nothing() {
         let s = compute_settlement(
-            vec![(1, Long, 100_000), (2, Short, 100_000)].into_iter(),
+            vec![(1, MarginKind::Cross, Long, 100_000), (2, MarginKind::Cross, Short, 100_000)].into_iter(),
             5_000_000,
             SCALE,
             0,

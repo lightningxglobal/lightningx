@@ -664,6 +664,8 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/088_position_margin_mode.sql")).await?;
     apply_migration(conn,"089_active_order_margin",
         include_str!("../../../migrations/089_active_order_margin.sql")).await?;
+    apply_migration(conn,"090_funding_margin",
+        include_str!("../../../migrations/090_funding_margin.sql")).await?;
     Ok(())
 }
 

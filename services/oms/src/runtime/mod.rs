@@ -3292,10 +3292,12 @@ mod tests {
         let settlement = FundingSettlement {
             deltas: vec![
                 FundingDelta {
+                    margin_mode: lightning_model::MarginKind::Cross,
                     user_id: 1,
                     equity_delta_atoms: -7,
                 },
                 FundingDelta {
+                    margin_mode: lightning_model::MarginKind::Cross,
                     user_id: 2,
                     equity_delta_atoms: 6,
                 },
@@ -4264,9 +4266,9 @@ fn apply_desk_funding(
     user_tx: &crate::entry::rest::UserTxRegistry,
     settlement: &lightning_domain::risk::funding::FundingSettlement,
 ) {
-    for delta in &settlement.deltas {
-        lightning_domain::risk::funding::apply_delta_in_memory(engine, delta);
-        crate::risk::account_push::push_stored(user_tx, engine, delta.user_id);
+    for (user_id, amount) in settlement.account_totals() {
+        lightning_domain::risk::funding::apply_delta_in_memory(engine, user_id, amount);
+        crate::risk::account_push::push_stored(user_tx, engine, user_id);
     }
 }
 
@@ -5233,7 +5235,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             .positions
                             .iter()
                             .filter(|e| e.key().1 == lightning_transport::wire::instruments::ensure(sym16))
-                            .map(|e| (e.key().0, e.value().side, e.value().qty_lots))
+                            .map(|e| (e.key().0, e.key().2, e.value().side, e.value().qty_lots))
                             .collect();
                         let settlement = compute_settlement(
                             positions.into_iter(),

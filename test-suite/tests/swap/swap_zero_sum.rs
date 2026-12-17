@@ -256,7 +256,7 @@ fn marathon_trades_fees_funding_liquidations_conserve_exactly() {
             let positions: Vec<_> = engine
                 .positions
                 .iter()
-                .map(|e| (e.key().0, e.value().side, e.value().qty_lots))
+                .map(|e| (e.key().0, e.key().2, e.value().side, e.value().qty_lots))
                 .collect();
             let rate = (rng.range(-50_000, 50_000)) as i64;
             let s = compute_settlement(positions.into_iter(), price, SCALE, rate);

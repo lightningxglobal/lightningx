@@ -689,7 +689,7 @@ async fn settle(
         .positions
         .iter()
         .filter(|position| position.key().1 == lightning_transport::wire::instruments::id_of(&symbol))
-        .map(|position| (position.key().0, position.side, position.qty_lots));
+        .map(|position| (position.key().0, position.key().2, position.side, position.qty_lots));
     let settlement = compute_settlement(
         positions,
         decision.mark_price_ticks,
@@ -697,21 +697,21 @@ async fn settle(
         decision.rate_e9,
     );
     // The aggregate residual is posted by pg-writer once for the symbol.
-    for delta in &settlement.deltas {
-        let lock = &user_state_lock(locks, delta.user_id).state;
+    for (user_id, amount) in settlement.account_totals() {
+        let lock = &user_state_lock(locks, user_id).state;
         loop {
             let reservation = {
                 let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-                let Some(reservation) = state.risk_engine.adl_reservation(delta.user_id) else {
-                    apply_delta_in_memory(&state.risk_engine, delta);
-                    crate::risk::account_push::push_stored(&state.user_tx, &state.risk_engine, delta.user_id);
+                let Some(reservation) = state.risk_engine.adl_reservation(user_id) else {
+                    apply_delta_in_memory(&state.risk_engine, user_id, amount);
+                    crate::risk::account_push::push_stored(&state.user_tx, &state.risk_engine, user_id);
                     break;
                 };
                 reservation
             };
-            if let Ok(true) = crate::risk::adl_reservation::abort(&state.db, delta.user_id, reservation).await {
+            if let Ok(true) = crate::risk::adl_reservation::abort(&state.db, user_id, reservation).await {
                 let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-                state.risk_engine.release_adl_account(delta.user_id, reservation);
+                state.risk_engine.release_adl_account(user_id, reservation);
             } else {
                 // Keep the current user's settlement and the boundary pending.
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -719,7 +719,7 @@ async fn settle(
         }
         if let Some(queue) = &state.persist_pub {
             crate::risk::risk_persist::refresh_liquidator(
-                &state.risk_engine, queue, lock, delta.user_id, None,
+                &state.risk_engine, queue, lock, user_id, None,
             ).await;
         }
     }
@@ -889,6 +889,36 @@ mod tests {
         assert_eq!(lanes, [0, 1, 2, 3, 0]);
     }
 
+    #[tokio::test]
+    async fn dual_margin_funding_posts_once_per_owner_even_on_redelivery() {
+        use crate::risk::account_push::tests::{as_pushed, connect, pushed};
+        use lightning_model::{MarginKind, Side};
+        let instrument = lightning_transport::wire::instruments::ensure(
+            &lightning_transport::wire::persist_event::pack_str("BTC_USDT"));
+        let decision = FundingSettledPayload {
+            instrument_id: instrument, rate_e9: 100_000_000, mark_price_ticks: 100,
+            notional_scale: 1_000_000, settled_at_ms: 1, next_settlement_at_ms: 2,
+        };
+        for (uid, side, cash) in [(7, Side::Buy, 9_980), (8, Side::Sell, 10_000)] {
+            let state = crate::entry::rest::test_state(uid);
+            let engine = &state.risk_engine;
+            engine.initialize_account(uid, 10_000);
+            for (mode, direction) in [(MarginKind::Cross, Side::Buy), (MarginKind::Isolated, side)] {
+                engine.check_and_reserve_margin(uid, 10).unwrap();
+                engine.on_fill_for((uid, instrument, mode), direction, 100, 1, 10, 10, 1_000_000, 10, 50, 0);
+            }
+            let mut rx = connect(&state.user_tx, uid, 8);
+            let (tx, decisions) = mpsc::channel(2);
+            tx.send(decision).await.unwrap();
+            tx.send(decision).await.unwrap();
+            drop(tx);
+            apply_funding(state.clone(), decisions, new_user_locks(), uid == 8).await;
+            let after = engine.stored_account_view(uid).unwrap();
+            assert_eq!(after.equity, cash);
+            assert_eq!(pushed(&mut rx), vec![as_pushed(after)]);
+        }
+    }
+
     /// Each user a funding settlement touches gets one push of the account
     /// after the settlement.
     #[tokio::test]
@@ -965,7 +995,8 @@ mod tests {
             engine.initialize_account(user, 10_000);
             engine.on_fill(user, lightning_transport::wire::instruments::ensure(&symbol), lightning_model::Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         }
-        let users: Vec<_> = engine.positions.iter().map(|position| position.user_id).collect();
+        let mut users: Vec<_> = engine.positions.iter().map(|position| position.user_id).collect();
+        users.sort_unstable();
         let [first, held] = users[..] else { panic!("two funding positions expected") };
         let reservation = AdlReservation { instrument_id: lightning_transport::wire::instruments::ensure(&symbol), bankrupt_user_id: held, bankrupt_epoch: 1,
             ioc_order_id: 500, bankrupt: true };

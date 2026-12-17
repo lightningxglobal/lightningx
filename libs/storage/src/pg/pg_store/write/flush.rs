@@ -393,25 +393,30 @@ pub(crate) async fn apply_funding_settlement(
         return Ok(0);
     }
 
-    let rows: Vec<(i64, String, i64)> =
-        sqlx::query_as("SELECT user_id, side, qty_lots FROM positions WHERE instrument_id = $1 FOR SHARE")
-            .bind(instrument_id)
-            .fetch_all(&mut **tx)
-            .await?;
-    let positions = rows.iter().filter_map(|(uid, side, qty)| {
+    let rows: Vec<(i64, i16, String, i64)> = sqlx::query_as(
+        "SELECT user_id, margin_mode, side, qty_lots FROM positions WHERE instrument_id = $1 FOR SHARE",
+    )
+    .bind(instrument_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut positions = Vec::with_capacity(rows.len());
+    for (uid, code, side, qty) in rows {
+        let mode = lightning_model::MarginKind::from_code(u8::try_from(code)?)
+            .ok_or_else(|| anyhow::anyhow!("invalid position margin mode {code}"))?;
         let side = match side.as_str() {
             "long" => PositionSide::Long,
             "short" => PositionSide::Short,
-            _ => return None,
+            _ => anyhow::bail!("invalid position side"),
         };
-        Some((*uid, side, *qty))
-    });
+        positions.push((uid, mode, side, qty));
+    }
     let (rate, mark, scale) = (f.rate_e9, f.mark_price_ticks, f.notional_scale);
-    let mut settlement = compute_settlement(positions, mark, scale, rate);
+    let mut settlement = compute_settlement(positions.into_iter(), mark, scale, rate);
 
     let mut total = 0usize;
     let mut residue = settlement.residue_atoms;
     if !settlement.deltas.is_empty() {
+        let modes: Vec<i16> = settlement.deltas.iter().map(|d| d.margin_mode as i16).collect();
         let users: Vec<i64> = settlement.deltas.iter().map(|d| d.user_id).collect();
         let deltas: Vec<i64> = settlement
             .deltas
@@ -427,20 +432,26 @@ pub(crate) async fn apply_funding_settlement(
         // and scream — the reconcile sweep flags the orphan separately.
         let applied: Vec<i64> = sqlx::query_scalar(
             r#"
-            WITH applied AS (
+            WITH legs AS (
+                SELECT * FROM UNNEST($1::bigint[], $2::bigint[], $5::smallint[])
+                    AS d(user_id, delta, margin_mode)
+            ), totals AS (
+                SELECT user_id, SUM(delta)::bigint AS delta FROM legs GROUP BY user_id
+            ), applied AS (
             UPDATE risk_accounts r
                SET equity_atoms = r.equity_atoms + d.delta,
                    cash_atoms = r.cash_atoms + d.delta,
                    updated_at = NOW()
-              FROM UNNEST($1::bigint[], $2::bigint[]) AS d(user_id, delta)
+              FROM totals d
              WHERE r.user_id = d.user_id
-             RETURNING r.user_id, d.delta
+             RETURNING r.user_id
             )
             INSERT INTO funding_payments
-                (user_id, instrument_id, settled_at, side, qty_lots, amount_atoms)
+                (user_id, instrument_id, settled_at, side, qty_lots, amount_atoms, margin_mode)
             SELECT a.user_id, $3, to_timestamp($4::double precision / 1000.0),
-                   p.side, p.qty_lots, a.delta
-              FROM applied a JOIN positions p ON p.user_id=a.user_id AND p.instrument_id=$3
+                   p.side, p.qty_lots, l.delta, l.margin_mode
+              FROM applied a JOIN legs l USING (user_id)
+              JOIN positions p ON p.user_id=a.user_id AND p.instrument_id=$3 AND p.margin_mode=l.margin_mode
             RETURNING user_id
             "#,
         )
@@ -448,6 +459,7 @@ pub(crate) async fn apply_funding_settlement(
         .bind(&deltas)
         .bind(instrument_id)
         .bind(f.settled_at_ms)
+        .bind(&modes)
         .fetch_all(&mut **tx)
         .await?;
         if applied.len() != settlement.deltas.len() {

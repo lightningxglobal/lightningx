@@ -131,12 +131,13 @@ pub(super) async fn payments(
         let items = sqlx::query_scalar::<_, Value>(
             "SELECT jsonb_build_object(
                'symbol', s.symbol, 'settled_at', p.settled_at, 'side', p.side,
+               'margin_mode', CASE p.margin_mode WHEN 1 THEN 'cross' WHEN 2 THEN 'isolated' END,
                'qty_lots', p.qty_lots::text, 'amount_atoms', p.amount_atoms::text,
                'rate_e9', h.rate_e9::text, 'mark_price_ticks', h.mark_price_ticks::text)
              FROM funding_payments p JOIN symbols s USING (instrument_id)
              JOIN funding_history h USING (instrument_id, settled_at)
              WHERE p.user_id=$1 AND ($2::text IS NULL OR s.symbol=$2)
-             ORDER BY p.settled_at DESC, p.instrument_id DESC LIMIT $3 OFFSET $4",
+             ORDER BY p.settled_at DESC, p.instrument_id DESC, p.margin_mode LIMIT $3 OFFSET $4",
         )
         .bind(uid)
         .bind(&q.symbol)

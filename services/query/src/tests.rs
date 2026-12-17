@@ -1112,15 +1112,17 @@ async fn funding_payments_require_auth_and_filter_by_owner_and_symbol() {
     db::run_migrations(&pg).await.unwrap();
     sqlx::raw_sql(
         "CREATE TEMP TABLE users (LIKE public.users INCLUDING DEFAULTS);
-         INSERT INTO users(id,email,password_hash) VALUES (11, 'test@example.invalid', 'x');
+         INSERT INTO users(id,email,password_hash) VALUES (11, 'test@example.invalid', 'x'),
+             (12, 'old@example.invalid', 'x');
          CREATE TEMP TABLE funding_history (LIKE public.funding_history);
          CREATE TEMP TABLE funding_payments (LIKE public.funding_payments);
          INSERT INTO funding_history
            (id,instrument_id,settled_at,rate_e9,mark_price_ticks,long_paid_atoms,short_received_atoms,fund_residue_atoms)
          VALUES (1,instrument_id_of('BTC_USDT'),to_timestamp(123),100000,123,7,7,0);
-         INSERT INTO funding_payments (user_id,instrument_id,settled_at,side,qty_lots,amount_atoms)
-         VALUES (11,instrument_id_of('BTC_USDT'),to_timestamp(123),'long',2,-7),
-                (12,instrument_id_of('BTC_USDT'),to_timestamp(123),'short',2,7)",
+         INSERT INTO funding_payments (user_id,instrument_id,settled_at,side,qty_lots,amount_atoms,margin_mode)
+         VALUES (11,instrument_id_of('BTC_USDT'),to_timestamp(123),'long',2,-7,1),
+                (11,instrument_id_of('BTC_USDT'),to_timestamp(123),'short',2,7,2),
+                (12,instrument_id_of('BTC_USDT'),to_timestamp(123),'short',2,7,0)",
     )
     .execute(&pg)
     .await
@@ -1134,7 +1136,15 @@ async fn funding_payments_require_auth_and_filter_by_owner_and_symbol() {
     let denied = get(HeaderMap::new(), "/api/funding-payments").await;
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     let page = body_of(get(bearer(11), "/api/funding-payments?page_size=1").await).await;
-    assert_eq!(page["total"], 1);
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["items"][0]["margin_mode"], "cross");
+    let both = body_of(get(bearer(11), "/api/funding-payments").await).await;
+    assert_eq!(both["items"][1]["margin_mode"], "isolated");
+    let response = get(bearer(12), "/api/funding-payments").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let old = body_of(response).await;
+    assert_eq!(old["total"], 1);
+    assert_eq!(old["items"][0].get("margin_mode"), Some(&serde_json::Value::Null));
     assert_eq!(page["items"][0]["amount_atoms"], "-7");
     assert_eq!(page["items"][0]["side"], "long");
     let empty = body_of(get(bearer(11), "/api/funding-payments?symbol=ETH_USDT").await).await;

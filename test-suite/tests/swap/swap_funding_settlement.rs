@@ -263,10 +263,10 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
     // Expected deltas straight from the shared function.
     let expected = compute_settlement(
         vec![
-            (l1, PositionSide::Long, 33_333),
-            (l2, PositionSide::Long, 66_667),
-            (s1, PositionSide::Short, 99_999),
-            (s2, PositionSide::Short, 1),
+            (l1, lightning_model::MarginKind::Cross, PositionSide::Long, 33_333),
+            (l2, lightning_model::MarginKind::Cross, PositionSide::Long, 66_667),
+            (s1, lightning_model::MarginKind::Cross, PositionSide::Short, 99_999),
+            (s2, lightning_model::MarginKind::Cross, PositionSide::Short, 1),
         ]
         .into_iter(),
         MARK,
@@ -402,6 +402,36 @@ async fn settlement_is_atomic_exact_and_replay_safe() {
         .await
         .expect("stray position");
     assert_eq!(stray_qty, 5);
+    // Two legs per account. Opposite sides net to zero, same sides pay twice.
+    let previous = [equity(&pg, l1).await, equity(&pg, l2).await];
+    sqlx::query(
+        "INSERT INTO positions (user_id,instrument_id,margin_mode,side,qty_lots,
+                                entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
+         SELECT user_id,instrument_id,2,CASE WHEN user_id=$1 THEN 'short' ELSE 'long' END,
+                qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms
+           FROM positions WHERE user_id IN ($1,$2) AND margin_mode=1",
+    ).bind(l1).bind(l2).execute(&pg).await.unwrap();
+    let boundary = 1_700_028_800_000;
+    for seq in [4, 5] {
+        let mut batch = PgWriteBatch::new();
+        batch.set_applied_floors(load_checkpoints(&pg).await.unwrap());
+        assert!(!batch.push(&frame(seq - 1, RATE, boundary)));
+        assert!(batch.push(&frame(seq, RATE, boundary)));
+        batch.flush(&pg).await.unwrap();
+    }
+    for (i, uid) in [l1, l2].into_iter().enumerate() {
+        let legs: Vec<(i16,i64)> = sqlx::query_as(
+            "SELECT margin_mode,amount_atoms FROM funding_payments
+             WHERE user_id=$1 AND settled_at=to_timestamp($2::double precision/1000) ORDER BY margin_mode",
+        ).bind(uid).bind(boundary).fetch_all(&pg).await.unwrap();
+        let payment = [33_333_i64, 66_667][i] * MARK / 10_000;
+        let isolated = if i == 0 { payment } else { -payment };
+        assert_eq!(legs, [(1, -payment), (2, isolated)]);
+        let cash: i64 = sqlx::query_scalar("SELECT cash_atoms FROM risk_accounts WHERE user_id=$1")
+            .bind(uid).fetch_one(&pg).await.unwrap();
+        assert_eq!(cash, previous[i] - payment + isolated);
+        assert_eq!(equity(&pg, uid).await, cash);
+    }
     // A boot that finds an open position it cannot price refuses, naming
     // it, instead of panicking or dropping the position.
     let error = hydrate_from_pg(&RiskEngine::new(), &pg)

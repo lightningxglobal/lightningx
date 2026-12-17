@@ -13,8 +13,7 @@ async fn submit(
         side.code(),
         tif.code(),
         10_000,
-        100_000,
-    );
+        100_000, lightning_model::MarginKind::Cross, false);
     let frame = Frame::binary(Payload::Owned(bytes.to_vec()));
     let start = Instant::now();
     ws.write_frame(frame).await?;

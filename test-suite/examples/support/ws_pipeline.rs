@@ -183,8 +183,7 @@ async fn send(
             side,
             TimeInForce::GTC.code(),
             10_000,
-            100_000,
-        );
+            100_000, lightning_model::MarginKind::Cross, false);
         let frame = Frame::binary(Payload::Owned(order.to_vec()));
         slots[written].due_ns.store(due_ns, Ordering::Relaxed);
         slots[written]

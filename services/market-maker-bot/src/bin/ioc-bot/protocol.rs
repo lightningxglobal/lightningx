@@ -29,7 +29,7 @@ impl Gate {
         let side = if self.sell { "sell" } else { "buy" };
         self.pending = Some(id.to_owned());
         Some(json!({"type":"place_orders","batch_id":id,"orders":[{
-            "client_order_id":id,"symbol":symbol,"side":side,"order_type":"limit",
+            "client_order_id":id,"margin_mode":"cross","symbol":symbol,"side":side,"order_type":"limit",
             "time_in_force":"ioc","price":price.to_decimal_string(),"qty":qty
         }]}))
     }

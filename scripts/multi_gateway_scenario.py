@@ -126,8 +126,15 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
             opposite = "sell" if side == "buy" else "buy"
             for uid, gateway, direction, mode in [(5, 8, side, maker_mode), (6, 9, opposite, taker_mode)]:
                 body = dict(order(f"dual-{uid}-{mode}-{direction}", direction), margin_mode=mode, reduce_only=closing)
-                placed = http(gateway, uid, "POST", body=body)
-                assert placed["margin_mode"] == mode
+                if uid == 5 and mode == "isolated":
+                    if closing:
+                        await b.send(struct.pack("<BQ8sBBBBqq", 53, 71, b"BTC_USDT", 1, 1, 2, 1, 10000, 1000000))
+                    else:
+                        await b.send(json.dumps(dict(type="place_order", **body)))
+                    await expect(b, 5)
+                else:
+                    placed = http(gateway, uid, "POST", body=body)
+                    assert placed["margin_mode"] == mode
                 assert (await expect(c, 6))[9] == (2 if uid == 5 else 4)
             for ws, mode in [(b, maker_mode), (other, taker_mode)]:
                 code = 1 if mode == "cross" else 2
@@ -154,6 +161,22 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
         await trade_legs("buy", "isolated", "cross", True)
         check_legs("")
         print("Verified opposite same-symbol positions, wrong-mode rejection and independent reduce-only closes")
+        await b.send(json.dumps(dict(type="place_orders", batch_id="mixed", orders=[
+            order("101"), dict(order("102"), margin_mode="portfolio"),
+            dict(order("103"), margin_mode="isolated")])))
+        batch = await expect(b, 14)
+        assert len(batch) == 25 + 3 * 24
+        rows = [struct.unpack_from("<QQBB", batch, 25 + i * 24) for i in range(3)]
+        assert rows[1] == (102, 0, 6, 45)
+        for i, mode in [(0, "cross"), (2, "isolated")]:
+            oid = rows[i][1]
+            assert oid and (await expect(c, 6))[9] == 2
+            wait_for(lambda: any(row["margin_mode"] == mode for row in http(8, 5, "GET", f"?order_id={oid}")),
+                     f"mixed batch {mode}", children)
+        for i in (0, 2):
+            http(9, 5, "DELETE", f"?order_id={rows[i][1]}")
+            assert (await expect(c, 6))[9] == 5
+        print("Verified WS JSON open, binary isolated close and mixed batch with independent rejection")
         for index, side in enumerate(("buy", "sell")):
             http(8, 5, "POST", body=order(f"maker-{index}", side))
             assert (await expect(c, 6))[9] == 2

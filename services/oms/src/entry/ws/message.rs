@@ -128,7 +128,7 @@ impl ClientMsg {
         let msg_type = *bytes.first()?;
         match msg_type {
             ws_sbe::CLIENT_PLACE_ORDER => {
-                let (coid, sym, side_byte, tif_byte, price_ticks, quantity_lots) =
+                let (coid, sym, side_byte, tif_byte, price_ticks, quantity_lots, mode, reduce) =
                     ws_sbe::decode_client_place_order(bytes)?;
                 let symbol = ws_sbe::sym8_to_str(&sym).to_owned();
                 // Model codes; anything else (0 included) is left for the
@@ -169,7 +169,13 @@ impl ClientMsg {
                     time_in_force: None,
                     price,
                     qty,
-                    reduce_only: false,
+                    reduce_only: reduce == 1,
+                    mode: if reduce > 1 {
+                        Err(lightning_model::OrderReason::InvalidOrderType)
+                    } else {
+                        lightning_model::MarginKind::from_code(mode)
+                            .ok_or(lightning_model::OrderReason::InvalidMarginMode)
+                    },
                 }))
             }
             ws_sbe::CLIENT_CANCEL_ORDER => {
@@ -185,6 +191,17 @@ impl ClientMsg {
 /// The common place_order shape without building a JSON tree. `None`
 /// (fall back to the full parser) when a field is not in the plain shape.
 pub(super) fn parse_place_order_fast(text: &str) -> Option<ClientMsg> {
+    // The common opening order needs no JSON tree. Parse optional booleans strictly.
+    let fields = text.trim_start().strip_prefix('{')?.as_bytes();
+    if fields.contains(&b'\\') || fields.contains(&b'{') || fields.contains(&b'[')
+        || find_json_key(text, "reduce_only").is_some() {
+        return None;
+    }
+    let mode = match json_str_field(text, "margin_mode")? {
+        "cross" => lightning_model::MarginKind::Cross,
+        "isolated" => lightning_model::MarginKind::Isolated,
+        _ => return None,
+    };
     let client_order_id = match find_json_key(text, "client_order_id") {
         None => None,
         Some(_) => Some(json_str_field(text, "client_order_id")?.to_owned()),
@@ -203,6 +220,7 @@ pub(super) fn parse_place_order_fast(text: &str) -> Option<ClientMsg> {
         time_in_force: json_str_field(text, "time_in_force").map(|s| s.to_ascii_lowercase()),
         price: json_amount_field(text, "price"),
         qty,
+        mode: Ok(mode),
         reduce_only: false,
     }))
 }

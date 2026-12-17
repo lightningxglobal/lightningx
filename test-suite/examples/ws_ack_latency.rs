@@ -110,8 +110,7 @@ async fn run_connection(
             Side::Buy.code(),
             TimeInForce::GTC.code(),
             10_000,
-            100_000,
-        );
+            100_000, lightning_model::MarginKind::Cross, false);
         let frame = Frame::binary(Payload::Owned(order.to_vec()));
         let sent = Instant::now();
         ws.write_frame(frame).await?;

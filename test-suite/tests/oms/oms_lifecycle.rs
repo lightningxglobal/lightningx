@@ -79,8 +79,7 @@ async fn same_user_sessions_are_independent() -> anyhow::Result<()> {
         Side::Buy.code(),
         TimeInForce::GTC.code(),
         10_000,
-        100_000,
-    );
+        100_000, lightning_model::MarginKind::Cross, false);
     original
         .write_frame(Frame::binary(order.to_vec().into()))
         .await?;

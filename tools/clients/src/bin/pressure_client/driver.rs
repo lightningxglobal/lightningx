@@ -78,8 +78,7 @@ pub(super) async fn driver(
             side,
             tif,
             price_ticks,
-            quantity_lots,
-        );
+            quantity_lots, lightning_model::MarginKind::Cross, false);
         let t0 = Instant::now();
         metrics.place_sent.fetch_add(1, Ordering::Relaxed);
         if ws

@@ -743,7 +743,7 @@ mod tests {
 
     // ── Orders reserve margin in the trading account only ────────────────
     const ONE_USDT: i64 = 100_000_000;
-    const BUY: &str = r#"{"type":"place_order","client_order_id":"c1","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"0.01"}"#;
+    const BUY: &str = r#"{"type":"place_order","client_order_id":"c1","margin_mode":"cross","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"0.01"}"#;
     /// 50,000 × 0.01 at 10× leverage.
     const BUY_MARGIN: i64 = 50 * ONE_USDT;
 
@@ -932,7 +932,7 @@ mod tests {
         let binary = |lots| {
             [
                 &[0u8][..],
-                &ws_sbe::encode_client_place_order(77, "BTC_USDT", 1, 1, ticks, lots),
+                &ws_sbe::encode_client_place_order(77, "BTC_USDT", 1, 1, ticks, lots, lightning_model::MarginKind::Cross, false),
             ]
             .concat()
         };
@@ -950,7 +950,7 @@ mod tests {
         let locks = crate::gateway_link::new_user_locks();
         let order = |coid: &str, qty: &str| {
             format!(
-                r#"{{"client_order_id":"{coid}","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
+                r#"{{"client_order_id":"{coid}","margin_mode":"cross","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
             )
         };
         let batch = |orders: &[String]| {
@@ -997,7 +997,7 @@ mod tests {
         let locks = crate::gateway_link::new_user_locks();
         let order = |qty: &str| {
             format!(
-                r#"{{"client_order_id":"x","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
+                r#"{{"client_order_id":"x","margin_mode":"cross","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"50000","qty":"{qty}"}}"#
             )
         };
         let packet = [
@@ -1110,7 +1110,7 @@ mod tests {
         use lightning_transport::wire::ws_sbe;
         let state = margin_state(7, 1_000);
         let locks = crate::gateway_link::new_user_locks();
-        let market = r#"{"type":"place_order","client_order_id":"m1","symbol":"BTC_USDT","side":"buy","order_type":"market","qty":"0.01"}"#;
+        let market = r#"{"type":"place_order","client_order_id":"m1","margin_mode":"cross","symbol":"BTC_USDT","side":"buy","order_type":"market","qty":"0.01"}"#;
         let reply = oms_command(&state, &locks, 7, market)
             .await
             .expect("a rejection");

@@ -116,7 +116,7 @@ async fn place_reply(http: &reqwest::Client, token: &str) -> (reqwest::StatusCod
         .post(format!("{}/api/orders", base()))
         .bearer_auth(token)
         .json(&json!({
-            "symbol": SYMBOL, "side": "buy", "order_type": "limit",
+            "symbol": SYMBOL, "side": "buy", "order_type": "limit", "margin_mode": "cross",
             "price": "40000", "quantity": "0.001",
         }))
         .send()

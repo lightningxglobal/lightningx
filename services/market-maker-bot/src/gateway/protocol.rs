@@ -63,7 +63,7 @@ fn place_frame(pair: &Pair, chunk: &[(String, crate::ladder::Level)]) -> Value {
         .iter()
         .map(|(client, (side, price))| {
             json!({
-                "symbol": pair.symbol, "side": side.name(), "client_order_id": client,
+                "margin_mode":"cross","symbol": pair.symbol, "side": side.name(), "client_order_id": client,
                 "order_type": "limit", "time_in_force": "post_only",
                 "price": AmountAtoms::from_atoms(*price).to_decimal_string(), "qty": quantity,
             })

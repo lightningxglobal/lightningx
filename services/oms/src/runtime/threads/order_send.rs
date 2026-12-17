@@ -342,8 +342,6 @@ pub(crate) fn run_order_send(
                         .unwrap_or("")
                         .trim_end_matches('\0');
                     let initial_margin_atoms = meta.initial_margin_atoms;
-                    // The owner still selects the mode for the legacy counter API.
-                    let mode = risk_engine_send.legacy_key(user_id, lightning_transport::wire::instruments::id_of(&symbol)).2;
                     // The order got its id at the ingress desk: a refusal is
                     // its final ORDER_UPDATE.
                     let forwarded_coid = meta.client_order_id();
@@ -375,14 +373,13 @@ pub(crate) fn run_order_send(
                         reject(OrderReason::InvalidSide);
                         continue;
                     };
-                    let Some(mut row_meta) = order_meta_from_forward(meta, side) else {
+                    let Some(row_meta) = order_meta_from_forward(meta, side) else {
                         count_forward_refusal_without_row(order_id, "invalid order type");
                         reject(OrderReason::InvalidOrderType);
                         continue;
                     };
                     // The order got its id at the ingress desk: every refusal
                     // here records it in the order's row (D7).
-                    row_meta.terms.flags = row_meta.terms.flags.with_margin_mode(mode);
                     let refuse_row = |reason: OrderReason| {
                         publish_frame(
                             &persist_local_rejection,
@@ -395,6 +392,12 @@ pub(crate) fn run_order_send(
                             ),
                         );
                     };
+                    let mode = lightning_model::MarginKind::Cross;
+                    if row_meta.terms.flags.margin_mode() != Some(mode) || req.reduce_only != 0 {
+                        refuse_row(OrderReason::AccountRestricted);
+                        reject(OrderReason::AccountRestricted);
+                        continue;
+                    }
                     // Position / OI caps mirror the direct WS path (O(1)).
                     // Listed: the ingress desk ran normalize_order_shape
                     // before forwarding.
@@ -422,28 +425,10 @@ pub(crate) fn run_order_send(
                     // halted symbol (cancels/liquidations still
                     // flow). reduce_only orders are de-risking,
                     // so they are allowed through a halt.
-                    if req.reduce_only == 0 && exchange_config_send.is_halted(sym) {
+                    if exchange_config_send.is_halted(sym) {
                         refuse_row(OrderReason::InstrumentNotTrading);
                         reject(OrderReason::InstrumentNotTrading);
                         continue;
-                    }
-                    // reduce-only gate (testnet): reject orders
-                    // that would increase exposure; cap to the
-                    // position size otherwise.
-                    if req.reduce_only != 0 {
-                        match risk_engine_send.check_reduce_only(
-                            user_id,
-                            lightning_transport::wire::instruments::id_of(&symbol),
-                            side,
-                            req.quantity_lots,
-                        ) {
-                            Ok(_capped) => {}
-                            Err(reason) => {
-                                refuse_row(reason);
-                                reject(reason);
-                                continue;
-                            }
-                        }
                     }
                     let order_notional = lightning_domain::risk::calc::calc_notional_atoms(
                         fwd_rules
@@ -463,7 +448,7 @@ pub(crate) fn run_order_send(
                         continue;
                     }
                     if let Err(reason) =
-                        risk_engine_send.reserve_order(user_id, initial_margin_atoms, fwd_rules.default_leverage, Some((lightning_transport::wire::instruments::id_of(&symbol), side)))
+                        risk_engine_send.reserve_order_for(user_id, initial_margin_atoms, fwd_rules.default_leverage, Some((lightning_transport::wire::instruments::id_of(&symbol), mode, side)))
                     {
                         refuse_row(reason);
                         reject(reason);

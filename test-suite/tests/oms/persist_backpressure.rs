@@ -200,7 +200,7 @@ async fn writers_stopped_then_restarted_lose_no_row() {
                     .post(format!("{rest}/api/orders"))
                     .bearer_auth(&token)
                     .json(&json!({
-                        "symbol": SYMBOL, "side": "buy", "order_type": "limit",
+                        "symbol": SYMBOL, "side": "buy", "order_type": "limit", "margin_mode": "cross",
                         "price": "10000", "quantity": "0.001", "client_order_id": coid,
                     }))
                     .send()

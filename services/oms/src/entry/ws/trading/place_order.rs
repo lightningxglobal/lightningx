@@ -99,11 +99,11 @@ pub(super) async fn ws_place_order(
         return reject(OrderReason::InvalidSymbol);
     }
     if let Err(reason) = state.catalog.check(
-        &symbol, fixed_shape.price_ticks, fixed_shape.quantity_lots, false,
+        &symbol, fixed_shape.price_ticks, fixed_shape.quantity_lots, input.reduce_only,
     ) {
         return reject(reason);
     }
-    if state.exchange_config.is_halted(&symbol) {
+    if !input.reduce_only && state.exchange_config.is_halted(&symbol) {
         return reject(OrderReason::InstrumentNotTrading);
     }
 
@@ -130,6 +130,9 @@ pub(super) async fn ws_place_order(
     }
 
     if !is_local_owner {
+        if input.reduce_only || terms.flags.margin_mode() != Some(lightning_model::MarginKind::Cross) {
+            return reject(OrderReason::AccountRestricted);
+        }
         let Some(counter_forward_tx) = &state.counter_forward_tx else {
             tracing::warn!("{}", wrong_counter_shard_message(user_id, state.desk_id));
             return reject(OrderReason::SystemBusy);
@@ -160,7 +163,7 @@ pub(super) async fn ws_place_order(
                 lightning_transport::aeron::aeron_channels::order_update_stream_for_desk(
                     owner_desk_id,
                 ),
-            reduce_only: 0,
+            reduce_only: u8::from(input.reduce_only),
             _pad: [0; 9],
             symbol: sym_bytes,
         };
@@ -223,36 +226,12 @@ pub(super) async fn ws_place_order(
     } else {
         None
     };
-    // Position / open-interest caps (both O(1); 0 in rules = disabled).
     let sym16 = lightning_transport::pack_str16(&symbol);
-    if let Err(reason) = state.risk_engine.check_position_limit(
-        user_id,
-        lightning_transport::wire::instruments::id_of(&sym16),
-        fixed_shape.quantity_lots,
-        rules.max_position_lots,
-    ) {
-        return reject(reason);
-    }
-    if let Err(reason) = state.risk_engine.check_symbol_oi_limit(
-        lightning_transport::wire::instruments::id_of(&sym16),
-        fixed_shape.quantity_lots,
-        rules.max_symbol_oi_lots,
-    ) {
-        return reject(reason);
-    }
     let order_notional = lightning_domain::risk::calc::calc_notional_atoms(
         margin_price_ticks,
         fixed_shape.quantity_lots,
         rules.notional_scale,
     );
-    if let Err(reason) = state.risk_tiers.check(&state.risk_engine,
-        user_id,
-        lightning_transport::wire::instruments::id_of(&sym16),
-        order_notional,
-        rules,
-    ) {
-        return reject(reason);
-    }
     // Reserve output capacity before submitting the command. A slow
     // writer can pause this socket without blocking Aeron response handling.
     let Some(first_reply_slot) = personal_tx.clone().reserve_owned().await else {
@@ -277,12 +256,13 @@ pub(super) async fn ws_place_order(
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
         });
-        if let Err(reason) = state
-            .risk_engine
-            .reserve_order(user_id, initial_margin_atoms, rules.default_leverage, Some((lightning_transport::wire::instruments::id_of(&sym16), engine_side)))
-        {
-            return reject(reason);
-        }
+        let (order_id, initial_margin_atoms) = match state.reserve_customer_order(
+            user_id, sym16, terms.flags, engine_side, fixed_shape.quantity_lots,
+            order_notional, initial_margin_atoms, rules,
+        ) {
+            Ok(result) => result,
+            Err(reason) => return reject(reason),
+        };
 
         let t_post_freeze = if t0.is_some() {
             Some(std::time::Instant::now())
@@ -290,10 +270,6 @@ pub(super) async fn ws_place_order(
             None
         };
 
-        let Some(order_id) = state.next_order_id.take() else {
-            state.risk_engine.release_order_margin(user_id, initial_margin_atoms);
-            return reject(OrderReason::SystemBusy);
-        };
         // Build sym_bytes first so the tracer checkpoint carries the symbol.
         let mut sym_bytes = [0u8; 16];
         let sb = symbol.as_bytes();
@@ -310,7 +286,7 @@ pub(super) async fn ws_place_order(
             side: lightning_transport::side_to_wire(engine_side),
             time_in_force: lightning_transport::tif_to_wire(tif),
             response_stream_id: state.response_stream_id,
-            reduce_only: 0,
+            reduce_only: u8::from(input.reduce_only),
             _pad: [0; 9],
             symbol: sym_bytes,
         }
@@ -322,11 +298,7 @@ pub(super) async fn ws_place_order(
                 user_id,
                 symbol: sym_bytes,
                 side: engine_side,
-                terms: lightning_model::OrderTerms {
-                    flags: terms.flags.with_margin_mode(state.risk_engine.legacy_key(user_id,
-                        lightning_transport::wire::instruments::id_of(&sym_bytes)).2),
-                    ..terms
-                },
+                terms,
                 created_at_ms: received_ms,
                 parent_order_id: None,
                 price: Some(sent_price),

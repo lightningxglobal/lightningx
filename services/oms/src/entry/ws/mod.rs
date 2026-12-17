@@ -62,7 +62,7 @@ mod tests {
         use crate::entry::order_input::Amount;
         use lightning_domain::money::AmountAtoms;
         let msg = ClientMsg::parse(
-            r#"{"type":"place_order","client_order_id":"p7-11","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"5000.0","qty":"0.001"}"#,
+            r#"{"type":"place_order","client_order_id":"p7-11","margin_mode":"cross","symbol":"BTC_USDT","side":"buy","order_type":"limit","price":"5000.0","qty":"0.001"}"#,
         )
         .unwrap();
         match msg {
@@ -84,11 +84,23 @@ mod tests {
     /// Price and quantity are decimal strings only: a JSON number parses
     /// (fast path or full parser) to an invalid amount, rejected later.
     #[test]
+    fn ws_uses_top_level_mode_and_escaped_reduce_only() {
+        let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(
+            r#"{"type":"place_order","symbol":"BTC_USDT","side":"sell","margin_mode":"cross","reduce\u005fonly":true}"#
+        ) else { panic!() };
+        assert!(input.reduce_only);
+        let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(
+            r#"{"type":"place_order","symbol":"BTC_USDT","side":"sell","meta":{"margin_mode":"cross"}}"#
+        ) else { panic!() };
+        assert_eq!(input.mode, Err(lightning_model::OrderReason::MarginModeRequired));
+    }
+
+    #[test]
     fn ws_json_numbers_parse_as_invalid_amounts() {
         use crate::entry::order_input::Amount;
         for text in [
-            r#"{"type":"place_order","client_order_id":"a","symbol":"BTC_USDT","side":"buy","price":5000.0,"qty":"1"}"#,
-            r#"{"type":"place_order","client_order_id":7,"symbol":"BTC_USDT","side":"buy","price":5000,"qty":"1"}"#,
+            r#"{"type":"place_order","client_order_id":"a","margin_mode":"cross","symbol":"BTC_USDT","side":"buy","price":5000.0,"qty":"1"}"#,
+            r#"{"type":"place_order","client_order_id":7,"margin_mode":"cross","symbol":"BTC_USDT","side":"buy","price":5000,"qty":"1"}"#,
         ] {
             let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(text) else {
                 panic!("not a place order")
@@ -96,7 +108,7 @@ mod tests {
             assert_eq!(input.price, Amount::Invalid, "{text}");
         }
         let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(
-            r#"{"type":"place_order","client_order_id":7,"symbol":"BTC_USDT","side":"buy","price":"1","qty":1}"#,
+            r#"{"type":"place_order","client_order_id":7,"margin_mode":"cross","symbol":"BTC_USDT","side":"buy","price":"1","qty":1}"#,
         ) else {
             panic!("not a place order")
         };
@@ -111,7 +123,7 @@ mod tests {
     #[test]
     fn ws_json_null_price_is_absent() {
         use crate::entry::order_input::{Amount, PlaceOrderInput};
-        let text = r#"{"type":"place_order","client_order_id":"a","symbol":"BTC_USDT","side":"buy","order_type":"market","price": null,"qty":"1"}"#;
+        let text = r#"{"type":"place_order","client_order_id":"a","margin_mode":"cross","symbol":"BTC_USDT","side":"buy","order_type":"market","price": null,"qty":"1"}"#;
         let Some(ClientMsg::PlaceOrder(input)) = ClientMsg::parse(text) else {
             panic!("not a place order")
         };
@@ -134,8 +146,7 @@ mod tests {
     #[test]
     fn binary_order_for_an_unlisted_symbol_parses() {
         let bytes = lightning_transport::wire::ws_sbe::encode_client_place_order(
-            9, "ZZZ_USDT", 1, 1, 100, 5,
-        );
+            9, "ZZZ_USDT", 1, 1, 100, 5, lightning_model::MarginKind::Cross, false);
         match ClientMsg::parse_binary(&bytes) {
             Some(ClientMsg::PlaceOrder(input)) => assert_eq!(input.symbol, "ZZZ_USDT"),
             _ => panic!("not a place order"),
@@ -146,19 +157,35 @@ mod tests {
     /// so the handler can answer it with its reason; the u64 client order
     /// id becomes its decimal string, 0 none.
     #[test]
+    fn binary_order_distinguishes_isolated_close_and_rejects_legacy_frames() {
+        use lightning_transport::wire::ws_sbe::encode_client_place_order;
+        let mut bytes = encode_client_place_order(42, "BTC_USDT", 2, 1, 100, 5,
+            lightning_model::MarginKind::Isolated, true);
+        assert_eq!((bytes[0], bytes[19], bytes[20]), (53, 2, 1));
+        let ClientMsg::PlaceOrder(input) = ClientMsg::parse_binary(&bytes).unwrap() else { panic!() };
+        assert!(input.reduce_only);
+        assert_eq!(input.mode, Ok(lightning_model::MarginKind::Isolated));
+        bytes[20] = 2;
+        let ClientMsg::PlaceOrder(input) = ClientMsg::parse_binary(&bytes).unwrap() else { panic!() };
+        assert!(input.mode.is_err());
+        bytes[0] = 50;
+        assert!(ClientMsg::parse_binary(&bytes).is_none());
+    }
+
+    #[test]
     fn binary_order_reads_model_codes() {
         use lightning_transport::wire::ws_sbe::encode_client_place_order;
         let parse = |bytes: &[u8]| match ClientMsg::parse_binary(bytes) {
             Some(ClientMsg::PlaceOrder(input)) => input,
             _ => panic!("not a place order"),
         };
-        let input = parse(&encode_client_place_order(42, "BTC_USDT", 2, 3, 100, 5));
+        let input = parse(&encode_client_place_order(42, "BTC_USDT", 2, 3, 100, 5, lightning_model::MarginKind::Cross, false));
         assert_eq!(
             (input.side.as_str(), input.order_type.as_str()),
             ("sell", "fok")
         );
         assert_eq!(input.client_order_id.as_deref(), Some("42"));
-        let input = parse(&encode_client_place_order(0, "BTC_USDT", 1, 1, 100, 5));
+        let input = parse(&encode_client_place_order(0, "BTC_USDT", 1, 1, 100, 5, lightning_model::MarginKind::Cross, false));
         assert_eq!(
             (
                 input.side.as_str(),
@@ -167,9 +194,9 @@ mod tests {
             ),
             ("buy", "limit", None)
         );
-        let input = parse(&encode_client_place_order(1, "BTC_USDT", 0, 0, 100, 5));
+        let input = parse(&encode_client_place_order(1, "BTC_USDT", 0, 0, 100, 5, lightning_model::MarginKind::Cross, false));
         assert_eq!((input.side.as_str(), input.order_type.as_str()), ("", ""));
-        let market = parse(&encode_client_place_order(1, "BTC_USDT", 1, 2, 0, 5));
+        let market = parse(&encode_client_place_order(1, "BTC_USDT", 1, 2, 0, 5, lightning_model::MarginKind::Cross, false));
         assert_eq!(market.order_type, "market");
     }
 }

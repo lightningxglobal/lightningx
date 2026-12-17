@@ -59,7 +59,6 @@ pub(super) async fn ws_place_orders(
         // Where this order's entry goes among the results.
         index: usize,
         coid_slot: u64,
-        initial_margin_atoms: i64,
         notional_atoms: i64,
         sbe_req: SbeNewOrder,
         meta: OrderMeta, // used for pending_meta.insert once margin is reserved
@@ -97,11 +96,11 @@ pub(super) async fn ws_place_orders(
             rej!(OrderReason::InvalidSymbol);
         }
         if let Err(reason) = state.catalog.check(
-            &symbol, order.shape.price_ticks, order.shape.quantity_lots, false,
+            &symbol, order.shape.price_ticks, order.shape.quantity_lots, input.reduce_only,
         ) {
             rej!(reason);
         }
-        if state.exchange_config.is_halted(&symbol) {
+        if !input.reduce_only && state.exchange_config.is_halted(&symbol) {
             rej!(OrderReason::InstrumentNotTrading);
         }
 
@@ -171,11 +170,7 @@ pub(super) async fn ws_place_orders(
             user_id,
             symbol: sym_bytes,
             side: engine_side,
-            terms: lightning_model::OrderTerms {
-                    flags: terms.flags.with_margin_mode(state.risk_engine.legacy_key(user_id,
-                        lightning_transport::wire::instruments::id_of(&sym_bytes)).2),
-                    ..terms
-                },
+            terms,
             created_at_ms: received_ms,
             parent_order_id: None,
             // The price sent to the engine: the limit, or a market
@@ -196,7 +191,7 @@ pub(super) async fn ws_place_orders(
             side: lightning_transport::side_to_wire(engine_side),
             time_in_force: lightning_transport::tif_to_wire(tif),
             response_stream_id: state.response_stream_id,
-            reduce_only: 0,
+            reduce_only: u8::from(input.reduce_only),
             _pad: [0; 9],
             symbol: sym_bytes,
         };
@@ -209,7 +204,6 @@ pub(super) async fn ws_place_orders(
         validated.push(V {
             index: sbe_results.len() - 1,
             coid_slot,
-            initial_margin_atoms: batch_initial_margin_atoms,
             notional_atoms: batch_notional_atoms,
             sbe_req,
             meta,
@@ -233,43 +227,17 @@ pub(super) async fn ws_place_orders(
             let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(
                 lightning_transport::unpack_str16(&v.meta.symbol).unwrap_or("BTC_USDT"),
             );
-            let limits = state
-                .risk_engine
-                .check_position_limit(
-                    user_id,
-                    lightning_transport::wire::instruments::id_of(&v.meta.symbol),
-                    v.sbe_req.quantity_lots,
-                    rules.max_position_lots,
-                )
-                .and_then(|()| {
-                    state.risk_engine.check_symbol_oi_limit(
-                        lightning_transport::wire::instruments::id_of(&v.meta.symbol),
-                        v.sbe_req.quantity_lots,
-                        rules.max_symbol_oi_lots,
-                    )
-                })
-                .and_then(|()| {
-                    state.risk_tiers.check(&state.risk_engine,
-                        user_id,
-                        lightning_transport::wire::instruments::id_of(&v.meta.symbol),
-                        v.notional_atoms,
-                        rules,
-                    )
-                })
-                .and_then(|()| {
-                    state
-                        .risk_engine
-                        .reserve_order(user_id, v.initial_margin_atoms, rules.default_leverage, Some((lightning_transport::wire::instruments::id_of(&v.meta.symbol), v.meta.side)))
-                });
-            if let Err(reason) = limits {
-                sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(reason));
-                continue;
-            }
-            let Some(order_id) = state.next_order_id.take() else {
-                state.risk_engine.release_order_margin(user_id, v.initial_margin_atoms);
-                sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(OrderReason::SystemBusy));
-                continue;
+            let (order_id, margin) = match state.reserve_customer_order(
+                user_id, v.meta.symbol, v.meta.terms.flags, v.meta.side, v.sbe_req.quantity_lots,
+                v.notional_atoms, v.meta.initial_margin_atoms, rules,
+            ) {
+                Ok(result) => result,
+                Err(reason) => {
+                    sbe_results[v.index] = (v.coid_slot, 0, OrderStatus::Rejected, Some(reason));
+                    continue;
+                }
             };
+            v.meta.initial_margin_atoms = margin;
             v.sbe_req.client_order_id = order_id;
             // Submitted: the engine's answer arrives as ORDER_UPDATE.
             sbe_results[v.index] = (v.coid_slot, order_id, OrderStatus::Pending, None);
@@ -348,7 +316,7 @@ mod tests {
         (0..n)
             .map(|i| {
                 serde_json::json!({
-                    "client_order_id": format!("{}", 100 + i), "symbol": "BTC_USDT", "side": "buy",
+                    "margin_mode":"cross", "client_order_id": format!("{}", 100 + i), "symbol": "BTC_USDT", "side": "buy",
                     "order_type": "limit", "price": "50000", "qty": "0.01",
                 })
             })
@@ -447,6 +415,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_batch_keeps_modes_and_refuses_only_invalid_entries() {
+        let mut state = crate::entry::rest::test_state(7);
+        state.external_margin = true;
+        state.risk_engine.initialize_account(7, 1_000_000 * 100_000_000);
+        let mut session = WsSession::new();
+        session.user_id = Some(7);
+        let mut orders = batch_of(4);
+        orders[1]["margin_mode"] = serde_json::json!("portfolio");
+        orders[2]["margin_mode"] = serde_json::json!("isolated");
+        orders[3]["reduce_only"] = serde_json::json!(true);
+        let reply = ws_place_orders("b".into(), orders, &mut session, &state, None).await.unwrap();
+        let rows = entries(&reply);
+        assert_eq!(rows[1], (101, 0, 6, 45));
+        assert_eq!(rows[3].1, 0);
+        assert_eq!(state.pending_meta.len(), 2);
+        for (index, mode) in [(0, lightning_model::MarginKind::Cross), (2, lightning_model::MarginKind::Isolated)] {
+            let meta = state.pending_meta.get(&rows[index].1).unwrap();
+            assert_eq!(meta.terms.flags.margin_mode(), Some(mode));
+        }
+    }
+
+    #[tokio::test]
     async fn exhausted_order_ids_release_batch_margin() {
         let state = crate::entry::rest::test_state(7);
         state.risk_engine.initialize_account(7, 1_000_000 * 100_000_000);
@@ -502,7 +492,7 @@ mod tests {
         let orders: Vec<serde_json::Value> = (0..ORDERS)
             .map(|i| {
                 serde_json::json!({
-                    "client_order_id": format!("b{i}"), "symbol": "BTC_USDT", "side": "buy",
+                    "margin_mode":"cross", "client_order_id": format!("b{i}"), "symbol": "BTC_USDT", "side": "buy",
                     "order_type": "limit", "price": "50000", "qty": "0.01",
                 })
             })

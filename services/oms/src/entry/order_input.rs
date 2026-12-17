@@ -64,6 +64,7 @@ pub(crate) struct PlaceOrderInput {
     pub(crate) price: Amount,
     pub(crate) qty: Amount,
     pub(crate) reduce_only: bool,
+    pub(crate) mode: Result<lightning_model::MarginKind, OrderReason>,
 }
 
 impl PlaceOrderInput {
@@ -89,7 +90,12 @@ impl PlaceOrderInput {
             time_in_force: text("time_in_force").map(|s| s.to_ascii_lowercase()),
             price: Amount::from_json(v.get("price")),
             qty: Amount::from_json(v.get("qty").or_else(|| v.get("quantity"))),
-            reduce_only: false,
+            reduce_only: v.get("reduce_only").and_then(Value::as_bool).unwrap_or(false),
+            mode: if v.get("reduce_only").is_some_and(|x| !x.is_boolean()) {
+                Err(OrderReason::InvalidOrderType)
+            } else {
+                margin_mode(v.get("margin_mode"))
+            },
         }
     }
 }
@@ -119,7 +125,7 @@ pub(crate) fn check_order(
         return Err(reject(OrderReason::InvalidSymbol));
     }
     let side = Side::from_name(&input.side).ok_or(reject(OrderReason::InvalidSide))?;
-    let terms = lightning_domain::order_terms::order_terms_from_request(
+    let mut terms = lightning_domain::order_terms::order_terms_from_request(
         &input.order_type,
         input.time_in_force.as_deref(),
         input.reduce_only,
@@ -140,6 +146,7 @@ pub(crate) fn check_order(
         qty,
     )
     .map_err(reject)?;
+    terms.flags = terms.flags.with_margin_mode(input.mode.map_err(reject)?);
     Ok(CheckedOrder {
         client_order_id,
         side,
@@ -159,6 +166,20 @@ mod tests {
     }
 
     #[test]
+    fn ws_requires_explicit_mode_and_preserves_isolated_close() {
+        let mut v = json!({"symbol":"BTC_USDT","side":"sell","price":"50000","qty":"0.01"});
+        let check = |v: &Value| check_order(&PlaceOrderInput::from_json(v), OrderSource::ApiWs);
+        assert_eq!(check(&v).unwrap_err().0, OrderReason::MarginModeRequired);
+        v["margin_mode"] = json!("portfolio");
+        assert_eq!(check(&v).unwrap_err().0, OrderReason::InvalidMarginMode);
+        v["margin_mode"] = json!("isolated");
+        v["reduce_only"] = json!(true);
+        let flags = check(&v).unwrap().terms.flags;
+        assert_eq!(flags.margin_mode(), Some(lightning_model::MarginKind::Isolated));
+        assert!(flags.reduce_only());
+    }
+
+    #[test]
     fn amounts_are_decimal_strings_only() {
         assert_eq!(Amount::from_json(None), Amount::Absent);
         assert_eq!(Amount::from_json(Some(&json!(null))), Amount::Absent);
@@ -173,7 +194,7 @@ mod tests {
 
     #[test]
     fn checks_run_in_order_and_keep_a_valid_client_order_id() {
-        let ok = json!({"client_order_id": "k1", "symbol": "BTC_USDT", "side": "buy",
+        let ok = json!({"margin_mode":"cross","client_order_id": "k1", "symbol": "BTC_USDT", "side": "buy",
                         "order_type": "limit", "price": "50000", "qty": "0.01"});
         let order = check_order(&input(ok.clone()), OrderSource::ApiWs).unwrap();
         assert_eq!(order.shape.price_ticks, Some(5_000_000));

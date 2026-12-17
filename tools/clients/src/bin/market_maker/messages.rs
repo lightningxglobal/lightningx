@@ -51,7 +51,7 @@ pub(super) fn make_place_msg(
             "client_order_id": bid_coid,
             "symbol": symbol,
             "side": "buy",
-            "order_type": "limit",
+            "order_type": "limit", "margin_mode":"cross",
             // Decimal strings only (f64 Display is the shortest exact form).
             "price": t.bid_price.to_string(),
             "qty": t.bid_qty.to_string(),
@@ -61,7 +61,7 @@ pub(super) fn make_place_msg(
             "client_order_id": ask_coid,
             "symbol": symbol,
             "side": "sell",
-            "order_type": "limit",
+            "order_type": "limit", "margin_mode":"cross",
             // Decimal strings only (f64 Display is the shortest exact form).
             "price": t.ask_price.to_string(),
             "qty": t.ask_qty.to_string(),

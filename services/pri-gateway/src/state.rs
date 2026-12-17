@@ -190,8 +190,7 @@ mod unsent_order_tests {
     fn unsent_order_rejection_echoes_the_client_order_id() {
         let mut payload = vec![0u8];
         payload.extend_from_slice(&ws_sbe::encode_client_place_order(
-            51000, "BTC_USDT", 1, 1, 100, 1,
-        ));
+            51000, "BTC_USDT", 1, 1, 100, 1, lightning_model::MarginKind::Cross, false));
         let (reason, coid) =
             ws_sbe::decode_order_rejected(&unsent_order_rejection(&payload)).unwrap();
         assert_eq!(reason, lightning_model::OrderReason::SystemBusy);
@@ -202,8 +201,7 @@ mod unsent_order_tests {
 
         let mut no_coid = vec![0u8];
         no_coid.extend_from_slice(&ws_sbe::encode_client_place_order(
-            0, "BTC_USDT", 1, 1, 100, 1,
-        ));
+            0, "BTC_USDT", 1, 1, 100, 1, lightning_model::MarginKind::Cross, false));
         assert_eq!(
             ws_sbe::decode_order_rejected(&unsent_order_rejection(&no_coid)),
             Some((lightning_model::OrderReason::SystemBusy, None)),

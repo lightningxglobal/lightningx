@@ -815,12 +815,12 @@ pub fn decode_market_price_band(
 // Text frames (JSON) remain supported for auth/subscribe/etc.
 // Binary frames use these msg_type values for hot-path trading commands.
 
-pub const CLIENT_PLACE_ORDER: u8 = 50;
+pub const CLIENT_PLACE_ORDER: u8 = 53;
 pub const CLIENT_CANCEL_ORDER: u8 = 51;
 pub const CLIENT_PING: u8 = 52;
 
 /// Encode a client PlaceOrder binary frame (37 bytes).
-/// Layout: [msg_type:1][coid:u64][symbol:u8×8][side:u8][tif:u8][_pad:u16][price_ticks:i64][quantity_lots:i64]
+/// Layout: [msg_type:1][coid:u64][symbol:u8×8][side:u8][tif:u8][margin_mode:u8][reduce_only:u8][price_ticks:i64][quantity_lots:i64]
 /// price_ticks: integer price in symbol tick units; 0 = market order
 /// quantity_lots: integer quantity in symbol lot units
 /// side: a `Side` code (1 = buy, 2 = sell)
@@ -836,6 +836,8 @@ pub fn encode_client_place_order(
     tif: u8,
     price_ticks: i64,
     quantity_lots: i64,
+    mode: lightning_model::MarginKind,
+    reduce_only: bool,
 ) -> [u8; 37] {
     let mut buf = [0u8; 37];
     buf[0] = CLIENT_PLACE_ORDER;
@@ -844,17 +846,18 @@ pub fn encode_client_place_order(
     buf[9..17].copy_from_slice(&sym);
     buf[17] = side;
     buf[18] = tif;
-    // buf[19..21] = pad (already zero)
+    buf[19] = mode as u8;
+    buf[20] = u8::from(reduce_only);
     buf[21..29].copy_from_slice(&price_ticks.to_le_bytes());
     buf[29..37].copy_from_slice(&quantity_lots.to_le_bytes());
     buf
 }
 
 /// Decode a client PlaceOrder binary frame.
-/// Returns (coid, symbol_bytes[8], side, tif, price_ticks, quantity_lots) or None if malformed.
+/// Returns (coid, symbol_bytes[8], side, tif, price_ticks, quantity_lots, mode, reduce_only) or None if malformed.
 #[inline]
-pub fn decode_client_place_order(buf: &[u8]) -> Option<(u64, [u8; 8], u8, u8, i64, i64)> {
-    if buf.len() < 37 || buf[0] != CLIENT_PLACE_ORDER {
+pub fn decode_client_place_order(buf: &[u8]) -> Option<(u64, [u8; 8], u8, u8, i64, i64, u8, u8)> {
+    if buf.len() != 37 || buf[0] != CLIENT_PLACE_ORDER {
         return None;
     }
     let coid = u64::from_le_bytes(buf[1..9].try_into().ok()?);
@@ -863,7 +866,7 @@ pub fn decode_client_place_order(buf: &[u8]) -> Option<(u64, [u8; 8], u8, u8, i6
     let tif = buf[18];
     let price_ticks = i64::from_le_bytes(buf[21..29].try_into().ok()?);
     let quantity_lots = i64::from_le_bytes(buf[29..37].try_into().ok()?);
-    Some((coid, sym, side, tif, price_ticks, quantity_lots))
+    Some((coid, sym, side, tif, price_ticks, quantity_lots, buf[19], buf[20]))
 }
 
 /// Encode a client CancelOrder binary frame (9 bytes).
@@ -938,10 +941,10 @@ mod tests {
         //           qty=0.001     → 1_000 lots     (step=1e-6)
         let price_ticks: i64 = 6_500_000;
         let quantity_lots: i64 = 1_000;
-        let buf = encode_client_place_order(42, "BTC_USDT", 1, 1, price_ticks, quantity_lots);
+        let buf = encode_client_place_order(42, "BTC_USDT", 1, 1, price_ticks, quantity_lots, lightning_model::MarginKind::Cross, false);
         assert_eq!(buf.len(), 37);
         assert_eq!(buf[0], CLIENT_PLACE_ORDER);
-        let (coid, sym, side, tif, pt, ql) = decode_client_place_order(&buf).unwrap();
+        let (coid, sym, side, tif, pt, ql, ..) = decode_client_place_order(&buf).unwrap();
         assert_eq!(coid, 42);
         assert_eq!(sym8_to_str(&sym), "BTC_USDT");
         assert_eq!(side, 1);
@@ -953,8 +956,8 @@ mod tests {
     #[test]
     fn client_place_order_market_has_zero_ticks() {
         // Market order: price_ticks=0
-        let buf = encode_client_place_order(99, "ETH_USDT", 2, 2, 0, 500);
-        let (_, _, _, tif, pt, ql) = decode_client_place_order(&buf).unwrap();
+        let buf = encode_client_place_order(99, "ETH_USDT", 2, 2, 0, 500, lightning_model::MarginKind::Cross, false);
+        let (_, _, _, tif, pt, ql, ..) = decode_client_place_order(&buf).unwrap();
         assert_eq!(tif, 2); // IOC
         assert_eq!(pt, 0); // market order
         assert_eq!(ql, 500);
@@ -970,16 +973,15 @@ mod tests {
             Side::Sell.code(),
             TimeInForce::PostOnly.code(),
             1,
-            1,
-        );
+            1, lightning_model::MarginKind::Cross, false);
         assert_eq!((buf[17], buf[18]), (2, 4));
-        let (_, _, side, tif, _, _) = decode_client_place_order(&buf).unwrap();
+        let (_, _, side, tif, _, _, ..) = decode_client_place_order(&buf).unwrap();
         assert_eq!(
             (Side::from_code(side), TimeInForce::from_code(tif)),
             (Some(Side::Sell), Some(TimeInForce::PostOnly))
         );
-        let zero = encode_client_place_order(7, "BTC_USDT", 0, 0, 1, 1);
-        let (_, _, side, tif, _, _) = decode_client_place_order(&zero).unwrap();
+        let zero = encode_client_place_order(7, "BTC_USDT", 0, 0, 1, 1, lightning_model::MarginKind::Cross, false);
+        let (_, _, side, tif, _, _, ..) = decode_client_place_order(&zero).unwrap();
         assert_eq!(
             (Side::from_code(side), TimeInForce::from_code(tif)),
             (None, None)

@@ -230,7 +230,7 @@ async fn rest_place(
         .post(format!("{rest}/orders"))
         .bearer_auth(token)
         .json(&json!({
-            "symbol": SYMBOL, "side": side, "order_type": "limit", "price": price, "quantity": "1",
+            "symbol": SYMBOL, "side": side, "order_type": "limit", "margin_mode": "cross", "price": price, "quantity": "1",
         }))
         .send()
         .await

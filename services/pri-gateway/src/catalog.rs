@@ -52,7 +52,11 @@ impl Restrictions {
 
     pub(super) fn binary(&self, bytes: &[u8]) -> bool {
         matches!(ws_sbe::decode_client_place_order(bytes),
-            Some((_, symbol, ..)) if self.0.contains_key(ws_sbe::sym8_to_str(&symbol)))
+            Some((_, symbol, .., reduce)) if match self.0.get(ws_sbe::sym8_to_str(&symbol)) {
+                Some(Mode::Halted) => true,
+                Some(Mode::CloseOnly) => reduce != 1,
+                None => false,
+            })
     }
 
     pub(super) fn json(&self, bytes: &[u8], websocket: bool) -> bool {
@@ -69,7 +73,7 @@ impl Restrictions {
         }
         match self.0.get(order.symbol) {
             Some(Mode::Halted) => true,
-            Some(Mode::CloseOnly) => websocket || !order.reduce_only,
+            Some(Mode::CloseOnly) => !order.reduce_only,
             None => false,
         }
     }
@@ -96,7 +100,7 @@ mod tests {
     #[test]
     fn restrictions_cover_repeated_labels_and_preserve_batches_cancels_and_reductions() {
         let gate = Restrictions(HashMap::from([("BTC_USDT".into(), Mode::Halted), ("ETH_USDT".into(), Mode::CloseOnly)]));
-        let binary = |id| ws_sbe::encode_client_place_order(id, "BTC_USDT", 1, 1, 100, 1);
+        let binary = |id| ws_sbe::encode_client_place_order(id, "BTC_USDT", 1, 1, 100, 1, lightning_model::MarginKind::Cross, false);
         assert!(gate.binary(&binary(0)));
         assert!(gate.binary(&binary(3)));
         for reply in [rejection(&binary(3), false), rejection(br#"{"client_order_id":"3"}"#, true)] {
@@ -115,6 +119,7 @@ mod tests {
         assert!(gate.json(br#"{"symbol":"ETH_USDT"}"#, false));
         assert!(!gate.json(br#"{"symbol":"ETH_USDT","reduce_only":true}"#, false));
         assert!(!gate.json(br#"{"symbol":"SOL_USDT"}"#, false));
+        assert!(!gate.json(br#"{"type":"place_order","symbol":"ETH_USDT","reduce_only":true}"#, true));
         assert!(!gate.json(b"malformed", false));
     }
 }

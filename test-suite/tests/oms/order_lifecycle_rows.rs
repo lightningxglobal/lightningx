@@ -297,7 +297,7 @@ async fn rest_place(
         .post(format!("{rest}/orders"))
         .bearer_auth(token)
         .json(&json!({
-            "symbol": SYMBOL, "side": side, "order_type": "limit", "price": price.to_string(), "quantity": "0.01",
+            "symbol": SYMBOL, "side": side, "order_type": "limit", "margin_mode": "cross", "price": price.to_string(), "quantity": "0.01",
         }))
         .send()
         .await
@@ -317,7 +317,7 @@ async fn rest_place(
 async fn ws_place(socket: &mut WsSocket, client_order_id: &str, time_in_force: &str, price: f64) {
     let message = json!({
         "type": "place_order", "client_order_id": client_order_id, "symbol": SYMBOL,
-        "side": "buy", "order_type": "limit", "time_in_force": time_in_force,
+        "side": "buy", "order_type": "limit", "margin_mode": "cross", "time_in_force": time_in_force,
         "price": price.to_string(), "qty": "0.01",
     });
     socket

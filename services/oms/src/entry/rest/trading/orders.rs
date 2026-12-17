@@ -254,6 +254,7 @@ impl PlaceOrderRequest {
             price: Amount::from_json(self.price.as_ref()),
             qty: Amount::from_json(self.quantity.as_ref()),
             reduce_only: self.reduce_only,
+            mode: crate::entry::order_input::margin_mode(self.margin_mode.as_ref()),
         }
     }
 }
@@ -322,6 +323,85 @@ impl Drop for PendingClose {
     }
 }
 
+impl AppState {
+    // Caller serializes order entry for this user. After success the caller owns
+    // the reservation until the send queue or the rejection handler takes it.
+    pub(crate) fn reserve_customer_order(
+        &self, user_id: i64, sym16: [u8; 16], flags: lightning_model::OrderFlags,
+        engine_side: lightning_model::Side, lots: i64, notional_atoms: i64,
+        initial_margin_atoms: i64, rules: lightning_domain::symbol_rules::SymbolRules,
+    ) -> Result<(u64, i64), OrderReason> {
+        let s = self;
+        let instrument = lightning_transport::wire::instruments::id_of(&sym16);
+        let mode = flags.margin_mode().ok_or(OrderReason::InvalidMarginMode)?;
+        let reduce_only = flags.reduce_only();
+        if mode == lightning_model::MarginKind::Isolated && !s.external_margin {
+            return Err(OrderReason::AccountRestricted);
+        }
+        if reduce_only {
+            // Ordinary WS and REST orders never scan the books. Only a restricted
+            // close must also rule out live orders with zero remaining margin.
+            if s.risk_engine.accounts.get(&user_id).is_some_and(|a| a.close_only || a.max_leverage.is_some())
+                && (s.pending_meta.iter().any(|m| m.user_id == user_id && m.symbol == sym16 && m.terms.flags.margin_mode() == Some(mode))
+                    || s.live_orders.iter().any(|m| m.user_id == user_id && m.symbol == sym16 && m.margin_mode == mode)) {
+                return Err(OrderReason::AccountRestricted);
+            }
+            match s.risk_engine.check_reduce_only_for((user_id, instrument, mode), engine_side, lots) {
+                Err(reason) => return Err(reason),
+                // Do not silently shrink a close.
+                Ok(allowed) if allowed < lots => {
+                    return Err(OrderReason::ReduceOnlyWouldIncrease);
+                }
+                Ok(_) => {}
+            }
+        } else {
+            if let Err(reason) = s.risk_engine.check_position_limit(
+                user_id, instrument, lots, rules.max_position_lots,
+            ) {
+                return Err(reason);
+            }
+            if let Err(reason) = s.risk_engine.check_symbol_oi_limit(
+                instrument, lots, rules.max_symbol_oi_lots,
+            ) {
+                return Err(reason);
+            }
+            if let Err(reason) = s.risk_tiers.check(
+                &s.risk_engine, user_id, instrument, notional_atoms, rules,
+            ) {
+                return Err(reason);
+            }
+        }
+        // D12: refuse before the id and the reservation while the persist
+        // queue is near full (no id, no row).
+        if !crate::runtime::persist_admits(s.persist_pub.as_deref()) {
+            return Err(OrderReason::SystemBusy);
+        }
+        let initial_margin_atoms = if reduce_only {
+            0
+        } else {
+            s.risk_engine.reserve_order_for(user_id, initial_margin_atoms, rules.default_leverage,
+                Some((instrument, mode, engine_side)))?
+        };
+        let Some(id) = s.next_order_id.take() else {
+            s.risk_engine.release_order_margin(user_id, initial_margin_atoms);
+            return Err(OrderReason::SystemBusy);
+        };
+        if reduce_only {
+            s.risk_engine.reserve_close_for((user_id, instrument, mode), id, engine_side, lots)?;
+            // A normal order can trade first and invalidate a resting close. Check
+            // after reserving lots, paired with the sender's check after insertion.
+            if s.live_orders.iter().any(|m| m.user_id == user_id && m.symbol == sym16
+                && m.margin_mode == mode && m.side == engine_side && !m.reduce_only)
+                || s.pending_meta.iter().any(|m| m.user_id == user_id && m.symbol == sym16
+                    && m.terms.flags.margin_mode() == Some(mode) && m.side == engine_side && !m.terms.flags.reduce_only()) {
+                s.risk_engine.release_close(user_id, id, None);
+                return Err(OrderReason::ReduceOnlyWouldIncrease);
+            }
+        }
+        Ok((id, initial_margin_atoms))
+    }
+}
+
 fn prepare_order(
     s: AppState,
     user_id: i64,
@@ -340,10 +420,6 @@ fn prepare_order(
         Ok(order) => order,
         Err((reason, _)) => return Err(reason),
     };
-    let mode = crate::entry::order_input::margin_mode(req.margin_mode.as_ref())?;
-    if mode == lightning_model::MarginKind::Isolated && !s.external_margin {
-        return Err(OrderReason::AccountRestricted);
-    }
     // T2 halt gate: a halted symbol rejects order ENTRY at the REST edge
     // (cancels still work; reduce-only de-risking is allowed through).
     if !req.reduce_only && s.exchange_config.is_halted(&req.symbol) {
@@ -357,7 +433,7 @@ fn prepare_order(
         return Err(reason);
     }
     let engine_side = order.side;
-    let mut terms = order.terms;
+    let terms = order.terms;
     let tif = terms.time_in_force;
 
     // Listed: check_order above rejected unlisted symbols.
@@ -412,73 +488,13 @@ fn prepare_order(
         return Err(OrderReason::BelowMinNotional);
     }
     let sym16 = lightning_transport::pack_str16(&req.symbol);
-    let instrument = lightning_transport::wire::instruments::id_of(&sym16);
-    terms.flags = terms.flags.with_margin_mode(mode);
     let _close_guard = req.reduce_only.then(|| {
         crate::gateway_link::user_state_lock(&s.transfers.locks, user_id)
             .state.lock().unwrap_or_else(|p| p.into_inner())
     });
-    if req.reduce_only {
-        // Ordinary WS and REST orders never scan the books. Only a restricted
-        // REST close must also rule out live orders with zero remaining margin.
-        if s.risk_engine.accounts.get(&user_id).is_some_and(|a| a.close_only || a.max_leverage.is_some())
-            && (s.pending_meta.iter().any(|m| m.user_id == user_id && m.symbol == sym16 && m.terms.flags.margin_mode() == Some(mode))
-                || s.live_orders.iter().any(|m| m.user_id == user_id && m.symbol == sym16 && m.margin_mode == mode)) {
-            return Err(OrderReason::AccountRestricted);
-        }
-        match s.risk_engine.check_reduce_only_for((user_id, instrument, mode), engine_side, fixed_shape.quantity_lots) {
-            Err(reason) => return Err(reason),
-            // REST must preserve the requested quantity for idempotent retries.
-            Ok(allowed) if allowed < fixed_shape.quantity_lots => {
-                return Err(OrderReason::ReduceOnlyWouldIncrease);
-            }
-            Ok(_) => {}
-        }
-    } else {
-        if let Err(reason) = s.risk_engine.check_position_limit(
-            user_id, instrument, fixed_shape.quantity_lots, rules.max_position_lots,
-        ) {
-            return Err(reason);
-        }
-        if let Err(reason) = s.risk_engine.check_symbol_oi_limit(
-            instrument, fixed_shape.quantity_lots, rules.max_symbol_oi_lots,
-        ) {
-            return Err(reason);
-        }
-        if let Err(reason) = s.risk_tiers.check(
-            &s.risk_engine, user_id, instrument, notional_atoms, rules,
-        ) {
-            return Err(reason);
-        }
-    }
-    // D12: refuse before the id and the reservation while the persist
-    // queue is near full (no id, no row).
-    if !crate::runtime::persist_admits(s.persist_pub.as_deref()) {
-        return Err(OrderReason::SystemBusy);
-    }
-    let initial_margin_atoms = if req.reduce_only {
-        0
-    } else {
-        s.risk_engine.reserve_order_for(user_id, initial_margin_atoms, rules.default_leverage,
-            Some((instrument, mode, engine_side)))?
-    };
-    let Some(id) = s.next_order_id.take() else {
-        s.risk_engine.release_order_margin(user_id, initial_margin_atoms);
-        return Err(OrderReason::SystemBusy);
-    };
-    let pending_close = if req.reduce_only {
-        s.risk_engine.reserve_close_for((user_id, instrument, mode), id, engine_side, fixed_shape.quantity_lots)?;
-        let guard = PendingClose(s.risk_engine.clone(), user_id, id);
-        // A normal order can trade first and invalidate a resting close. Check
-        // after reserving lots, paired with the sender's check after insertion.
-        if s.live_orders.iter().any(|m| m.user_id == user_id && m.symbol == sym16
-            && m.margin_mode == mode && m.side == engine_side && !m.reduce_only) {
-            return Err(OrderReason::ReduceOnlyWouldIncrease);
-        }
-        Some(guard)
-    } else {
-        None
-    };
+    let (id, initial_margin_atoms) = s.reserve_customer_order(user_id, sym16, terms.flags,
+        engine_side, fixed_shape.quantity_lots, notional_atoms, initial_margin_atoms, rules)?;
+    let pending_close = req.reduce_only.then(|| PendingClose(s.risk_engine.clone(), user_id, id));
     let rest_order_id = id as i64;
     let db_order_id = rest_order_id;
 

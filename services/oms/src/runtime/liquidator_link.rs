@@ -752,7 +752,7 @@ async fn push_adl_update(
             Err(TrySendError::Full(_)) => tokio::task::yield_now().await,
         }
     }
-    // Private position reason 1 denotes ADL. The original 50 bytes stay unchanged.
+    // Private position reason 1 denotes ADL. The reason follows the mandatory margin mode.
     let mut frame = position.encode();
     frame.push(1);
     let _ = tx.send((frame, 0)).await;
@@ -776,6 +776,7 @@ fn install_receipt(
     let position = (leg.position_lots, leg.position_cost_atoms, leg.position_margin_atoms);
     engine.install_adl_receipt(reservation, account, position, SymbolRules::for_symbol(unpack_str(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))))?;
     Some(PerpPositionUpdate {
+        margin_mode: reservation.mode,
         symbol: lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id),
         side: side.to_u8(),
         quantity_lots: leg.position_lots,
@@ -913,7 +914,7 @@ mod tests {
         assert_eq!(position[0], 17);
         assert_eq!(position[1..17], symbol);
         assert_eq!(position[17], 1);
-        assert_eq!(position.get(50), Some(&1), "ADL reason");
+        assert_eq!(&position[50..], &[1, 1], "cross mode and ADL reason");
         assert_eq!(i64::from_le_bytes(position[18..26].try_into().unwrap()), 1);
         assert_eq!(i64::from_le_bytes(position[26..34].try_into().unwrap()), 100);
         assert_eq!(i64::from_le_bytes(position[34..42].try_into().unwrap()), 10);

@@ -141,7 +141,7 @@ async def check_adl_ws_notifications(ports, tokens, post):
                         _, actual_equity, _, used, order_margin, upnl, _, _ = struct.unpack("<B6qB", frame)
                         assert (actual_equity, used, order_margin, upnl) == (equity, 0, 0, 0)
                     else:
-                        assert frame[50:] == (bytes([1]) if reason else b"")
+                        assert frame[50:] == (bytes([1, 1]) if reason else bytes([1]))
                         _, symbol, actual_side, lots, entry, margin, version = struct.unpack("<B16sB3qQ", frame[:50])
                         assert (symbol.rstrip(b"\0"), actual_side, lots, entry, margin) == (b"BTC_USDT", side, 0, 0, 0)
                         assert version > 0

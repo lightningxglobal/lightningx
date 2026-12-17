@@ -128,12 +128,12 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
             http(9, 6, "POST", body=order(f"taker-{index}", "sell" if side == "buy" else "buy"))
             assert (await expect(c, 6))[9] == 4
             maker, taker = await expect(b, 18), await expect(other, 18)
-            assert len(maker) == len(taker) == 69 and maker[1:11] == taker[1:11]
+            assert len(maker) == len(taker) == 70 and maker[69] == taker[69] == 1 and maker[1:11] == taker[1:11]
             assert maker[11:19] != taker[11:19] and maker[19] != taker[19]
-            assert maker[-8:].rstrip(b"\0") == taker[-8:].rstrip(b"\0") == b"USDT"
+            assert maker[61:69].rstrip(b"\0") == taker[61:69].rstrip(b"\0") == b"USDT"
             for ws in (b, other):
                 position = await expect(ws, 17)
-                assert len(position) == 50
+                assert len(position) == 51 and position[50] == 1
                 assert (int.from_bytes(position[18:26], "little") == 0) == (index == 1)
         await asyncio.gather(*(quiet(ws) for ws in (b, c, other)))
         # One taker sweeps two resting orders, leaving one unit on the second.

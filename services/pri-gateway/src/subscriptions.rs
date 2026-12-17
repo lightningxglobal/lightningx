@@ -195,9 +195,9 @@ impl Gateway {
             };
             let private = if bits & POSITION_REASON == 0
                 && payload.first() == Some(&ws_sbe::PERP_POSITION_UPDATE)
-                && payload.len() == 51
+                && payload.len() == 52
             {
-                payload.slice(..50)
+                payload.slice(..51)
             } else {
                 payload.clone()
             };
@@ -269,6 +269,34 @@ impl Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_position_mode_survives_optional_reason_filtering() {
+        for gateway_id in [1, 2] {
+            let mut gateway = crate::tests::bare_gateway();
+            gateway.id = gateway_id;
+            let mut receivers = Vec::new();
+            for id in [1, 2] {
+                let (tx, rx) = mpsc::channel(2);
+                gateway.connections.insert(id, Connection {
+                    expires: u64::MAX, credential: Credential::Legacy, _authorization: None,
+                    user_id: 7, outgoing: tx, _lifetime: watch::channel(()).0,
+                });
+                receivers.push(rx);
+            }
+            gateway.subscriptions.members.insert(7, vec![(1, POSITIONS), (2, POSITIONS | POSITION_REASON)]);
+            let route = RequestRoute::new(gateway_id, 1, 1, 1, 7).unwrap();
+            let mut frame = [0; 52];
+            frame[0] = ws_sbe::PERP_POSITION_UPDATE;
+            frame[50] = 2;
+            frame[51] = 1;
+            for len in [51, 52] {
+                gateway.fanout(&Frame::new(FrameKind::UserEvent, route, &frame[..len]).unwrap());
+                assert_eq!(receivers[0].try_recv().unwrap().payload, &frame[..51]);
+                assert_eq!(receivers[1].try_recv().unwrap().payload, &frame[..len]);
+            }
+        }
+    }
+
     #[test]
     fn channels_are_scoped_to_authenticated_user() {
         assert!(!is_control(

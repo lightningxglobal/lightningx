@@ -201,6 +201,7 @@ pub(crate) fn settled_fill(
         let trade = encode_private_trade(
             fill,
             lightning_storage::pg::transfer_repository::TRANSFER_ASSET,
+            mode,
         );
         let _ = tx.try_send((trade, 0));
     }
@@ -215,6 +216,7 @@ pub(crate) fn settled_fill(
         .positions
         .get(&(user, fill.instrument_id, mode))
         .map(|p| PerpPositionUpdate {
+            margin_mode: mode,
             symbol,
             side: p.side.to_u8(),
             quantity_lots: p.qty_lots,
@@ -224,6 +226,7 @@ pub(crate) fn settled_fill(
         });
     if let Some(side) = previous.filter(|side| current.as_ref().is_none_or(|p| p.side != *side)) {
         let closed = PerpPositionUpdate {
+            margin_mode: mode,
             symbol,
             side,
             quantity_lots: 0,
@@ -359,8 +362,24 @@ fn private_fill_does_not_advance_the_account_version() {
     registry.set_channels(7, TRADES | POSITIONS);
     settled_fill(&registry, &engine, symbol, lightning_model::MarginKind::Cross, Some(0), &fill);
     assert_eq!(version(), before);
-    assert_eq!(rx.try_recv().unwrap().0[0], 18);
-    assert_eq!(rx.try_recv().unwrap().0[18..26], [0; 8]);
+    let trade = rx.try_recv().unwrap().0;
+    assert_eq!((trade[0], trade.len(), trade.last()), (18, 70, Some(&1)));
+    let flat = rx.try_recv().unwrap().0;
+    assert_eq!(flat[18..26], [0; 8]);
+    assert_eq!(&flat[50..], &[1]);
+
+    use lightning_model::{MarginKind, Side};
+    for (mode, side) in [(MarginKind::Cross, Side::Buy), (MarginKind::Isolated, Side::Sell)] {
+        engine.on_fill_for((7, 1, mode), side, 100, 1, 10, 0, 1_000_000, 10, 50, 0);
+    }
+    settled_fill(&registry, &engine, symbol, MarginKind::Isolated, Some(0), &fill);
+    assert_eq!(&rx.try_recv().unwrap().0[69..], &[2]);
+    let closed = rx.try_recv().unwrap().0;
+    let opened = rx.try_recv().unwrap().0;
+    assert_eq!((closed[17], closed[50]), (0, 2));
+    assert_eq!(closed[18..26], [0; 8]);
+    assert_eq!((opened[17], opened[50]), (1, 2));
+    assert_eq!(opened[18..26], 1_i64.to_le_bytes());
 }
 
 #[test]

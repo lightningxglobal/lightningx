@@ -46,6 +46,7 @@ use lightning_model::{ClientOrderId, OrderReason, OrderStatus};
 /// PERP_POSITION_UPDATE = 17. A zero quantity removes the position.
 /// Side uses the position codes: 0 = long, 1 = short.
 pub struct PerpPositionUpdate {
+    pub margin_mode: lightning_model::MarginKind,
     pub symbol: [u8; 16],
     pub side: u8,
     pub quantity_lots: i64,
@@ -56,7 +57,7 @@ pub struct PerpPositionUpdate {
 
 impl PerpPositionUpdate {
     pub fn encode(self) -> Vec<u8> {
-        let mut frame = Vec::with_capacity(50);
+        let mut frame = Vec::with_capacity(51);
         frame.push(PERP_POSITION_UPDATE);
         frame.extend_from_slice(&self.symbol);
         frame.push(self.side);
@@ -64,6 +65,7 @@ impl PerpPositionUpdate {
         frame.extend_from_slice(&self.entry_price_ticks.to_le_bytes());
         frame.extend_from_slice(&self.used_margin_atoms.to_le_bytes());
         frame.extend_from_slice(&self.account_version.to_le_bytes());
+        frame.push(self.margin_mode as u8);
         frame
     }
 }
@@ -1120,8 +1122,9 @@ pub fn decode_broadcast_symbol(buf: &[u8]) -> Option<String> {
 pub fn encode_private_trade(
     fill: &super::persist_event::FillInsertPayload,
     fee_asset: &str,
+    mode: lightning_model::MarginKind,
 ) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(69);
+    let mut frame = Vec::with_capacity(70);
     frame.push(PRIVATE_TRADE);
     frame.extend_from_slice(&fill.instrument_id.to_le_bytes());
     frame.extend_from_slice(&fill.trade_id.to_le_bytes());
@@ -1137,5 +1140,6 @@ pub fn encode_private_trade(
         frame.extend_from_slice(&value.to_le_bytes());
     }
     frame.extend_from_slice(&pack8(fee_asset));
+    frame.push(mode as u8);
     frame
 }

@@ -102,3 +102,18 @@ describe('http api', () => {
     expect(s.groups[0]?.applied_seq).toBe('9007199254740993')
   })
 })
+
+it('提交管理员动态码并为退出携带当前会话的 CSRF 令牌', async () => {
+  const f = vi.fn().mockResolvedValueOnce(json(200, {})).mockResolvedValueOnce(json(200, {}))
+  vi.stubGlobal('fetch', f)
+  const api = createHttpApi(() => null)
+  await api.signIn('ops', 'test-password', false, '654321')
+  expect(JSON.parse(f.mock.calls[0]![1].body).code).toBe('654321')
+  vi.spyOn(document, 'cookie', 'get').mockReturnValue('__Host-admin-csrf=abc')
+  try {
+    await api.signOut()
+    expect(f.mock.calls[1]![1].headers['X-CSRF-Token']).toBe('abc')
+  } finally {
+    vi.restoreAllMocks()
+  }
+})

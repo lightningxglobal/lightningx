@@ -8,6 +8,7 @@ export const en: Messages = {
     brandMark: 'M',
   },
   login: {
+    totp: 'Authenticator code (6 digits)',
     brand: 'Operations console',
     firstTitle: 'Create the first super administrator',
     firstHint: 'This account will manage access to the platform.',

@@ -75,8 +75,8 @@ export interface PageQuery {
 }
 
 export interface AdminApi {
-  sessionStatus(): Promise<{ bootstrap_required: boolean }>
-  signIn(name: string, password: string, bootstrap: boolean): Promise<string | undefined>
+  sessionStatus(): Promise<{ bootstrap_required: boolean; totp_required?: boolean }>
+  signIn(name: string, password: string, bootstrap: boolean, code?: string): Promise<string | undefined>
   signOut(): Promise<void>
   whoami(): Promise<Whoami>
   state(signal?: AbortSignal): Promise<StateResponse>

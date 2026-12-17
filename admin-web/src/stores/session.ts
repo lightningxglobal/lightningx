@@ -103,7 +103,7 @@ export const useSessionStore = defineStore('session', () => {
     endedReason.value = reason
   }
 
-  async function login(candidate: string, password: string, bootstrap = false): Promise<boolean> {
+  async function login(candidate: string, password: string, bootstrap = false, code?: string): Promise<boolean> {
     if (loggingIn.value || logoutPending.value) return false
     loggingIn.value = true
     generation += 1
@@ -112,7 +112,7 @@ export const useSessionStore = defineStore('session', () => {
     endedReason.value = null
     const operation = generation
     try {
-      const expected = await useApi().signIn(candidate, password, bootstrap)
+      const expected = await useApi().signIn(candidate, password, bootstrap, code)
       if (operation !== generation) return false
       notifyOtherTabs()
       loginName.value = candidate

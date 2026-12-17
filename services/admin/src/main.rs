@@ -1,108 +1,130 @@
-//! Internal admin-web adapter. Never proxy arbitrary paths or client credentials.
-use axum::{
-    Router,
-    body::Bytes,
-    extract::{Path, State},
-    http::{HeaderMap, Method, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::any,
-};
-use lightning_catalog::internal_addr;
-use std::{env, sync::Arc, time::Duration};
-
+//! Private administration API. Exchange credentials are never accepted here.
+mod auth;
+mod catalog;
+mod credentials;
+mod roles;
 #[cfg(test)]
 mod tests;
 
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use data_encoding::HEXLOWER;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use std::{env, sync::Arc};
+
 struct Backend {
-    client: reqwest::Client,
-    address: std::net::SocketAddr,
-    incoming: String,
-    outgoing: String,
+    db: PgPool,
+    origin: String,
+    key: [u8; 32],
+    hashing: Arc<tokio::sync::Semaphore>,
 }
+type App = Arc<Backend>;
+type Result<T> = std::result::Result<T, Error>;
 
-fn allowed(method: &Method, path: &str) -> bool {
-    let parts: Vec<_> = path.split('/').collect();
-    let id_ok = |id: &str| id.parse::<u16>().is_ok_and(|n| n != 0);
-    match (method, parts.as_slice()) {
-        (&Method::POST, ["assets" | "instruments"]) => true,
-        (&Method::PUT, ["assets" | "instruments", id])
-        | (&Method::PUT, ["instruments", id, "rules" | "risk-tiers" | "funding"])
-        | (
-            &Method::POST,
-            [
-                "instruments",
-                id,
-                "list" | "halt" | "resume" | "close-only" | "delist",
-            ],
-        ) => id_ok(id),
-        _ => false,
+#[derive(Debug)]
+enum Error {
+    Auth,
+    Denied,
+    Busy,
+}
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Busy
+    }
+}
+impl From<anyhow::Error> for Error {
+    fn from(_: anyhow::Error) -> Self {
+        Self::Busy
+    }
+}
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let (status, code, msg) = match self {
+            Error::Auth => (StatusCode::UNAUTHORIZED, 2013, "Authentication failed"),
+            Error::Denied => (StatusCode::FORBIDDEN, 2014, "Access denied"),
+            Error::Busy => (StatusCode::SERVICE_UNAVAILABLE, 9000, "Unavailable"),
+        };
+        (status, Json(json!({"err_code":code,"err_msg":msg}))).into_response()
     }
 }
 
-async fn forward(
-    State(b): State<Arc<Backend>>,
-    Path(path): Path<String>,
-    method: Method,
+async fn state(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
+    let actor = auth::session(&app, &headers, false).await?;
+    actor.require("state.read")?;
+    Ok(Json(
+        json!({"audit_degraded":false,"groups":[],"pending":[]}),
+    ))
+}
+
+async fn unavailable(
+    State(app): State<App>,
     headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, StatusCode> {
-    if !headers
-        .get(header::AUTHORIZATION)
-        .is_some_and(|v| v.as_bytes() == b.incoming.as_bytes())
-    {
-        return Err(StatusCode::UNAUTHORIZED);
+    method: axum::http::Method,
+    axum::extract::Path(path): axum::extract::Path<String>,
+) -> Result<Response> {
+    let actor = auth::session(&app, &headers, method != axum::http::Method::GET).await?;
+    if catalog::allowed(&method, &path) {
+        actor.require("instrument.register")?;
     }
-    if !allowed(&method, &path) {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let response = b
-        .client
-        .request(method, format!("http://{}/api/pri/v1/admin/{path}", b.address))
-        .bearer_auth(&b.outgoing)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let status = response.status();
-    let content = response.headers().get(header::CONTENT_TYPE).cloned();
-    let mut out = (
-        status,
-        response
-            .bytes()
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?,
+    Ok((
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({"err_code":9001,"err_msg":"Service not connected"})),
     )
-        .into_response();
-    if let Some(content) = content {
-        out.headers_mut().insert(header::CONTENT_TYPE, content);
-    }
-    Ok(out)
+        .into_response())
+}
+
+fn router(app: App) -> Router {
+    let api = Router::new()
+        .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+        .route(
+            "/session/status",
+            get(|| async { Json(json!({"bootstrap_required":false,"totp_required":true})) }),
+        )
+        .route("/session/login", post(auth::login))
+        .route("/session/logout", post(auth::logout))
+        .route("/whoami", get(auth::whoami))
+        .route("/state", get(state))
+        .route("/*path", axum::routing::any(unavailable))
+        .with_state(app);
+    Router::new().nest("/api/pri/v1/admin", api)
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    if lightning_limits::control::start(lightning_limits::control::Owner::Admin).await? { return Ok(()); }
-    let addr = internal_addr(&env::var("ADMIN_ADDR")?)?;
-    let token = env::var("ADMIN_TOKEN")?;
-    let outgoing = env::var("DATA_MGMT_TOKEN")?;
+    if lightning_limits::control::start(lightning_limits::control::Owner::Admin).await? {
+        return Ok(());
+    }
+    let db = PgPool::connect(&env::var("ADMIN_DATABASE_URL")?).await?;
+    let key: [u8; 32] = HEXLOWER
+        .decode(env::var("ADMIN_FACTOR_KEY")?.as_bytes())?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected 32-byte admin factor key"))?;
+    if env::args().nth(1).as_deref() == Some("bootstrap") {
+        return auth::bootstrap(&db, &key).await;
+    }
+    let addr = lightning_catalog::internal_addr(&env::var("ADMIN_ADDR")?)?;
+    let origin = env::var("ADMIN_ORIGIN")?;
+    let url = reqwest::Url::parse(&origin)?;
     anyhow::ensure!(
-        !token.trim().is_empty() && !outgoing.trim().is_empty() && token != outgoing,
-        "two distinct admin credentials required"
+        url.origin().ascii_serialization() == origin
+            && (url.scheme() == "https"
+                || (addr.ip().is_loopback()
+                    && url.scheme() == "http"
+                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1")))),
+        "invalid admin origin"
     );
-    let backend = Backend {
-        client: reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()?,
-        address: internal_addr(&env::var("DATA_MGMT_ADDR")?)?,
-        incoming: format!("Bearer {token}"),
-        outgoing,
-    };
-    let app = Router::new()
-        .route("/api/pri/v1/admin/*path", any(forward))
-        .with_state(Arc::new(backend));
-    axum::serve(tokio::net::TcpListener::bind(addr).await?, app).await?;
+    let app = Arc::new(Backend {
+        db,
+        key,
+        origin,
+        hashing: Arc::new(tokio::sync::Semaphore::new(4)),
+    });
+    axum::serve(tokio::net::TcpListener::bind(addr).await?, router(app)).await?;
     Ok(())
 }

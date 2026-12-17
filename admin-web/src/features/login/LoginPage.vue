@@ -13,6 +13,8 @@ const router = useRouter()
 const route = useRoute()
 const name = ref('')
 const password = ref('')
+const code = ref('')
+const totp = ref(false)
 const bootstrap = ref<boolean | null>(null)
 const statusFailed = ref(false)
 const invalid = ref(false)
@@ -20,7 +22,9 @@ const reveal = ref(false)
 async function loadStatus() {
   statusFailed.value = false
   try {
-    bootstrap.value = (await useApi().sessionStatus()).bootstrap_required
+    const status = await useApi().sessionStatus()
+    bootstrap.value = status.bootstrap_required
+    totp.value = status.totp_required === true
   } catch {
     bootstrap.value = null
     statusFailed.value = true
@@ -28,10 +32,11 @@ async function loadStatus() {
 }
 onMounted(loadStatus)
 async function submit() {
-  invalid.value = !name.value.trim() || !password.value
+  invalid.value = !name.value.trim() || !password.value || (totp.value && !/^\d{6}$/.test(code.value))
   session.error = null
   if (invalid.value || bootstrap.value === null || session.loggingIn) return
-  const result = session.login(name.value.trim(), password.value, bootstrap.value)
+  const result = session.login(name.value.trim(), password.value, bootstrap.value, totp.value ? code.value : undefined)
+  code.value = ''
   password.value = ''
   if (await result) await router.replace(sanitizeNext(route.query['next'], router) ?? '/')
   else if (bootstrap.value) await loadStatus()
@@ -73,6 +78,7 @@ async function submit() {
           data-testid="password-input"
         />
         <label class="show"><input v-model="reveal" type="checkbox">{{ t('login.show') }}</label>
+        <Input v-if="totp" v-model="code" :label="t('login.totp')" autocomplete="one-time-code" data-testid="totp-input" />
         <p v-if="invalid" role="alert">{{ t('login.required') }}</p>
         <Banner v-if="session.error" variant="error" :data-testid="'error-' + session.error.kind.replaceAll('_', '-')">
           {{ t(session.error.kind === 'auth_failed' ? 'login.errors.authFailedTitle' : session.error.kind === 'unreachable' ? 'login.errors.unreachableTitle' : 'login.errors.unexpectedBody', { code: session.error.code, requestId: session.error.requestId }) }}

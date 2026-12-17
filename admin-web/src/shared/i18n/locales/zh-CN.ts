@@ -7,6 +7,7 @@ export const zhCN = {
     brandMark: '撮',
   },
   login: {
+    totp: '身份验证器动态码（6 位）',
     brand: '平台运营控制台',
     firstTitle: '创建首位超级管理员',
     firstHint: '此账户将负责管理平台的操作员与访问权限。',

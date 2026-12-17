@@ -80,7 +80,9 @@ function isAbort(e: unknown, signal?: AbortSignal): boolean {
 // 非 2xx 解析成错误信封，解析不了＝BadResponseError。
 // 令牌（如有）只由调用方放进 headers：不写任何存储、不进 URL、不进日志。公共行情读口不传令牌。
 export async function requestJson(method: string, url: string, headers: Record<string, string>, body?: unknown, signal?: AbortSignal): Promise<unknown> {
-  const h = body === undefined ? headers : { ...headers, 'Content-Type': 'application/json' }
+  const csrf = method !== 'GET' && url.startsWith(ADMIN_BASE + '/')
+    ? document.cookie.split('; ').find((s) => s.startsWith('__Host-admin-csrf='))?.split('=')[1] : undefined
+  const h = body === undefined ? headers : { ...headers, ...(csrf ? { 'X-CSRF-Token': csrf } : {}), 'Content-Type': 'application/json' }
   let res: Response
   try {
     res = await fetch(url, {
@@ -211,8 +213,8 @@ export const createHttpApi: ApiFactory = (getOperator, base: string = ADMIN_BASE
     async sessionStatus() {
       return shaped<{ bootstrap_required: boolean }>(await getJson(base + '/session/status', headers()), 'session status', { bootstrap_required: 'boolean' })
     },
-    async signIn(name, password, bootstrap) {
-      await requestJson('POST', base + (bootstrap ? '/session/bootstrap' : '/session/login'), headers(), { name, password })
+    async signIn(name, password, bootstrap, code) {
+      await requestJson('POST', base + (bootstrap ? '/session/bootstrap' : '/session/login'), headers(), { name, password, code })
       return name
     },
     async signOut() {

@@ -118,7 +118,7 @@ async fn finish(
 
 pub async fn audit(tx: &mut sqlx::PgConnection, id: &str) -> Result<()> {
     sqlx::query("INSERT INTO admin_audit_events(operation_id,operator,business,action,target,result,ticket)
-     SELECT operation_id,operator,CASE WHEN target LIKE 'iam/%' THEN 'iam' WHEN target LIKE 'assets%' OR target LIKE 'instruments%' THEN 'instrument' ELSE 'account' END,action,target,state,ticket FROM admin_operations WHERE operation_id=$1")
+     SELECT operation_id,operator,CASE WHEN target LIKE 'admission/%' THEN 'admission' WHEN target LIKE 'iam/%' THEN 'iam' WHEN target LIKE 'assets%' OR target LIKE 'instruments%' THEN 'instrument' ELSE 'account' END,action,target,state,ticket FROM admin_operations WHERE operation_id=$1")
         .bind(id).execute(tx).await?;
     Ok(())
 }
@@ -133,10 +133,23 @@ pub async fn write(
 ) -> Result<Response> {
     let actor = auth::session(&app, &headers, method != Method::GET).await?;
     if method == Method::GET {
+        if path == "admission" {
+            return admission::read(&app, &actor).await;
+        }
         return account::read(&app, &actor, &path, page).await;
     }
     let is_account = method == Method::POST && account::action(&path).is_some();
-    let (permission, dest, target, cmd) = if is_account {
+    let global = method == Method::POST && path == admission::GLOBAL;
+    let (permission, dest, target, cmd) = if global {
+        actor.require("admission.write")?;
+        app.policy.as_ref().ok_or(Error::Unavailable)?;
+        (
+            "admission.write",
+            None,
+            path.clone(),
+            serde_json::from_slice(&body).map_err(|_| Error::Invalid)?,
+        )
+    } else if is_account {
         let action = account::action(&path).ok_or(Error::Unavailable)?;
         actor.require(action)?;
         let (target, cmd) = account::command(&path, &body)?;
@@ -151,7 +164,9 @@ pub async fn write(
             serde_json::from_slice(&body).map_err(|_| Error::Invalid)?,
         )
     };
-    let dest = dest.ok_or(Error::Unavailable)?;
+    if !global && dest.is_none() {
+        return Err(Error::Unavailable);
+    }
     let key = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -189,7 +204,7 @@ pub async fn write(
         Ok(()) => {}
         Err(Error::Denied) => {
             sqlx::query("INSERT INTO admin_audit_events(operator,business,action,target,result) VALUES($1,$4,$2,$3,'failed')")
-                .bind(&actor.name).bind(permission).bind(&path).bind(if is_account{"account"}else{"instrument"}).execute(&mut *tx).await?;
+                .bind(&actor.name).bind(permission).bind(&path).bind(if path.starts_with("admission/"){"admission"}else if is_account{"account"}else{"instrument"}).execute(&mut *tx).await?;
             tx.commit().await?;
             return Err(Error::Denied);
         }
@@ -208,7 +223,18 @@ pub async fn write(
         state: "pending".into(),
         receipt: None,
     };
+    if global {
+        let (state, receipt) = admission::apply(
+            app.policy.as_ref().ok_or(Error::Unavailable)?,
+            cmd,
+            &record.operation_id,
+        )
+        .await?;
+        finish(&app.db, &mut record, state, receipt).await?;
+        return Ok(record.reply(false));
+    }
     let response = dest
+        .ok_or(Error::Unavailable)?
         .request(method, &target)
         .header("idempotency-key", &record.operation_id)
         .header("x-operation-id", &record.operation_id)
@@ -261,6 +287,19 @@ pub async fn read(
 }
 
 async fn reconcile(app: &App, record: &mut Record) -> Result<()> {
+    if record.target == admission::GLOBAL {
+        if let Some(pool) = &app.policy
+            && let Some(v) = sqlx::query_scalar::<_, i64>(
+                "SELECT version FROM admission_policies WHERE operation_id=$1",
+            )
+            .bind(&record.operation_id)
+            .fetch_optional(pool)
+            .await?
+        {
+            finish(&app.db, record, "applied", Some(json!({"version":v}))).await?;
+        }
+        return Ok(());
+    }
     let destination = if account::action(&record.target).is_some() {
         &app.account
     } else {
@@ -369,6 +408,7 @@ fn valid_receipt(target: &str, value: &Value) -> bool {
         Some("tier.pin") => {
             value["owner_id"].is_string() && value["pinned"] == target.ends_with("/pin")
         }
+        Some("admission.account.write") => value["version"].is_i64(),
         Some("system.account.open") => value["account_id"].is_string(),
         Some(_) => false,
         None => value["version"].is_i64(),

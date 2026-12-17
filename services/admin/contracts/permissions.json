@@ -37,7 +37,11 @@
     "instrument.delist",
     "instrument.endpoints",
     "instrument.bootstrap",
-    "instrument.asset.register"
+    "instrument.asset.register",
+    "admission.read",
+    "admission.write",
+    "admission.account.read",
+    "admission.account.write"
   ],
   "roles": {
     "emergency-stopper": [
@@ -171,7 +175,11 @@
       "instrument.delist",
       "instrument.endpoints",
       "instrument.bootstrap",
-      "instrument.asset.register"
+      "instrument.asset.register",
+      "admission.read",
+      "admission.write",
+      "admission.account.read",
+      "admission.account.write"
     ]
   }
 }

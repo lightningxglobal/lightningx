@@ -51,6 +51,7 @@ try {
   sql(readFileSync('../services/admin/migrations/001_console.sql'))
   sql(readFileSync('../services/admin/migrations/002_operations.sql'))
   sql(readFileSync('../services/admin/migrations/003_iam.sql'))
+  sql(readFileSync('../services/admin/migrations/004_admission.sql'))
   sql('CREATE DATABASE catalog')
   const catalogSql = input => execFileSync('docker', ['exec', '-i', db, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', 'catalog', '-At'], { input, encoding: 'utf8' }).trim()
   const dbPort = docker('port', db, '5432/tcp').split(':').pop()
@@ -67,6 +68,7 @@ try {
     ADMIN_ADDR: apiAddress, ADMIN_ORIGIN: origin, ADMIN_FACTOR_KEY: randomBytes(32).toString('hex'),
     ADMIN_DATABASE_URL: 'postgres://postgres:' + dbPassword + '@127.0.0.1:' + dbPort + '/postgres',
   }
+  env.ADMISSION_DATABASE_URL = env.ADMIN_DATABASE_URL.replace(/postgres$/, 'catalog')
   data = spawn(join(dirname(binary), 'lightning-data'), [], {
     env: { PATH: env.PATH, DATA_CATALOG_GRPC_ADDR: env.DATA_CATALOG_GRPC_ADDR, DATA_ADDR: '127.0.0.1:' + await port(), DATA_MGMT_ADDR: env.DATA_MGMT_ADDR,
       DATA_MGMT_TOKEN: env.DATA_MGMT_TOKEN, DATABASE_URL: env.ADMIN_DATABASE_URL.replace(/postgres$/, 'catalog') },
@@ -235,11 +237,12 @@ try {
     assert.equal(r.status(), 200)
     const csrfToken = (await tab.context().cookies()).find(c => c.name === '__Host-admin-csrf').value
     let offset = 0
-    return async (path, fields = {}) => {
+    return async (path, fields = {}, expected = 200) => {
       const options = { headers: { Origin: origin, 'X-CSRF-Token': csrfToken, 'Idempotency-Key': path, 'X-Admin-TOTP': code(offset++) },
         data: { ...fields, reason: 'isolated verification' } }
       const result = await tab.request.post(url + '/' + path, options)
-      assert.equal(result.status(), 200, path)
+      assert.equal(result.status(), expected, path)
+      if (expected !== 200) return (await result.json()).result
       const applied = await result.json()
       assert.equal(applied.result, 'applied')
       assert.equal((await (await tab.request.post(url + '/' + path, options)).json()).replayed, true)
@@ -263,6 +266,26 @@ try {
   assert.equal(catalogSql('SELECT count(*) FROM account_admin_changes'), '6')
   assert.equal(catalogSql('SELECT count(*) FROM system_identities'), '1')
   console.log('Account peer authentication, user lookup, freeze, self-freeze, tier, KYC, system identity and receipt recovery passed')
+  assert.equal((await viewer.request.get(url + '/admission')).status(), 403)
+  const limits = await operator('policy.admin')
+  const order = { enabled: true, default: { orders_10s: 5, orders_60s: 20 }, tiers: { gold: { orders_10s: 10, orders_60s: 40 } } }
+  assert.equal((await limits('admission/changes', { version: 0, body: { deny: ['192.0.2.0/24'], order_rate_limit: order } })).version, 1)
+  const restricted = { users: { 90001: [] }, user_tiers: { 90001: 'gold' } }
+  assert.equal((await limits('admission/account/changes', { version: 1, body: restricted })).version, 2)
+  assert.deepEqual((await (await client.get(url + '/admission/account')).json()).body, restricted)
+  const globalPolicy = await (await client.get(url + '/admission')).json()
+  assert.deepEqual(globalPolicy.body.order_rate_limit, order)
+  assert.equal(globalPolicy.body.users, undefined)
+  assert.equal(globalPolicy.sent, false)
+  await page.goto(origin + '/admission')
+  await page.getByLabel('Policy JSON').waitFor()
+  assert.deepEqual(JSON.parse(await page.getByLabel('Policy JSON').inputValue()), globalPolicy.body)
+  const stale = await operator('policy.stale')
+  assert.equal(await stale('admission/changes', { version: 0, body: { deny: [] } }, 409), 'failed')
+  assert.equal(await stale('admission/account/changes', { version: 2, body: { deny: [] } }, 409), 'failed')
+  assert.equal(catalogSql('SELECT max(version) FROM admission_policies'), '2')
+  assert.equal(catalogSql('SELECT count(*) FROM admission_policies'), '2')
+  console.log('Admission ownership, policy version, unsent state, readback and receipt recovery passed')
   sql("UPDATE admin_operators SET allowed_sources=ARRAY['10.0.0.1/32'] WHERE name='new.hire'")
   const forged = await viewer.request.post(url + '/session/login', {
     headers: { Origin: origin, 'X-Real-IP': '10.0.0.1' }, data: { name: 'new.hire', password: issued, code: code(1) },

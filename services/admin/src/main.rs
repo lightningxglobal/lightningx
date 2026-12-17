@@ -1,5 +1,6 @@
 //! Private administration API. Exchange credentials are never accepted here.
 mod account;
+mod admission;
 mod auth;
 mod catalog;
 mod credentials;
@@ -27,6 +28,7 @@ struct Backend {
     account: Option<operations::Destination>,
     catalog: Option<operations::Destination>,
     db: PgPool,
+    policy: Option<PgPool>,
     origin: String,
     key: [u8; 32],
     hashing: Arc<tokio::sync::Semaphore>,
@@ -136,6 +138,10 @@ async fn main() -> anyhow::Result<()> {
         "invalid admin origin"
     );
     let app = Arc::new(Backend {
+        policy: match env::var("ADMISSION_DATABASE_URL") {
+            Ok(url) => Some(PgPool::connect(&url).await?),
+            Err(_) => None,
+        },
         trusted_proxy: env::var("ADMIN_TRUSTED_PROXY")
             .ok()
             .map(|s| s.parse())
@@ -151,7 +157,7 @@ async fn main() -> anyhow::Result<()> {
         origin,
         hashing: Arc::new(tokio::sync::Semaphore::new(4)),
     });
-    if app.catalog.is_some() || app.account.is_some() {
+    if app.policy.is_some() || app.catalog.is_some() || app.account.is_some() {
         tokio::spawn(operations::recover(app.clone()));
     }
     axum::serve(

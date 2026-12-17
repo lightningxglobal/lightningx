@@ -312,6 +312,34 @@
       "writeOnly": false,
       "noGrant": true,
       "compiledOnly": false
+    },
+    {
+      "id": "admission",
+      "group": "trade-control",
+      "read": [
+        "admission.read"
+      ],
+      "write": [
+        "admission.write"
+      ],
+      "readOnly": false,
+      "writeOnly": false,
+      "noGrant": false,
+      "compiledOnly": false
+    },
+    {
+      "id": "admission.account",
+      "group": "trade-control",
+      "read": [
+        "admission.account.read"
+      ],
+      "write": [
+        "admission.account.write"
+      ],
+      "readOnly": false,
+      "writeOnly": false,
+      "noGrant": false,
+      "compiledOnly": false
     }
   ],
   "roles": {
@@ -410,7 +438,9 @@
       "sysacct": "write",
       "pending.cancel": "write",
       "audit": "read",
-      "iam": "write"
+      "iam": "write",
+      "admission": "write",
+      "admission.account": "write"
     },
     "iam-reader": {
       "base": "read",

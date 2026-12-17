@@ -39,3 +39,11 @@ ADMIN_FACTOR_KEY 从独立密钥管理系统注入，格式为 32 个随机字�
 在 admin 设置 ACCOUNT_ADMIN_ADDR（内网 IP 和端口）、ACCOUNT_ADMIN_TOKEN（与 Account 一致，至少 32 字节）、ACCOUNT_ADMIN_PEER_ID 和 ACCOUNT_ADMIN_PEER_KEY。在 Account 的 ACCOUNT_GATEWAY_CONFIG 里给 admin 单独分配一个未使用的编号，指向存放 64 位十六进制随机密钥的环境变量名。两个密钥独立，浏览器均不可见。Account 的 ACCOUNT_ADMIN_ACTOR 为固定正整数服务身份。所有副本保持该值一致，按 operation_id 关联 account_admin_changes 与管理库 admin_operations.operator 查询实际操作员。
 
 用户状态、名下账户、邮件投递和 KYC 在账户页查询。用户解冻只解除管理冻结，保留自冻结。风险页的佣金来自成交手续费汇总，不代表可划转余额。账户快照保留来源和时间，实时权益应由 OMS 提供。更改内置功能权限后须核对现有自定义角色，user.freeze 写权限包含 KYC。
+
+## 准入策略
+
+在管理库执行 004_admission.sql。ADMISSION_DATABASE_URL 指向与 Account、策略分发进程相同的策略库，应用 migrations/095_admission_operations.sql，管理连接只需要 admission_policies 表的管理权限。LIMIT_LISTEN、LIMIT_BROKERS、LIMIT_TOPIC、LIMIT_TOKEN、DATABASE_URL 用于单独的分发进程，不设置 ADMIN_ADDR。分发进程继续发送版本通知并提供 gRPC 快照。
+
+网关准入页按权限选择 Admin 或 Account。Admin 管理 deny、trusted_proxies、connections、order_rate_limit、cancel_rate_limit 和 cancel_all_rate_limit。每个限额分别指定 enabled、default 下的 orders_10s 和 orders_60s，可配置 tiers 及 overrides。Account 管理 users、keys 和 user_tiers。keys 的索引为 API Key 的小写 SHA-256，禁止输入原始密钥。空白名单拒绝所有来源，删除某个白名单条目才解除其限制。
+
+GET /api/pri/v1/admin/admission 和 /api/pri/v1/admin/admission/account 返回各自可见的字段。修改时向对应路径追加 /changes，POST 提交 version、reason 和 body。仅替换提交的完整顶层字段。并发版本冲突须重读、重新确认。sent 表示通知发送状态，不能作为实例生效依据。

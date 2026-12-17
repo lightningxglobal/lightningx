@@ -84,6 +84,7 @@ export const en: Messages = {
   },
   pages: {
     overview: 'Overview',
+    admission: 'Gateway admission',
     tradingControl: 'Trading control',
     instruments: 'Instruments',
     marketStats: 'Market statistics',
@@ -1004,6 +1005,8 @@ export const en: Messages = {
     tiers: { none: 'Hidden', read: 'Read', write: 'Write' },
     features: {
       base: 'Overview (base)',
+      admission: 'Gateway admission',
+      admission_account: 'User and key allowlists',
       trade_stop: 'Halt trading',
       trade_resume: 'Resume trading',
       settlement: 'Delisting settlement price',

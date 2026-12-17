@@ -72,7 +72,7 @@ class Scenario:
         self.broker_id = broker_id
         subprocess.run(["docker", "exec", broker_id, "rpk", "topic", "create", "limits", "-p", "2",
                         "-r", "1", "-X", "brokers=" + broker], check=True)
-        grpc, http, backend = free_ports(3)
+        grpc = free_ports(1)[0]
         addr = f"127.0.0.1:{grpc}"
         common = dict(LIMIT_BROKERS=broker, LIMIT_TOPIC="limits", LIMIT_TOKEN=secrets.token_hex(32))
         self.remote = dict(common, LIMIT_POLICY_GRPC="http://" + addr)
@@ -90,9 +90,7 @@ class Scenario:
             sql(f"""INSERT INTO account_public_keys(key_id,user_id,trading_id,public_key,scope,ip_allowlist,label)
                   VALUES('{key}',1000,1000,decode('{public.hex()}','hex'),ARRAY['read','trade'],'{{}}','fixture')""")
         self.write("account-service", {"users": {"1000": ["127.0.0.0/8"]}})
-        start("admin", ADMIN_ADDR=f"127.0.0.1:{http}", DATA_MGMT_ADDR=f"127.0.0.1:{backend}",
-              ADMIN_TOKEN=secrets.token_hex(32), DATA_MGMT_TOKEN=secrets.token_hex(32),
-              LIMIT_LISTEN=addr, **common)
+        start("admin", LIMIT_LISTEN=addr, **common)
         wait_for(lambda: ready(grpc), "limits gRPC", children)
         self.public = free_ports(1)[0]
         public_config = self.root / "public.json"

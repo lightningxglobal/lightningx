@@ -198,12 +198,15 @@ pub async fn start(owner: Owner) -> Result<bool> {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
+    let server = tonic::transport::Server::builder()
+        .add_service(RulesServer::new(svc))
+        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener));
+    if env::var_os("ADMIN_ADDR").is_none() {
+        server.await?;
+        return Ok(true);
+    }
     tokio::spawn(async move {
-        if let Err(e) = tonic::transport::Server::builder()
-            .add_service(RulesServer::new(svc))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-        {
+        if let Err(e) = server.await {
             tracing::error!(%e,"policy server stopped");
         }
     });
@@ -222,4 +225,55 @@ fn ownership() {
     let old = serde_json::from_str(&admin).unwrap();
     assert!(merge(old, json!({"deny":[]}), Owner::Account, 2).is_err());
     assert!(merge(json!({}), json!({"users":{}}), Owner::Admin, 2).is_err());
+}
+
+#[test]
+fn independent_policy_views_preserve_empty_whitelists() {
+    let all = json!({"version":8,"deny":["192.0.2.1"],"users":{"42":[]},"order_rate_limit":{"enabled":true,"user_tiers":{"42":"gold"}}});
+    let global = view(&all, Owner::Admin);
+    assert!(global.get("users").is_none());
+    assert!(global["order_rate_limit"].get("user_tiers").is_none());
+    let account = view(&all, Owner::Account);
+    assert_eq!(account, json!({"users":{"42":[]},"user_tiers":{"42":"gold"}}));
+    assert!(merge(all,json!({"order_rate_limit":{"user_tiers":{}}}),Owner::Admin,9).is_err());
+}
+
+fn view(all: &Value, owner: Owner) -> Value {
+    let mut result = json!({});
+    match owner {
+        Owner::Account => {
+            for key in ["users","keys"] {
+                if let Some(v)=all.get(key){result[key]=v.clone();}
+            }
+            if let Some(tiers)=all["order_rate_limit"].get("user_tiers"){result["user_tiers"]=tiers.clone();}
+        }
+        Owner::Admin => {
+            for key in ["deny","connections","trusted_proxies","order_rate_limit","cancel_rate_limit","cancel_all_rate_limit"] {
+                if let Some(v)=all.get(key){
+                    let mut value=v.clone();
+                    if let Some(fields)=value.as_object_mut(){fields.remove("user_tiers");}
+                    result[key]=value;
+                }
+            }
+        }
+    }
+    result
+}
+
+pub async fn snapshot(db:&PgPool,owner:Owner)->Result<Value>{
+    let (version,body,sent)=sqlx::query_as::<_,(i64,String,bool)>("SELECT version,body,sent FROM admission_policies ORDER BY version DESC LIMIT 1")
+        .fetch_optional(db).await?.unwrap_or((0,"{}".into(),false));
+    Ok(json!({"version":version,"body":view(&serde_json::from_str(&body)?,owner),"sent":sent}))
+}
+
+// Both owners append to the same stream. The lock covers only management writes.
+pub async fn change(conn:&mut sqlx::PgConnection,owner:Owner,base:i64,input:Value,operation:&str)->Result<Option<i64>>{
+    sqlx::query("LOCK TABLE admission_policies IN EXCLUSIVE MODE").execute(&mut *conn).await?;
+    let (version,previous)=sqlx::query_as::<_,(i64,String)>("SELECT version,body FROM admission_policies ORDER BY version DESC LIMIT 1")
+        .fetch_optional(&mut *conn).await?.unwrap_or((0,"{}".into()));
+    if version!=base {return Ok(None)}
+    let Ok(body)=merge(serde_json::from_str(&previous)?,input,owner,version+1) else{return Ok(None)};
+    sqlx::query("INSERT INTO admission_policies(version,body,operation_id) VALUES($1,$2,$3)")
+        .bind(version+1).bind(body).bind(operation).execute(conn).await?;
+    Ok(Some(version+1))
 }

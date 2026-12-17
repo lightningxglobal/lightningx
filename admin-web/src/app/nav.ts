@@ -26,6 +26,7 @@ export const NAV: readonly NavGroup[] = [
   {
     key: 'trading',
     items: [
+      { key: 'admission', icon: 'swap', path: '/admission', permissions: ['admission.read', 'admission.account.read'], features: ['admission', 'admission.account'] },
       { key: 'tradingControl', icon: 'swap', path: '/trading', permissions: ['state.read'], features: ['trade.stop', 'trade.resume'] },
       { key: 'instruments', icon: 'scroll', path: '/instruments', permissions: ['state.read'], features: ['instrument.manage', 'instrument.endpoints'], alwaysVisible: true },
       { key: 'marketStats', icon: 'pulse', path: '/market', permissions: ['state.read'], features: [] },

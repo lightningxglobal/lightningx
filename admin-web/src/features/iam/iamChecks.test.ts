@@ -15,8 +15,8 @@ describe('iamRules', () => {
     expect(permissionsOf([{ id: 'audit', tier: 'read' }])).toEqual(['audit.read'])
     expect(permissionsOf([{ id: 'user.freeze', tier: 'none' }, { id: 'zzz', tier: 'write' }])).toEqual([])
   })
-  it('目录 21 行（去掉 base；iam 与预留项仍列出但只有 none）；档位约束：只读项没有 write、只写项没有 read、预留与仅编译可授项只有 none', () => {
-    expect(GRANTABLE_ROW_IDS).toHaveLength(21)
+  it('目录 23 行（去掉 base；iam 与预留项仍列出但只有 none）；档位约束：只读项没有 write、只写项没有 read、预留与仅编译可授项只有 none', () => {
+    expect(GRANTABLE_ROW_IDS).toHaveLength(23)
     expect(GRANTABLE_ROW_IDS).not.toContain('base')
     expect(allowedTiers('audit')).toEqual(['none', 'read'])
     expect(allowedTiers('reconcile.view')).toEqual(['none', 'read'])

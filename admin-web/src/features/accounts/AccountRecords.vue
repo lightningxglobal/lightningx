@@ -113,8 +113,8 @@ async function run(action: 'query' | 'apply' | 'lookup') {
       </template>
     </dl>
     <fieldset
-      data-testid="kyc-write"
       v-if="!funds && data['user_id'] === user && data['kyc_level'] != null && session.hasAny(['user.kyc'])"
+      data-testid="kyc-write"
       :disabled="busy || !!pending"
     >
       <label>KYC · {{ cn ? '0 拒绝，1–9 批准' : '0 reject, 1–9 approve' }}

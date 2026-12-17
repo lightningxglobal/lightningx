@@ -82,6 +82,7 @@ export const zhCN = {
   },
   pages: {
     overview: '总览',
+    admission: '网关准入',
     tradingControl: '交易控制',
     instruments: '合约目录',
     marketStats: '市场统计',
@@ -1002,6 +1003,8 @@ export const zhCN = {
     tiers: { none: '不可看', read: '可看', write: '可写' },
     features: {
       base: '总览（基础）',
+      admission: '网关准入',
+      admission_account: '用户及密钥白名单',
       trade_stop: '暂停交易',
       trade_resume: '恢复交易',
       settlement: '下架结算价',

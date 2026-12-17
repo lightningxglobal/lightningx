@@ -8,7 +8,7 @@ import type { FeatureTier } from '../generated/features.ts'
 // 期望值全部按 features.go 的 roleFeatures 声明表手算，不从生成物推导。
 const ORDER = [
   'base', 'trade.stop', 'trade.resume', 'settlement', 'mark', 'mark.override', 'account.restrict', 'position.close', 'tier.pin', 'instrument.manage', 'instrument.endpoints', 'user.freeze', 'funds.adjust',
-  'funds.release', 'funds.close', 'risk.view', 'reconcile.view', 'sysacct', 'pending.cancel', 'audit', 'iam', 'later.read',
+  'funds.release', 'funds.close', 'risk.view', 'reconcile.view', 'sysacct', 'pending.cancel', 'audit', 'iam', 'later.read', 'admission', 'admission.account',
 ]
 
 // 手算期望：只写非 none 的项（base 全员 read）。
@@ -36,6 +36,7 @@ describe('mock whoami.features', () => {
     ['instrument-admin', { 'instrument.manage': 'write', 'instrument.endpoints': 'write', 'pending.cancel': 'write' }],
     ['position-closer', { 'position.close': 'write', 'risk.view': 'read', 'pending.cancel': 'write' }],
     ['super-admin', {
+      admission: 'write', 'admission.account': 'write',
       'trade.stop': 'write', 'trade.resume': 'write', settlement: 'write', mark: 'write', 'mark.override': 'write',
       'account.restrict': 'write', 'position.close': 'write', 'tier.pin': 'write', 'instrument.manage': 'write', 'instrument.endpoints': 'write', 'user.freeze': 'write', 'funds.adjust': 'write', 'funds.release': 'write', 'funds.close': 'write',
       'risk.view': 'read', 'reconcile.view': 'read', sysacct: 'write', 'pending.cancel': 'write', audit: 'read', iam: 'write',
@@ -60,11 +61,11 @@ describe('mock whoami.features', () => {
     )
   })
 
-  it('与角色顺序无关；未知角色不贡献档位；总是 22 项含 none', () => {
+  it('与角色顺序无关；未知角色不贡献档位；总是 24 项含 none', () => {
     expect(featureTiers(['resumer', 'risk-reader'])).toEqual(featureTiers(['risk-reader', 'resumer']))
     expect(featureTiers(['nope'])).toEqual(ORDER.map((id) => ({ id, tier: 'none' })))
-    expect(featureTiers([])).toHaveLength(22)
-    expect(featureTiers(['risk-reader']).filter((f) => f.tier === 'none')).toHaveLength(20)
+    expect(featureTiers([])).toHaveLength(24)
+    expect(featureTiers(['risk-reader']).filter((f) => f.tier === 'none')).toHaveLength(ORDER.length - 2)
   })
 
   it('whoamiFor：features 随角色走、source 恒为 file；权限仍保留', () => {

@@ -49,6 +49,8 @@ fn permission(method: &Method, path: &str) -> Option<&'static str> {
         }
         (&Method::GET, ["accounts", n]) if id(n) => Some("account.restrict"),
         (&Method::GET, ["accounts", n, "tier"]) if id(n) => Some("risk.read"),
+        (&Method::GET, ["admission", "account"]) => Some("admission.account"),
+        (&Method::POST, ["admission", "account", "changes"]) => Some("admission.account.write"),
         (&Method::GET, ["system-accounts"]) => Some("sysacct"),
         (&Method::GET, ["insurance-ledger" | "commission-balances" | "fund-requests"]) => {
             Some("risk.read")

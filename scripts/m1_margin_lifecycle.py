@@ -152,7 +152,7 @@ COMMIT;
         return request(base, "POST", "/api/orders", {
             # Customer amounts are decimal strings only.
             "symbol": SYMBOL, "side": side, "quantity": str(quantity), "price": str(price),
-            "order_type": "gtc", "client_order_id": f"{run}-{name}", "reduce_only": reduce_only,
+            "margin_mode": "cross", "order_type": "gtc", "client_order_id": f"{run}-{name}", "reduce_only": reduce_only,
         }, token or users[role]["token"])
 
     def finish():

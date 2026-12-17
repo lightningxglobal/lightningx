@@ -56,6 +56,7 @@ struct LoginResponse {
 struct PlaceOrderRequest<'a> {
     symbol: &'a str,
     side: &'a str,
+    margin_mode: &'a str,
     order_type: &'a str,
     /// Decimal string on the symbol's quantity grid.
     quantity: String,
@@ -200,6 +201,7 @@ async fn place_market(http: &Client, base: &str, token: &str, symbol: &str, side
         .json(&PlaceOrderRequest {
             symbol,
             side,
+            margin_mode: "cross",
             order_type: "market",
             quantity: quantity_string(symbol, qty),
         })

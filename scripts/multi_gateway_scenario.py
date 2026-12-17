@@ -23,7 +23,7 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
 
     def order(cid, side="buy", qty="1"):
         return dict(symbol="BTC_USDT", side=side, price="100", quantity=qty,
-                    order_type="gtc", client_order_id=cid)
+                    order_type="gtc", client_order_id=cid, margin_mode="cross")
 
     def counts():
         log = re.sub(r"\x1b\[[0-9;]*m", "", (output / "oms-1.log").read_text())
@@ -122,6 +122,38 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
         await subscribe(b, "subscribe", ["trades", "positions"])
         await subscribe(other, "unsubscribe", ["orders"])
         await subscribe(other, "subscribe", ["trades", "positions"])
+        async def trade_legs(side, maker_mode, taker_mode, closing=False):
+            opposite = "sell" if side == "buy" else "buy"
+            for uid, gateway, direction, mode in [(5, 8, side, maker_mode), (6, 9, opposite, taker_mode)]:
+                body = dict(order(f"dual-{uid}-{mode}-{direction}", direction), margin_mode=mode, reduce_only=closing)
+                placed = http(gateway, uid, "POST", body=body)
+                assert placed["margin_mode"] == mode
+                assert (await expect(c, 6))[9] == (2 if uid == 5 else 4)
+            for ws, mode in [(b, maker_mode), (other, taker_mode)]:
+                code = 1 if mode == "cross" else 2
+                assert (await expect(ws, 18))[69:] == bytes([code])
+                pos = await expect(ws, 17)
+                assert pos[50:] == bytes([code])
+                assert int.from_bytes(pos[18:26], "little") == (0 if closing else 1_000_000)
+
+        def check_legs(expected):
+            wait_for(lambda: sql("SELECT user_id,margin_mode,side,qty_lots FROM positions "
+                                 "WHERE user_id IN (5,6) ORDER BY user_id,margin_mode") == expected,
+                     "same instrument independent margin legs", children)
+
+        await trade_legs("buy", "cross", "isolated")
+        await trade_legs("sell", "isolated", "cross")
+        check_legs("5|1|long|1000000\n5|2|short|1000000\n6|1|long|1000000\n6|2|short|1000000")
+        try:
+            http(7, 5, "POST", body=dict(order("wrong-leg", "sell"), margin_mode="isolated", reduce_only=True))
+            raise AssertionError("wrong-direction isolated close was accepted")
+        except HTTPError as error:
+            assert error.code == 400 and json.load(error)["reason"] == "reduce_only_would_increase"
+        await trade_legs("sell", "cross", "isolated", True)
+        check_legs("5|2|short|1000000\n6|1|long|1000000")
+        await trade_legs("buy", "isolated", "cross", True)
+        check_legs("")
+        print("Verified opposite same-symbol positions, wrong-mode rejection and independent reduce-only closes")
         for index, side in enumerate(("buy", "sell")):
             http(8, 5, "POST", body=order(f"maker-{index}", side))
             assert (await expect(c, 6))[9] == 2
@@ -172,7 +204,7 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
         await expect(other, 18)
         position = await expect(other, 17)
         assert int.from_bytes(position[18:26], "little") == 1_000_000
-        wait_for(lambda: sql("SELECT count(*) FROM fills") == "12", "six persisted trades", children)
+        wait_for(lambda: sql("SELECT count(*) FROM fills") == "20", "ten persisted trades", children)
         wait_for(lambda: sql(f"SELECT count(*) FROM fills WHERE user_id=5 AND order_id={offline_id}") == "1"
                  and sql("SELECT qty_lots FROM positions WHERE user_id=5") == "1000000",
                  "maker settlement after its last WebSocket closed", children)

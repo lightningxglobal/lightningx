@@ -76,7 +76,7 @@ def verify_settings(call, sql, messages, email, password, uid, port):
         ws.send_text(json.dumps(dict(type='auth', token=token)))
         assert ws.wait_for({1, 2})[0] == 1
         ws.send_text(json.dumps(dict(type='place_order', symbol='BTC_USDT', side='buy',
-                                     price='100', quantity='1', order_type='gtc')))
+                                     price='100', quantity='1', margin_mode='cross', order_type='gtc')))
         assert b'email verification required' in ws.wait_for({5, 6, 13})
     for path in ['orders','transfers','withdrawals']:
         call('POST', path, {}, token, 403)

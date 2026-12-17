@@ -83,7 +83,7 @@ impl OrderStatus {
 }
 
 coded_enum! {
-    /// Why an order ended up canceled (1..=9) or rejected (20..=43).
+    /// Why an order ended up canceled (1..=9) or rejected (20..=45).
     OrderReason {
         UserCanceled = 1 => "user_canceled",
         AdminCanceled = 2 => "admin_canceled",
@@ -118,6 +118,8 @@ coded_enum! {
         EngineUnavailable = 41 => "engine_unavailable",
         CircuitBreaker = 42 => "circuit_breaker",
         OrderNotLive = 43 => "order_not_live",
+        MarginModeRequired = 44 => "margin_mode_required",
+        InvalidMarginMode = 45 => "invalid_margin_mode",
     }
 }
 
@@ -314,6 +316,8 @@ mod tests {
                 (EngineUnavailable, 41, "engine_unavailable"),
                 (CircuitBreaker, 42, "circuit_breaker"),
                 (OrderNotLive, 43, "order_not_live"),
+                (MarginModeRequired, 44, "margin_mode_required"),
+                (InvalidMarginMode, 45, "invalid_margin_mode"),
             ]
         );
         check_table!(
@@ -352,7 +356,7 @@ mod tests {
             assert_eq!(MatchingEventKind::from_code(z), None);
         }
         // gaps inside the reason table and just past the last code
-        for z in [10u8, 19, 44] {
+        for z in [10u8, 19, 46] {
             assert_eq!(OrderReason::from_code(z), None);
         }
         assert_eq!(OrderUpdateKind::from_code(8), None);

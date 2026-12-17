@@ -114,7 +114,7 @@ async def check_partial_ws_frame(observer_port, order_port, jwt):
             "type": "place_order",
             "symbol": "BTC_USDT",
             "side": "buy",
-            "order_type": "gtc",
+            "margin_mode": "cross", "order_type": "gtc",
             "price": "100",
             "quantity": "1",
             "client_order_id": "partial-frame-test",
@@ -257,7 +257,7 @@ def main():
         env["OMS_SHARD_COUNT"] = "1"
         env["ORDER_UPDATE_STREAM_COUNT"] = "1"
 
-    if liquidator_case:
+    if liquidator_case or multi:
         env.update(LIQUIDATOR_COMMAND_CHANNEL="aeron:ipc",
                    LIQUIDATOR_OWNER_EPOCH="1", LIQUIDATOR_EPOCH="1",
                    LIQUIDATOR_DB_URL=env["DATABASE_URL"])
@@ -271,6 +271,9 @@ def main():
 
     # The smoke commits ADL cases by hand; production refuses these switches (adl_guard).
     env["LIQUIDATOR_ADL_INCOMPLETE_OK"] = "1"
+    if multi or isolated_case:
+        env.update(LIQUIDATOR_VALIDATE_ADL="1", LIQUIDATOR_PREPARE_ADL="1",
+                   LIQUIDATOR_PLAN_ADL="1", LIQUIDATOR_RECORD_ADL="1")
     if adl_prepare:
         env["LIQUIDATOR_PREPARE_ADL"] = "1"
     if planned_adl:
@@ -450,7 +453,6 @@ def main():
                 sql("UPDATE risk_accounts SET equity_atoms=1500000000, cash_atoms=1500000000 WHERE user_id=5")
             if isolated_case:
                 sql("""
-                    UPDATE positions SET margin_mode=2 WHERE user_id=5 AND instrument_id=instrument_id_of('BTC_USDT');
                     INSERT INTO isolated_margin_markets (user_id, instrument_id) VALUES (5, instrument_id_of('BTC_USDT'));
                     UPDATE positions SET margin_mode=2, used_margin_atoms=800000000 WHERE user_id=5;
                     UPDATE risk_accounts SET equity_atoms=50000000000, cash_atoms=50000000000,
@@ -717,7 +719,7 @@ def main():
             if adl_loss:
                 bid = Request(f"http://127.0.0.1:{gateway7}/api/pri/v1/orders",
                     headers={"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"},
-                    data=json.dumps({"symbol": "BTC_USDT", "side": "buy", "order_type": "gtc",
+                    data=json.dumps({"symbol": "BTC_USDT", "side": "buy", "margin_mode": "cross", "order_type": "gtc",
                                      "price": "101", "quantity": "1", "client_order_id": "adl-fallback"}).encode())
                 with urlopen(bid, timeout=5) as response:
                     assert "order_id" in json.load(response)
@@ -733,7 +735,7 @@ def main():
         if burst:
             auth = {"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"}
             bid = Request(f"http://127.0.0.1:{gateway7}/api/pri/v1/orders", headers=auth, data=json.dumps({
-                "symbol": "BTC_USDT", "side": "buy", "order_type": "gtc", "price": "101",
+                "symbol": "BTC_USDT", "side": "buy", "margin_mode": "cross", "order_type": "gtc", "price": "101",
                 "quantity": "10.5", "client_order_id": "liq-burst-bid",
             }).encode())
             with urlopen(bid, timeout=5) as response:
@@ -804,7 +806,7 @@ def main():
             def place_order(user, symbol, side, price, quantity):
                 request = Request(f"http://127.0.0.1:{gateway7}/api/pri/v1/orders",
                                   headers={"Authorization": f"Bearer {token(secret, user)}", "Content-Type": "application/json"},
-                                  data=json.dumps({"symbol": symbol, "side": side, "order_type": "gtc",
+                                  data=json.dumps({"symbol": symbol, "side": side, "margin_mode": "cross", "order_type": "gtc",
                                                    "price": price, "quantity": quantity,
                                                    "client_order_id": f"cancel-first-{user}-{symbol}"}).encode())
                 with urlopen(request, timeout=2) as response:
@@ -839,7 +841,7 @@ def main():
             # The sole decision service starts after the opposing bid is resting.
             auth = {"Authorization": f"Bearer {token(secret, 6)}", "Content-Type": "application/json"}
             bid = Request(f"http://127.0.0.1:{gateway7}/api/pri/v1/orders", headers=auth, data=json.dumps({
-                "symbol": "BTC_USDT", "side": "buy", "order_type": "gtc", "price": "101",
+                "symbol": "BTC_USDT", "side": "buy", "margin_mode": "cross", "order_type": "gtc", "price": "101",
                 "quantity": "0.25" if partial_liquidation else "1", "client_order_id": "liq-bid",
             }).encode())
             with urlopen(bid, timeout=5) as response:
@@ -940,6 +942,7 @@ def main():
         print("Both users funded their trading accounts through the gateway", flush=True)
 
         if multi:
+            start("liquidator", binaries / "liquidator")
             def restart_owner(shard):
                 name = f"oms-{shard}"
                 proc = dict(child_processes)[name]
@@ -970,7 +973,7 @@ def main():
                     return json.load(response)
 
             order = order_request("POST", "/api/pri/v1/orders", dict(
-                symbol="BTC_USDT", side="buy", order_type="gtc",
+                symbol="BTC_USDT", side="buy", margin_mode="cross", order_type="gtc",
                 price="100", quantity="2", client_order_id="restart-11",
             ))
             order_id = int(order["order_id"])
@@ -1048,9 +1051,9 @@ def main():
                 with urlopen(req, timeout=5) as response:
                     return json.load(response)
 
-            call("/api/pri/v1/orders", dict(symbol="BTC_USDT", side="buy", order_type="gtc",
+            call("/api/pri/v1/orders", dict(symbol="BTC_USDT", side="buy", margin_mode="cross", order_type="gtc",
                                      price="100", quantity="2", client_order_id="fund-buy"), 5)
-            call("/api/pri/v1/orders", dict(symbol="BTC_USDT", side="sell", order_type="gtc",
+            call("/api/pri/v1/orders", dict(symbol="BTC_USDT", side="sell", margin_mode="cross", order_type="gtc",
                                      price="100", quantity="2", client_order_id="fund-sell"), 6)
             wait_for(lambda: sql("SELECT count(*) FROM positions WHERE user_id IN (5,6)") == "2",
                      "two persisted positions", child_processes)

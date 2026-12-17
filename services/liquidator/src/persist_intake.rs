@@ -46,6 +46,7 @@ impl AccountBook {
         use anyhow::Context;
         let Some(event) = frame.kind() else { return Ok(None) };
         Ok(match event {
+            PersistKind::LiquidatorRefresh if frame.as_idle_watermark().is_some() => None,
             PersistKind::LiquidatorRefresh => return self.apply(&frame.refresh_state().context("invalid refresh")?),
             PersistKind::PositionUpsert => {
                 let p = frame.as_position_upsert().context("invalid position event")?;
@@ -243,6 +244,14 @@ mod tests {
         assert!(baseline_covers(2, &required, &db));
         observe(&mut required, &PersistFrame::idle_watermark(2, 0));
         assert!(baseline_covers(3, &required, &db));
+    }
+
+    #[test]
+    fn idle_watermarks_are_not_account_refreshes() {
+        let mut book = book();
+        for seq in [0, 105] {
+            assert_eq!(book.apply(&PersistFrame::idle_watermark(1, seq)).unwrap(), None);
+        }
     }
 
     #[test]

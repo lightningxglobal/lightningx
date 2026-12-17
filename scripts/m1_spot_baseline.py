@@ -75,7 +75,7 @@ def main():
     def order(side, qty, token):
         key = f"m1-{run}-{side}"
         status, body, elapsed = call("POST", "/api/orders",
-                                     {"symbol": "BTC_USDT", "side": side, "order_type": "gtc",
+                                     {"symbol": "BTC_USDT", "side": side, "margin_mode": "cross", "order_type": "gtc",
                                       "price": "100", "quantity": str(qty), "client_order_id": key}, token)
         emit("place", side=side, key=key, http=status, response=body, elapsed_us=elapsed)
         check(f"{side}.status", status, 200)

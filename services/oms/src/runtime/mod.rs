@@ -1069,7 +1069,7 @@ mod tests {
         let req: crate::entry::rest::PlaceOrderRequest =
             serde_json::from_value(serde_json::json!({
                 "symbol": "BTC_USDT", "side": "sell", "order_type": "limit",
-                "price": "50000", "quantity": "0.01", "reduce_only": true,
+                "price": "50000", "quantity": "0.01", "reduce_only": true, "margin_mode": "cross",
             }))
             .unwrap();
         let s = rest.clone();
@@ -4935,6 +4935,14 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         lightning_domain::counter_shard::counter_shard_for_desk_id(desk_id as u16),
         lightning_domain::counter_shard::counter_shard_count(),
     ));
+    let external_margin = liquidation_transport.is_some() && external_adl;
+    if !external_margin {
+        let has_isolated = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM positions WHERE margin_mode=2 AND mod(user_id,$1::bigint)=$2)
+                 OR EXISTS (SELECT 1 FROM orders_active WHERE (flags & 6)=4 AND mod(user_id,$1::bigint)=$2)",
+        ).bind(i64::from(transfer_owner.1)).bind(i64::from(transfer_owner.0)).fetch_one(&pool).await?;
+        anyhow::ensure!(!has_isolated, "isolated orders and positions require external liquidation and ADL");
+    }
     let isolated = sqlx::query_as::<_, (i64, String)>(
         "SELECT user_id, symbol FROM isolated_margin_markets_readable WHERE mod(user_id, $1::bigint) = $2",
     ).bind(i64::from(transfer_owner.1)).bind(i64::from(transfer_owner.0)).fetch_all(&pool).await?;
@@ -5275,6 +5283,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
 
     let desk_user_locks = (!oms_mode).then(|| user_locks.clone());
     let state = AppState {
+        external_margin,
         db: Arc::new(pool),
         rate_limiter: rate_limiter.clone(),
         market_fanout: market_fanout.clone(),

@@ -39,6 +39,18 @@ impl Amount {
     }
 }
 
+pub(crate) fn margin_mode(value: Option<&Value>) -> Result<lightning_model::MarginKind, OrderReason> {
+    use lightning_model::MarginKind;
+    match value {
+        None => Err(OrderReason::MarginModeRequired),
+        Some(value) => match value.as_str() {
+            Some("cross") => Ok(MarginKind::Cross),
+            Some("isolated") => Ok(MarginKind::Isolated),
+            _ => Err(OrderReason::InvalidMarginMode),
+        },
+    }
+}
+
 /// A new order as a customer sent it.
 #[derive(Debug, Clone)]
 pub(crate) struct PlaceOrderInput {

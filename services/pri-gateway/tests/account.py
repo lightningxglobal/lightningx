@@ -178,7 +178,7 @@ def exercise(root, env, sql, provider, messages, private):
     assert call('POST', 'auth/refresh', token=token)['token']
     print('Account registration rollback, IP, profile, KYC and refresh passed', flush=True)
     transfer_to_trading(base, token, 100000000000)
-    order = dict(symbol='BTC_USDT', side='buy', order_type='gtc', price='100', quantity='1')
+    order = dict(symbol='BTC_USDT', side='buy', margin_mode='cross', order_type='gtc', price='100', quantity='1')
     order_id = int(call('POST', 'orders', order, token)['order_id'])
     wait(lambda: sql(f"SELECT status FROM orders WHERE id={order_id} AND user_id={uid}") == '2')
     other = call('POST', 'auth/register', dict(credentials, email='ws@test.invalid'), expected=201)

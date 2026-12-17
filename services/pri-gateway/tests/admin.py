@@ -68,7 +68,7 @@ def verify(base, secret, token, uid, sql, call, port):
     from check_ws_login_after_account_register import transfer_to_trading
     seller=call('POST','auth/register',dict(email='counterparty@test.invalid',password='Counterparty-219!'),expected=201)['token']
     transfer_to_trading(base,seller,100000000000)
-    call('POST','orders',dict(symbol='BTC_USDT',side='sell',order_type='gtc',price='100',quantity='4'),seller)
+    call('POST','orders',dict(symbol='BTC_USDT',side='sell',margin_mode='cross', order_type='gtc',price='100',quantity='4'),seller)
     wait(lambda: sql("SELECT count(*) FROM fills")=='8')
     wait(lambda: sql(f'SELECT count(distinct user_id) FROM fills WHERE user_id IN ({uid},{int(child)})')=='2')
     assert api(route)['effective_tier']==3

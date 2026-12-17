@@ -147,7 +147,7 @@ class Scenario:
     async def check(self, ports, credentials):
         import websockets
         jwt = credentials[0][1]
-        order = dict(symbol="BTC_USDT", side="buy", price="100", quantity="1", order_type="gtc")
+        order = dict(symbol="BTC_USDT", side="buy", price="100", quantity="1", margin_mode="cross", order_type="gtc")
         def rest(port, method="POST", suffix="", token=jwt):
             req = Request(f"http://127.0.0.1:{port}/api/pri/v1/orders{suffix}", method=method,
                           headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",

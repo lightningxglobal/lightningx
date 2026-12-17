@@ -225,6 +225,7 @@ pub(crate) async fn handle_fills(
 /// POST /api/orders body. Price and quantity are decimal strings only.
 #[derive(Deserialize)]
 pub(crate) struct PlaceOrderRequest {
+    margin_mode: Option<Value>,
     symbol: String,
     side: String,
     order_type: String,
@@ -339,6 +340,10 @@ fn prepare_order(
         Ok(order) => order,
         Err((reason, _)) => return Err(reason),
     };
+    let mode = crate::entry::order_input::margin_mode(req.margin_mode.as_ref())?;
+    if mode == lightning_model::MarginKind::Isolated && !s.external_margin {
+        return Err(OrderReason::AccountRestricted);
+    }
     // T2 halt gate: a halted symbol rejects order ENTRY at the REST edge
     // (cancels still work; reduce-only de-risking is allowed through).
     if !req.reduce_only && s.exchange_config.is_halted(&req.symbol) {
@@ -408,7 +413,7 @@ fn prepare_order(
     }
     let sym16 = lightning_transport::pack_str16(&req.symbol);
     let instrument = lightning_transport::wire::instruments::id_of(&sym16);
-    terms.flags = terms.flags.with_margin_mode(s.risk_engine.legacy_key(user_id, instrument).2);
+    terms.flags = terms.flags.with_margin_mode(mode);
     let _close_guard = req.reduce_only.then(|| {
         crate::gateway_link::user_state_lock(&s.transfers.locks, user_id)
             .state.lock().unwrap_or_else(|p| p.into_inner())
@@ -417,11 +422,11 @@ fn prepare_order(
         // Ordinary WS and REST orders never scan the books. Only a restricted
         // REST close must also rule out live orders with zero remaining margin.
         if s.risk_engine.accounts.get(&user_id).is_some_and(|a| a.close_only || a.max_leverage.is_some())
-            && (s.pending_meta.iter().any(|m| m.user_id == user_id)
-                || s.live_orders.iter().any(|m| m.user_id == user_id)) {
+            && (s.pending_meta.iter().any(|m| m.user_id == user_id && m.symbol == sym16 && m.terms.flags.margin_mode() == Some(mode))
+                || s.live_orders.iter().any(|m| m.user_id == user_id && m.symbol == sym16 && m.margin_mode == mode)) {
             return Err(OrderReason::AccountRestricted);
         }
-        match s.risk_engine.check_reduce_only(user_id, instrument, engine_side, fixed_shape.quantity_lots) {
+        match s.risk_engine.check_reduce_only_for((user_id, instrument, mode), engine_side, fixed_shape.quantity_lots) {
             Err(reason) => return Err(reason),
             // REST must preserve the requested quantity for idempotent retries.
             Ok(allowed) if allowed < fixed_shape.quantity_lots => {
@@ -454,20 +459,20 @@ fn prepare_order(
     let initial_margin_atoms = if req.reduce_only {
         0
     } else {
-        s.risk_engine.reserve_order(user_id, initial_margin_atoms, rules.default_leverage,
-            Some((instrument, engine_side)))?
+        s.risk_engine.reserve_order_for(user_id, initial_margin_atoms, rules.default_leverage,
+            Some((instrument, mode, engine_side)))?
     };
     let Some(id) = s.next_order_id.take() else {
         s.risk_engine.release_order_margin(user_id, initial_margin_atoms);
         return Err(OrderReason::SystemBusy);
     };
     let pending_close = if req.reduce_only {
-        s.risk_engine.reserve_close(user_id, id, instrument, engine_side, fixed_shape.quantity_lots)?;
+        s.risk_engine.reserve_close_for((user_id, instrument, mode), id, engine_side, fixed_shape.quantity_lots)?;
         let guard = PendingClose(s.risk_engine.clone(), user_id, id);
         // A normal order can trade first and invalidate a resting close. Check
         // after reserving lots, paired with the sender's check after insertion.
         if s.live_orders.iter().any(|m| m.user_id == user_id && m.symbol == sym16
-            && m.side == engine_side && !m.reduce_only) {
+            && m.margin_mode == mode && m.side == engine_side && !m.reduce_only) {
             return Err(OrderReason::ReduceOnlyWouldIncrease);
         }
         Some(guard)
@@ -805,6 +810,7 @@ mod client_order_id_tests {
             price: Some(json!("50000")),
             quantity: Some(json!("0.01")),
             client_order_id: Some(json!(client_order_id)),
+            margin_mode: Some(json!("cross")),
             reduce_only: false,
         }
     }
@@ -962,6 +968,7 @@ mod margin_tests {
             price: Some(json!("50000")),
             quantity: Some(json!("0.01")),
             client_order_id: None,
+            margin_mode: Some(json!("cross")),
             reduce_only: false,
         };
         tokio::spawn(with_principal(Principal::User(claims), async move {
@@ -1036,6 +1043,7 @@ mod margin_tests {
             price: Some(json!("50000")),
             quantity: Some(json!("0.01")),
             client_order_id: None,
+            margin_mode: Some(json!("cross")),
             reduce_only: false,
         };
         let s = state.clone();
@@ -1221,12 +1229,34 @@ mod margin_tests {
     }
 
     #[tokio::test]
+    async fn rest_margin_mode_cannot_fall_back_to_the_other_position() {
+        let mut state = margin_state(7, 1_000);
+        let req = serde_json::from_value(json!({"symbol":"BTC_USDT","side":"buy","price":"50000",
+            "quantity":"0.01","order_type":"limit","margin_mode":"isolated"})).unwrap();
+        assert!(matches!(prepare_order(state.clone(), 7, req, chrono::Utc::now()), Err(OrderReason::AccountRestricted)));
+        state.external_margin = true;
+        let engine = &state.risk_engine;
+        let id = lightning_transport::wire::instruments::ensure(&lightning_transport::pack_str16("BTC_USDT"));
+        engine.on_fill(7, id, Side::Sell, 5_000_000, 10_000, 50 * ONE_USDT, 1_000_000, 10, 50, 0);
+        for (value, expected) in [(Value::Null, "margin_mode_required"), (json!("portfolio"), "invalid_margin_mode"),
+                                  (json!(2), "invalid_margin_mode"), (json!("isolated"), "reduce_only_would_increase")] {
+            let mut body = json!({"symbol":"BTC_USDT","side":"buy","price":"50000","quantity":"0.01",
+                                  "order_type":"limit","reduce_only":true});
+            if !value.is_null() { body["margin_mode"] = value; }
+            let req = serde_json::from_value(body).unwrap();
+            let reason = prepare_order(state.clone(), 7, req, chrono::Utc::now()).err().expect("refused");
+            assert_eq!(reason.name(), expected);
+        }
+        assert_eq!(engine.account_snapshot(7).unwrap().order_margin, 0);
+    }
+
+    #[tokio::test]
     async fn rest_place_accepts_decimal_strings() {
         let state = margin_state(7, 1_000);
         let response = place_json(
             &state,
             7,
-            json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit",
+            json!({"symbol": "BTC_USDT", "side": "buy", "margin_mode": "cross", "order_type": "limit",
                                                      "price": "60000", "quantity": "0.01"}),
         );
         accept_submitted(&state, 7).await;
@@ -1242,7 +1272,7 @@ mod margin_tests {
     #[tokio::test]
     async fn rest_market_order_without_depth_is_price_out_of_band() {
         let state = margin_state(7, 1_000);
-        let body = json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "market", "quantity": "0.01"});
+        let body = json!({"symbol": "BTC_USDT", "side": "buy", "margin_mode": "cross", "order_type": "market", "quantity": "0.01"});
         let (status, got) = json_body(place_json(&state, 7, body).await.unwrap()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
@@ -1257,15 +1287,15 @@ mod margin_tests {
         let next_id = state.next_order_id.load(Ordering::Relaxed);
         for (body, reason) in [
             (
-                json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit", "price": 60000, "quantity": "0.01"}),
+                json!({"symbol": "BTC_USDT", "side": "buy", "margin_mode": "cross", "order_type": "limit", "price": 60000, "quantity": "0.01"}),
                 "invalid_price",
             ),
             (
-                json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit", "price": "60000", "quantity": 0.01}),
+                json!({"symbol": "BTC_USDT", "side": "buy", "margin_mode": "cross", "order_type": "limit", "price": "60000", "quantity": 0.01}),
                 "invalid_quantity",
             ),
             (
-                json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "market", "quantity": 0.01}),
+                json!({"symbol": "BTC_USDT", "side": "buy", "margin_mode": "cross", "order_type": "market", "quantity": 0.01}),
                 "invalid_quantity",
             ),
         ] {
@@ -1298,7 +1328,7 @@ mod margin_tests {
             json!("a b"),
             json!(7),
         ] {
-            let body = json!({"symbol": "BTC_USDT", "side": "buy", "order_type": "limit",
+            let body = json!({"symbol": "BTC_USDT", "side": "buy", "margin_mode": "cross", "order_type": "limit",
                               "price": "50000", "quantity": "0.01", "client_order_id": coid});
             let (status, got) = json_body(place_json(&state, 7, body).await.unwrap()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);

@@ -120,7 +120,7 @@ def main():
     transfer_to_trading(f"http://{desk}", reg["token"], 1_000_000_000_000)
     ws.send_text(json.dumps({
         "type": "place_order", "client_order_id": uuid.uuid4().hex[:16], "symbol": "BTC_USDT",
-        "side": "buy", "order_type": "limit", "price": "40000", "quantity": "0.001"}))
+        "side": "buy", "margin_mode": "cross", "order_type": "limit", "price": "40000", "quantity": "0.001"}))
     frame = ws.wait_for({ORDER_ACCEPTED, ORDER_SUBMITTED, ORDER_UPDATE, ORDER_REJECTED, ERROR_MSG})
     if frame[0] in (ORDER_ACCEPTED, ORDER_SUBMITTED, ORDER_UPDATE):
         print("WS-LOGIN-WARM-OK")

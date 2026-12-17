@@ -350,6 +350,7 @@ pub struct AppState {
     /// ready-queue on every market-data or order-update wakeup.
     pub read_pool: Arc<crate::conn::read_actor::ReadActorPool>,
     /// Margin risk engine: per-account margin state, order reservation.
+    pub external_margin: bool,
     pub risk_engine: Arc<lightning_domain::risk::RiskEngine>,
     /// Parsed leverage tiers shared by every order-entry path.
     pub(crate) risk_tiers: Arc<crate::catalog::LeverageLimits>,
@@ -405,6 +406,7 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
         trigger_books: Arc::new(DashMap::new()),
         write_pool: Arc::new(crate::conn::write_actor::WriteActorPool::new()),
         read_pool,
+        external_margin: false,
         risk_engine: lightning_domain::risk::RiskEngine::new(),
         risk_tiers: Arc::new(crate::catalog::LeverageLimits::Desk(Vec::new())),
         transfers: Arc::new(crate::transfer::TransferService::new(

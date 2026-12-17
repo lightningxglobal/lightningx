@@ -33,7 +33,7 @@ def run(stack, root):
 
     def order(**extra):
         assert gateway.poll() is None
-        body = dict(symbol=item["symbol"], side="buy", order_type="gtc", price="100", quantity="1", **extra)
+        body = dict(symbol=item["symbol"], side="buy", margin_mode="cross", order_type="gtc", price="100", quantity="1", **extra)
         req = Request(base + "/api/pri/v1/orders", headers=headers, data=json.dumps(body).encode())
         try:
             http.open(req, timeout=2)

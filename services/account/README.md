@@ -153,3 +153,15 @@ OMS_TEST_COINS unset. EXCHANGE_ENV=production disables both test credit modes. K
 - Gmail 使用示例中的 `smtp.gmail.com`、587 和强制 STARTTLS。把 username 和 from 中的地址改为发件邮箱。为该账号开启两步验证，创建[应用专用密码](https://support.google.com/accounts/answer/185833)，只通过 password_env 指定的环境变量注入账户进程。不要把凭据写到 JSON、前端、启动参数或仓库。SMTP 超时重试可能重复投递提醒。
 - 使用 Resend 时配置 `{"mail":{"provider":"resend","from":"LightningX <security@example.com>"}}`，替换为已验证域的地址，注入 `RESEND_API_KEY`。省略 ACCOUNT_MAIL_CONFIG 时继续使用 ACCOUNT_MAIL_FROM 与 RESEND_API_KEY。
 - 切换后只需重启 account-service。健康检查不测试 SMTP 登录和投递。通过私有网关验证发码、收件和确认三个步骤。
+
+### 本机启用 Gmail
+
+已用本地启动器管理账户服务时，可从仓库根目录运行 [scripts/enable-gmail.py](../../scripts/enable-gmail.py)。将下面两个路径替换为本机实际文件。只使用可信的启动器，脚本会执行该 Python 文件。启动器需提供环境字典 `env` 和 `act(name, mode)`，支持 stop 和 start，账户健康检查地址为 `http://127.0.0.1:4030/health`。
+
+```bash
+ACCOUNT_MAIL_CONFIG=/absolute/path/mail.json \
+ACCOUNT_OPS_PATH=/absolute/path/ops.py \
+python3 scripts/enable-gmail.py
+```
+
+按 [services/account/mail.example.json](mail.example.json) 设置 Gmail 地址，username 和 from 的邮箱须一致，保留 ACCOUNT_SMTP_PASSWORD 变量名。在终端隐藏输入 16 位应用专用密码。脚本先验证 Gmail 登录，输入 YES 后只重启账户服务。启动失败时尝试按启动器原配置重新启动。密码不写入磁盘，旧进程独有的密码无法恢复。下次重启如需继续使用 Gmail，请再次运行脚本。

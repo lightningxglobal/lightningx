@@ -1,5 +1,17 @@
 // 繁體中文：登录注册与账户中心包的文案。
 export default {
+  passkeys: {
+    title: 'Passkeys', name: 'Passkey', manage: 'Manage', login: 'Sign in with a passkey',
+    description: 'Use a fingerprint, face scan or device PIN to sign in.',
+    warning: 'Changing passkeys signs out other sessions and pauses withdrawals for 24 hours.',
+    disabled: 'Passkeys are unavailable on this site or browser.',
+    failed: 'Passkey sign-in did not finish. Try again or use another sign-in method.',
+    created: 'Added', used: 'Last used', add: 'Add passkey', remove: 'Remove passkey', cancel: 'Cancel',
+  },
+  history: {
+    title: 'Login and security history', description: 'Check recent sign-ins, failed attempts and account changes.',
+    view: 'View history', back: 'Back to security', more: 'Show older events', failed: 'Failed', empty: 'No events yet.',
+  },
   google: {
     emailUnavailable: 'This sign-in was flagged as a new device. Email verification is unavailable. Try your previous browser and network, or contact support.',
     limited: 'Too many requests. Please wait before trying again.',
@@ -61,6 +73,7 @@ export default {
     usernameRequired: '請輸入使用者名稱',
     usernameFormat: '使用者名稱須為 3–32 個英文字母、數字或底線',
     passwordRequired: '請輸入密碼',
+    passwordPolicy: 'Use at least 8 characters with uppercase and lowercase letters, a number and a special character (max 128 bytes). Avoid common passwords.',
     passwordLength: '密碼長度須為 8–128 個字元',
     emailRequired: '請填寫電子郵件',
     emailFormat: '電子郵件格式不正確',

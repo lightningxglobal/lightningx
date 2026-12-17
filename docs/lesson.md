@@ -34,6 +34,7 @@
 |---|---|---|
 | 首次绑定验证器（`24c8f70a`） | Google 用户没有本地密码，也还没有动态码，导致 Manage 按钮不可用 | 用同一 Google 身份重新验证，挑战绑定操作和会话。换网关可以确认绑定，换会话应拒绝。见 [services/pri-gateway/tests/second_factor.py](../services/pri-gateway/tests/second_factor.py) 的 `verify_google_only` |
 | 首次设置密码（`9e4e1bc8` → `db17c13e`） | 照搬绑定流程，让已经持有验证器的用户再次选 Google 账号。去掉弹窗后，旧接口仍因缺 Google 凭证返回 422 | 提交时由服务端重新判断。已绑定就要求未使用的六位动态码，未绑定就要求 `password_set` 专用邮件码。验证已有密码不可覆盖、当前会话保留、其他会话失效。见 [services/account/src/google.rs](../services/account/src/google.rs) 和 [services/pri-gateway/tests/second_factor.py](../services/pri-gateway/tests/second_factor.py) 的 `verify_first_password` |
+| 新密码与旧密码 | 开发环境接受 `12345678`，网页只检查长度，后端只在生产环境附加部分限制 | 注册、首次设密、改密和找回使用同一规则。用弱密码测新密码拒绝，也要用它验证旧账号仍可登录、升级摘要且不能跳过 MFA。见 [services/pri-gateway/tests/account_security.py](../services/pri-gateway/tests/account_security.py) |
 | 创建和撤销 API Key（`a8500aae`） | 旧逻辑只对转账权限调用 `Proof::OrRecovery`，只读和交易密钥直接跳过验证 | 用户创建或撤销有效密钥时统一用 `Proof::Required`。创建用过的码立即拿到另一网关撤销应返回 401。系统自动吊销仍能独立执行。见 [services/account/src/keys.rs](../services/account/src/keys.rs) 和 [services/pri-gateway/tests/public_keys.py](../services/pri-gateway/tests/public_keys.py) |
 
 **测试断言要覆盖承诺的时长。** [services/account/src/sessions.rs](../services/account/src/sessions.rs) 要求设密后暂停提现至少 24 小时，并保留更晚的原截止时间。`verify_first_password` 目前只检查截止时间晚于当前时间，误写成 1 分钟也会通过。完整验收还要比较设密前后的截止时间，覆盖原限制超过 24 小时的账户。

@@ -20,7 +20,12 @@ export function useScenario(): (e: unknown) => string | undefined {
 export const OTP_RE = /^\d{6}$/
 export const RECOVERY_RE = /^[A-Za-z0-9]{5}-?[A-Za-z0-9]{5}$/
 
-/** 口令按字节数算（服务端 8–128 字节，中文字符占多个字节）。 */
+/** New passwords count Unicode characters for the minimum and UTF-8 bytes for the maximum. */
+export function strongPassword(p: string): boolean {
+  return [...p].length >= 8 && passwordBytes(p) <= 128 && /[A-Z]/.test(p) && /[a-z]/.test(p)
+    && /[0-9]/.test(p) && /[!-/:-@[-`{-~]/.test(p) && p.toLowerCase() !== 'p@ssw0rd'
+}
+
 export function passwordBytes(p: string): number {
   return new TextEncoder().encode(p).length
 }

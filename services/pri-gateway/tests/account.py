@@ -183,7 +183,7 @@ def exercise(root, env, sql, provider, messages, private):
     stop(account)
     call('POST', 'auth/login', new, expected=502)
     print('Password, login and no OMS fallback passed', flush=True)
-    env.launch('account-service', **common, **dict(provider, ACCOUNT_MAIL_FROM=''),
+    no_mail = env.launch('account-service', **common, **dict(provider, ACCOUNT_MAIL_FROM=''),
                ACCOUNT_TOTP_KEY=totp_key, ACCOUNT_HOST='127.0.0.1',
                ACCOUNT_PORT=env.internal.split(':')[1])
     wait(lambda: http.open('http://' + env.internal + '/health', timeout=1).status == 200)
@@ -216,6 +216,9 @@ def exercise(root, env, sql, provider, messages, private):
     known = call('POST', 'auth/google', credential(**identity))
     assert known['factor'] == 'totp' and 'token' not in known
     print('New device Google and password TOTP without mail, recovery and email protections passed', flush=True)
+    stop(no_mail)
+    import account_security
+    account_security.verify(root, env, call, sql, common, totp_key, mfa_uid, seed)
 
 
 if __name__ == '__main__':

@@ -11,8 +11,8 @@ const EVENTS: &[&str] = &[
     "totp_disabled",
     "recovery_code_used",
     "recovery_codes_regenerated",
-    "api_key_created",
-    "api_key_revoked",
+    "key_created",
+    "key_revoked",
     "logout_all",
     "self_frozen",
     "self_unfrozen",
@@ -21,6 +21,8 @@ const EVENTS: &[&str] = &[
     "anti_phishing_changed",
     "notification_prefs_changed",
     "google_link",
+    "passkey_added",
+    "passkey_removed",
 ];
 
 fn prefs(address: bool, device: bool) -> Json<Value> {
@@ -123,9 +125,10 @@ pub fn start(db: Arc<PgPool>) {
     });
 }
 async fn deliver_one(db: &PgPool, mail: &email::Mail) -> Result<()> {
-    sqlx::query("DELETE FROM account_notices WHERE created_at<now()-interval '1 hour'")
-        .execute(db)
-        .await?;
+    let expired: i64 = sqlx::query_scalar("WITH removed AS (DELETE FROM account_notices
+        WHERE created_at<now()-interval '1 hour' RETURNING next_attempt)
+        SELECT count(*) FROM removed WHERE next_attempt<'infinity'").fetch_one(db).await?;
+    metrics::EXPIRED.fetch_add(expired as u64, std::sync::atomic::Ordering::Relaxed);
     let item:Option<(i64,String,String,String)>=sqlx::query_as("UPDATE account_notices SET attempts=attempts+1,next_attempt=now()+interval '1 minute'
         WHERE id=(SELECT id FROM account_notices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 1 FOR UPDATE SKIP LOCKED)
         RETURNING id,address,kind,phrase").fetch_optional(db).await?;

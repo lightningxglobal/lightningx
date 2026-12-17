@@ -127,7 +127,10 @@ pub async fn handle_login(
     .fetch_optional(&*s.db)
     .await?;
     let (uid, hash) = stored.unwrap_or_default();
-    let valid = identity::verify(req.password, hash.clone()).await?;
+    let valid = identity::verify(req.password.clone(), hash.clone()).await?;
+    let upgrade = if valid && (hash.starts_with("pbkdf2-") || (hash.starts_with("$2") && req.password.len() < 72)) {
+        Some(identity::derive(req.password).await?)
+    } else { None };
     if uid == 0 || user_service::is_revoked(uid) {
         return Err(Failure::Unauthorized);
     }
@@ -138,25 +141,29 @@ pub async fn handle_login(
         .bind(uid).bind(hash).bind(name).fetch_optional(&mut *tx).await?.ok_or(Failure::Unauthorized)?;
 
     if !valid {
-        return password_failed(tx, uid).await;
+        return password_failed(tx, uid, Some(&h)).await;
     }
     sqlx::query(
         "UPDATE users SET failed_logins=0,failure_window=NULL,locked_until=NULL,
-        security_version=greatest(security_version,1) WHERE id=$1",
+        security_version=greatest(security_version,1),password_hash=coalesce($2,password_hash) WHERE id=$1",
     )
-    .bind(uid)
+    .bind(uid).bind(upgrade)
     .execute(&mut *tx)
     .await?;
     login_mfa::begin(tx, &h, &user).await
 }
 
-pub async fn password_failed<T>(mut tx: Tx, uid: i64) -> Result<T> {
+pub async fn password_failed<T>(mut tx: Tx, uid: i64, h: Option<&HeaderMap>) -> Result<T> {
     sqlx::query("UPDATE users SET
             failed_logins=CASE WHEN failure_window>now()-interval '15 minutes' THEN failed_logins+1 ELSE 1 END,
             failure_window=CASE WHEN failure_window>now()-interval '15 minutes' THEN failure_window ELSE now() END,
             locked_until=CASE WHEN failure_window>now()-interval '15 minutes' AND failed_logins>=4 THEN now()+interval '15 minutes' END
             WHERE id=$1").bind(uid).execute(&mut *tx).await?;
-    audit(&mut tx, uid, "login_failed").await?;
+    if let Some(headers) = h {
+        history::login(&mut tx, uid, headers, "login_failed").await?;
+    } else {
+        audit(&mut tx, uid, "password_check_failed").await?;
+    }
     tx.commit().await?;
     Err(Failure::Unauthorized)
 }

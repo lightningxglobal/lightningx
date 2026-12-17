@@ -21,6 +21,7 @@ enum Provider {
         from: String,
     },
     Resend { from: String },
+    Capture { directory: std::path::PathBuf },
 }
 
 #[derive(Deserialize)]
@@ -33,6 +34,7 @@ enum Security {
 pub enum Mail {
     Smtp { from: Mailbox, client: AsyncSmtpTransport<Tokio1Executor> },
     Resend { from: String, key: String },
+    Capture(std::path::PathBuf),
 }
 
 static CONFIGURED: OnceLock<Mail> = OnceLock::new();
@@ -57,6 +59,14 @@ pub fn initialize() -> anyhow::Result<()> {
                 .build();
             Mail::Smtp { from: from.parse()?, client }
         }
+        Provider::Capture { directory } => {
+            use std::os::unix::fs::PermissionsExt;
+            anyhow::ensure!(matches!(std::env::var("EXCHANGE_ENV").as_deref(), Ok("development" | "test")),
+                "mail capture is limited to development and test");
+            anyhow::ensure!(directory.is_absolute() && directory.is_dir()
+                && directory.metadata()?.permissions().mode() & 0o077 == 0, "private capture directory required");
+            Mail::Capture(directory)
+        }
         Provider::Resend { from } => {
             from.parse::<Mailbox>()?;
             Mail::Resend { from, key: secret("RESEND_API_KEY")? }
@@ -77,7 +87,23 @@ impl Mail {
     }
 
     pub async fn send(&self, to: &str, subject: &str, text: &str, notice: Option<i64>) -> Result<()> {
+        let result = self.deliver_message(to, subject, text, notice).await;
+        let counter = if result.is_ok() { &metrics::SENT } else { &metrics::FAILED };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        result
+    }
+
+    async fn deliver_message(&self, to: &str, subject: &str, text: &str, notice: Option<i64>) -> Result<()> {
         match self {
+            Self::Capture(directory) => {
+                use tokio::io::AsyncWriteExt;
+                let file = directory.join(format!("{}.json", uuid::Uuid::new_v4()));
+                let mut out = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+                    .open(file).await.map_err(|_| Failure::Busy)?;
+                let content = json!({"to":to,"subject":subject,"text":text}).to_string();
+                out.write_all(content.as_bytes()).await.map_err(|_| Failure::Busy)?;
+                out.flush().await.map_err(|_| Failure::Busy)?;
+            }
             Self::Smtp { from, client } => {
                 let message = Message::builder()
                     .from(from.clone())

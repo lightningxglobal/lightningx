@@ -1,6 +1,6 @@
 # 账户服务与邮箱认证
 
-对外入口统一为 Nginx → pri-gateway → account-service。部署前通过现有迁移入口顺序执行至 `migrations/076_google_totp.sql`。只在内网开放账户服务，默认地址为 `127.0.0.1:4030`。网关的 `GATEWAY_ACCOUNT_URL` 指向该地址，网关、账户服务及查询服务使用同一套数据库与 JWT 签名配置。账户服务不可用时，网关返回 502。登录和邮件操作不经过 OMS。
+对外入口统一为 Nginx → pri-gateway → account-service。部署前通过现有迁移入口顺序执行至 `migrations/077_account_security_upgrade.sql`。只在内网开放账户服务，默认地址为 `127.0.0.1:4030`。网关的 `GATEWAY_ACCOUNT_URL` 指向该地址，网关、账户服务及查询服务使用同一套数据库与 JWT 签名配置。账户服务不可用时，网关返回 502。登录和邮件操作不经过 OMS。
 
 ## 配置
 
@@ -31,7 +31,7 @@
 
 ## 二次验证
 
-按顺序执行迁移至 `migrations/076_google_totp.sql`，所有账户实例通过密钥管理系统注入同一 `ACCOUNT_TOTP_KEY`（32 字节随机密钥，64 个小写十六进制字符）。备份该密钥。丢失密钥会使已绑定账户无法完成验证，不能直接替换密钥。验证器按 30 秒时间步工作，服务主机需要对时。
+按顺序执行迁移至 `migrations/077_account_security_upgrade.sql`，所有账户实例通过密钥管理系统注入同一 `ACCOUNT_TOTP_KEY`（32 字节随机密钥，64 个小写十六进制字符）。备份该密钥。丢失密钥会使已绑定账户无法完成验证，不能直接替换密钥。验证器按 30 秒时间步工作，服务主机需要对时。
 
 密码与 Google 登录返回 `kind=mfa` 时，客户端保留 ticket，5 分钟内向 `/api/pri/v1/auth/login/mfa` 提交 ticket 和 code。email 使用邮件码，totp 使用动态码或一次性恢复码，totp_email 还需提供 email_code。设备识别使用网关提供的来源地址及浏览器摘要。代理部署须配置可信代理与真实客户端地址。
 
@@ -165,3 +165,5 @@ python3 scripts/enable-gmail.py
 ```
 
 按 [services/account/mail.example.json](mail.example.json) 设置 Gmail 地址，username 和 from 的邮箱须一致，保留 ACCOUNT_SMTP_PASSWORD 变量名。在终端隐藏输入 16 位应用专用密码。脚本先验证 Gmail 登录，输入 YES 后只重启账户服务。启动失败时尝试按启动器原配置重新启动。密码不写入磁盘，旧进程独有的密码无法恢复。下次重启如需继续使用 Gmail，请再次运行脚本。
+
+密钥轮换、Passkey 来源、密码迁移和邮件监控见 [docs/account_design.md](../../docs/account_design.md)。

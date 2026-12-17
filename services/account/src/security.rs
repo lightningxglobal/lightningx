@@ -10,9 +10,8 @@ pub struct Sensitive {
     pub email_code: String,
 }
 
-pub async fn prove(tx: Tx, uid: i64, proof: Sensitive) -> Result<Tx> {
-    let tx = sessions::prove(tx, uid, proof.password).await?;
-    totp::check(tx, uid, &proof.totp, totp::Proof::Current).await
+pub async fn prove(tx: Tx, uid: i64, proof: Sensitive, action: Action) -> Result<Tx> {
+    action.check(tx, uid, Some(proof.password), &proof.totp, &proof.email_code).await
 }
 pub async fn freeze(
     State(s): State<AppState>,
@@ -20,7 +19,7 @@ pub async fn freeze(
     JsonBody(req): JsonBody<Sensitive>,
 ) -> Result<Json<Value>> {
     let (a, tx) = authorize(&s.db, &h).await?;
-    let mut tx = prove(tx, a.uid, req).await?;
+    let mut tx = prove(tx, a.uid, req, Action::Freeze).await?;
     sqlx::query("UPDATE users SET self_frozen=true WHERE id=$1")
         .bind(a.uid)
         .execute(&mut *tx)
@@ -58,15 +57,7 @@ pub async fn unfreeze(
         identity::verify(req.password, String::new()).await?;
         return Err(Failure::Unauthorized);
     };
-    let tx = sessions::prove(tx, uid, req.password).await?;
-    let tx = email::check(tx, uid, "unfreeze", &req.email_code)
-        .await
-        .map_err(|e| match e {
-            Failure::Input => Failure::Unauthorized,
-            _ => e,
-        })?;
-    let mut tx = totp::check(tx, uid, &req.code, totp::Proof::OrRecovery).await?;
-    email::consume(&mut tx, uid, "unfreeze").await?;
+    let mut tx = Action::Unfreeze.check(tx, uid, Some(req.password), &req.code, &req.email_code).await?;
     sqlx::query(
         "UPDATE users SET self_frozen=false,security_version=security_version+1 WHERE id=$1",
     )
@@ -90,15 +81,11 @@ pub async fn change(
     JsonBody(req): JsonBody<Change>,
 ) -> Result<Json<Value>> {
     let address = identity::email(&req.new_email)?;
-    let (a, tx) = authorize(&s.db, &h).await?;
-    let mut tx = sessions::prove(tx, a.uid, req.proof.password).await?;
+    let (a, mut tx) = authorize(&s.db, &h).await?;
     let verified:bool=sqlx::query_scalar("SELECT email_verified_at IS NOT NULL FROM users WHERE id=$1
         AND lower(btrim(email))<>$2 AND (email_changed_at IS NULL OR email_changed_at<=now()-interval '24 hours')")
         .bind(a.uid).bind(&address).fetch_optional(&mut *tx).await?.ok_or(Failure::Conflict)?;
-    if verified {
-        tx = email::check(tx, a.uid, "email_change", &req.proof.email_code).await?
-    }
-    let mut tx = totp::check(tx, a.uid, &req.proof.totp, totp::Proof::Current).await?;
+    let mut tx = prove(tx, a.uid, req.proof, Action::ChangeEmail(verified)).await?;
     audit(&mut tx, a.uid, "email_changed").await?;
     sqlx::query("UPDATE users SET email=$2,login_name=CASE WHEN login_name=lower(btrim(email)) THEN $2 ELSE login_name END,
         google_sub=NULL,email_verified_at=NULL,email_changed_at=now(),verification_required=true WHERE id=$1")

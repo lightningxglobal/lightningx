@@ -1,3 +1,4 @@
+import { Passkeys } from './Passkeys'
 import { GoogleButton } from './GoogleButton'
 import { useEffect } from 'react'
 import {read, rust} from '../../api/rust/http'
@@ -15,7 +16,7 @@ import { useSession } from '../../app/session/SessionProvider'
 import { useAsyncAction } from '../../shared/hooks/useAsyncAction'
 import { usePageTitle } from '../../shared/hooks/usePageTitle'
 import { Button, ErrorNotice, Tag, useToast, type Tone } from '../../shared/ui'
-import { LockDialog, OTP_RE, passwordBytes, useToken } from './common'
+import { LockDialog, OTP_RE, strongPassword, useToken } from './common'
 import { normalizeEmail } from './contact'
 import { DevicesDialog } from './Devices'
 import { NotificationPrefsCard } from './NotificationPrefs'
@@ -59,7 +60,7 @@ function FirstPassword({ token, fields, totp, onSaved }: { token: string; fields
   />
 }
 
-type Kind = 'firstPassword' | 'devices' | 'password' | 'verify' | 'totp' | 'recovery' | 'email' | 'logoutAll' | 'freeze'
+type Kind = 'passkeys' | 'firstPassword' | 'devices' | 'password' | 'verify' | 'totp' | 'recovery' | 'email' | 'logoutAll' | 'freeze'
 type Status = 'enabled' | 'disabled' | 'unknown'
 
 const TONE: Record<Status, Tone> = { enabled: 'ok', disabled: 'neutral', unknown: 'warn' }
@@ -135,7 +136,7 @@ export function SecurityPage() {
   const status = (v: boolean | undefined): Status => (v === undefined ? 'unknown' : v ? 'enabled' : 'disabled')
   const label = (s: Status) => t(`status.${s}`)
   const newPasswordFields: FieldSpec[] = [
-    { name: 'next', label: t('password.next'), secret: true, autoComplete: 'new-password', check: (v, all) => (passwordBytes(v) < 8 || passwordBytes(v) > 128 ? t('validate.passwordLength') : v === all['current'] ? t('password.same') : undefined) },
+    { name: 'next', hint: t('validate.passwordPolicy'), label: t('password.next'), secret: true, autoComplete: 'new-password', check: (v, all) => (!strongPassword(v) ? t('validate.passwordPolicy') : v === all['current'] ? t('password.same') : undefined) },
     { name: 'again', label: t('password.again'), secret: true, autoComplete: 'new-password', check: (v, all) => (v === all['next'] ? undefined : t('validate.mismatch')) },
   ]
   const googleOnly = rust && passwordSet === false && linked === true && emailVerified === true
@@ -183,6 +184,14 @@ export function SecurityPage() {
         <Row icon="recovery" name={t('rows.recovery.name')} description={t('rows.recovery.desc')} status={recovery === undefined ? 'unknown' : recovery > 0 ? 'enabled' : 'disabled'} statusText={recovery === undefined ? label('unknown') : t('rows.recovery.count', { count: recovery })}>
           <Button disabled={rust && !totp} onClick={() => setOpen('recovery')}>{t('rows.recovery.action')}</Button>
         </Row>
+        {rust && <>
+          <Row icon="key" name={t('passkeys.title')} description={t('passkeys.description')}>
+            <Button disabled={!emailVerified || totp === undefined} onClick={() => setOpen('passkeys')}>{t('passkeys.manage')}</Button>
+          </Row>
+          <Row icon="laptop" name={t('history.title')} description={t('history.description')}>
+            <Link className="ui-btn ui-btn-default ui-btn-md" to={PATHS.securityHistory}>{t('history.view')}</Link>
+          </Row>
+        </>}
         <Row icon="laptop" name={t('devices.row.name')} description={t('devices.row.desc')}>
           <Button onClick={() => setOpen('devices')}>{t('devices.row.action')}</Button>
         </Row>
@@ -208,6 +217,9 @@ export function SecurityPage() {
         </ul>
       </section>
 
+      {rust && open === 'passkeys' && <LockDialog {...dlg('passkeys')} title={t('passkeys.title')}>
+        <Passkeys key={token} token={token} totp={!!totp} />
+      </LockDialog>}
       {googleOnly && <LockDialog {...dlg('firstPassword')} title={t('google.setPassword')}>
         <FirstPassword key={token} token={token} fields={newPasswordFields} totp={!!totp} onSaved={() => {
           setOpen(null)

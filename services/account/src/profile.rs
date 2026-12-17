@@ -78,8 +78,7 @@ pub async fn handle_change_password(
     JsonBody(req): JsonBody<ChangePasswordRequest>,
 ) -> Result<Json<Value>> {
     let (actor, tx) = authorize(&s.db, &h).await?;
-    let tx = sessions::prove(tx, actor.uid, req.current_password).await?;
-    let mut tx = totp::check(tx, actor.uid, &req.totp, totp::Proof::Current).await?;
+    let mut tx = Action::ChangePassword.check(tx, actor.uid, Some(req.current_password), &req.totp, "").await?;
     let hash = identity::hash(req.new_password).await?;
     replace_password(&mut tx, actor.uid, &hash).await?;
     audit(&mut tx, actor.uid, "password_changed").await?;

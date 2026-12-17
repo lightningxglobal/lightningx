@@ -2,6 +2,18 @@
 import type zhHant from './zh-Hant'
 
 const en: typeof zhHant = {
+  passkeys: {
+    title: 'Passkeys', name: 'Passkey', manage: 'Manage', login: 'Sign in with a passkey',
+    description: 'Use a fingerprint, face scan or device PIN to sign in.',
+    warning: 'Changing passkeys signs out other sessions and pauses withdrawals for 24 hours.',
+    disabled: 'Passkeys are unavailable on this site or browser.',
+    failed: 'Passkey sign-in did not finish. Try again or use another sign-in method.',
+    created: 'Added', used: 'Last used', add: 'Add passkey', remove: 'Remove passkey', cancel: 'Cancel',
+  },
+  history: {
+    title: 'Login and security history', description: 'Check recent sign-ins, failed attempts and account changes.',
+    view: 'View history', back: 'Back to security', more: 'Show older events', failed: 'Failed', empty: 'No events yet.',
+  },
   google: {
     emailUnavailable: 'This sign-in was flagged as a new device. Email verification is unavailable. Try your previous browser and network, or contact support.',
     limited: 'Too many requests. Please wait before trying again.',
@@ -63,6 +75,7 @@ const en: typeof zhHant = {
     usernameRequired: 'Enter your username',
     usernameFormat: 'Username must be 3–32 letters, digits or underscores',
     passwordRequired: 'Enter your password',
+    passwordPolicy: 'Use at least 8 characters with uppercase and lowercase letters, a number and a special character (max 128 bytes). Avoid common passwords.',
     passwordLength: 'Password must be 8–128 characters',
     emailRequired: 'Enter your email',
     emailFormat: 'That email address is not valid',

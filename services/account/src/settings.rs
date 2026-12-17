@@ -71,7 +71,7 @@ pub async fn set_phrase(
     let id = operation(&h)?;
     let fp = user_service::operation_fingerprint(value.as_bytes());
     if previous(&mut tx, a.uid, kind, id, &fp).await?.is_none() {
-        tx = security::prove(tx, a.uid, req.proof).await?;
+        tx = security::prove(tx, a.uid, req.proof, Action::Phrase).await?;
         sqlx::query("UPDATE users SET anti_phishing=$1 WHERE id=$2")
             .bind(value)
             .bind(a.uid)
@@ -133,7 +133,7 @@ pub async fn add(
     if let Some(result) = previous(&mut tx, a.uid, kind, id, &fp).await? {
         return Ok(Json(json!({"id":result})));
     }
-    tx = security::prove(tx, a.uid, req.proof).await?;
+    tx = security::prove(tx, a.uid, req.proof, Action::Address).await?;
     let result:String=sqlx::query_scalar("INSERT INTO withdrawal_addresses(user_id,network,address,label)
         SELECT $1,$2,$3,$4 WHERE (SELECT count(*)<200 AND count(*) FILTER (WHERE removed_at IS NULL)<50
             FROM withdrawal_addresses WHERE user_id=$1) RETURNING id::text")

@@ -28,7 +28,7 @@ mod tests {
 }
 
 use super::*;
-use data_encoding::{BASE32_NOPAD, HEXLOWER};
+use data_encoding::BASE32_NOPAD;
 use ring::{
     aead::{self, Aad, LessSafeKey, Nonce},
     hmac,
@@ -36,14 +36,6 @@ use ring::{
 };
 use serde_json::Value;
 
-fn key() -> Result<[u8; 32]> {
-    let encoded = std::env::var("ACCOUNT_TOTP_KEY").map_err(|_| Failure::Busy)?;
-    HEXLOWER
-        .decode(encoded.as_bytes())
-        .ok()
-        .and_then(|raw| raw.try_into().ok())
-        .ok_or(Failure::Busy)
-}
 fn cipher(key: &[u8]) -> Result<LessSafeKey> {
     aead::UnboundKey::new(&aead::AES_256_GCM, key)
         .map(LessSafeKey::new)
@@ -56,7 +48,7 @@ fn random<const N: usize>() -> Result<[u8; N]> {
         .map_err(|_| Failure::Internal)?;
     Ok(raw)
 }
-fn seal(key: &[u8], uid: i64, seed: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn seal(key: &[u8], uid: i64, seed: &[u8]) -> Result<Vec<u8>> {
     let nonce = random::<12>()?;
     let mut buf = seed.to_vec();
     cipher(key)?
@@ -68,7 +60,7 @@ fn seal(key: &[u8], uid: i64, seed: &[u8]) -> Result<Vec<u8>> {
         .map_err(|_| Failure::Internal)?;
     Ok([nonce.as_slice(), &buf].concat())
 }
-fn open(key: &[u8], uid: i64, data: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn open(key: &[u8], uid: i64, data: &[u8]) -> Result<Vec<u8>> {
     let (nonce, encrypted) = data.split_at_checked(12).ok_or(Failure::Busy)?;
     let mut buf = encrypted.to_vec();
     cipher(key)?
@@ -134,15 +126,15 @@ pub enum Proof {
 
 // Called with the user row locked, before the protected mutation. Commit failed attempts only.
 pub async fn check(mut tx: Tx, uid: i64, code: &str, proof: Proof) -> Result<Tx> {
-    let row: Option<(Vec<u8>, i64, bool)> = sqlx::query_as(
-        "SELECT encrypted_seed,last_step,coalesce(locked_until>now(),false)
+    let row: Option<(Vec<u8>, i64, bool, i32)> = sqlx::query_as(
+        "SELECT encrypted_seed,last_step,coalesce(locked_until>now(),false),key_version
         FROM account_totp WHERE user_id=$1 AND enabled=$2 AND (enabled OR pending_until>now())",
     )
     .bind(uid)
     .bind(proof != Proof::Pending)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((encrypted, last, locked)) = row else {
+    let Some((encrypted, last, locked, version)) = row else {
         return match proof {
             Proof::Pending => Err(Failure::Input),
             Proof::Required => Err(Failure::Unauthorized),
@@ -152,7 +144,7 @@ pub async fn check(mut tx: Tx, uid: i64, code: &str, proof: Proof) -> Result<Tx>
     if locked || code.is_empty() {
         return Err(Failure::Unauthorized);
     }
-    let seed = open(&key()?, uid, &encrypted)?;
+    let seed = open(totp_keys::key(version)?, uid, &encrypted)?;
     let step = matching_step(&seed, code, chrono::Utc::now().timestamp() / 30, last);
     let recovery = step.is_none()
         && proof == Proof::OrRecovery
@@ -216,10 +208,11 @@ pub async fn enroll(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(Failure::Input)?;
+    let version = totp_keys::active()?;
     let raw = random::<20>()?;
-    let rows=sqlx::query("INSERT INTO account_totp(user_id,encrypted_seed,pending_sid) VALUES ($1,$2,$3)
-        ON CONFLICT(user_id) DO UPDATE SET encrypted_seed=excluded.encrypted_seed,pending_until=excluded.pending_until,pending_sid=excluded.pending_sid WHERE NOT account_totp.enabled")
-        .bind(a.uid).bind(seal(&key()?,a.uid,&raw)?).bind(via_google.then_some(&a.sid)).execute(&mut *tx).await?.rows_affected();
+    let rows=sqlx::query("INSERT INTO account_totp(user_id,encrypted_seed,pending_sid,key_version) VALUES ($1,$2,$3,$4)
+        ON CONFLICT(user_id) DO UPDATE SET key_version=excluded.key_version,encrypted_seed=excluded.encrypted_seed,pending_until=excluded.pending_until,pending_sid=excluded.pending_sid WHERE NOT account_totp.enabled")
+        .bind(a.uid).bind(seal(totp_keys::key(version)?,a.uid,&raw)?).bind(via_google.then_some(&a.sid)).bind(version).execute(&mut *tx).await?.rows_affected();
     if rows == 0 {
         return Err(Failure::Conflict);
     }
@@ -262,14 +255,7 @@ pub async fn confirm(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Failure::Unauthorized)?;
-    if !google {
-        tx = sessions::prove(tx, a.uid, req.password).await?;
-        tx = email::check(tx, a.uid, "totp_confirm", &req.email_code).await?;
-    }
-    let mut tx = check(tx, a.uid, &req.code, Proof::Pending).await?;
-    if !google {
-        email::consume(&mut tx, a.uid, "totp_confirm").await?;
-    }
+    let mut tx = Action::ConfirmTotp(google).check(tx, a.uid, Some(req.password), &req.code, &req.email_code).await?;
     sqlx::query("UPDATE account_totp SET enabled=true,pending_sid=NULL WHERE user_id=$1")
         .bind(a.uid)
         .execute(&mut *tx)
@@ -284,12 +270,8 @@ pub async fn disable(
     h: HeaderMap,
     JsonBody(mut req): JsonBody<Input>,
 ) -> Result<Json<Value>> {
-    let (a, mut tx) = prove(&s, &h, &mut req, google::TotpAction::Disable).await?;
-    let recovery = req.code.len() >= 10;
-    if recovery {
-        tx = email::check(tx, a.uid, "totp_disable", &req.email_code).await?
-    }
-    let mut tx = check(tx, a.uid, &req.code, Proof::OrRecovery).await?;
+    let (a, tx) = prove(&s, &h, &mut req, google::TotpAction::Disable).await?;
+    let mut tx = Action::DisableTotp.check(tx, a.uid, None, &req.code, &req.email_code).await?;
     let n = sqlx::query("DELETE FROM account_totp WHERE user_id=$1 AND enabled")
         .bind(a.uid)
         .execute(&mut *tx)
@@ -311,7 +293,7 @@ pub async fn regenerate(
     if !enabled(&mut tx, a.uid).await? {
         return Err(Failure::Input);
     }
-    let mut tx = check(tx, a.uid, &req.code, Proof::Current).await?;
+    let mut tx = Action::Regenerate.check(tx, a.uid, None, &req.code, "").await?;
     let codes = generate(&mut tx, a.uid).await?;
     audit(&mut tx, a.uid, "recovery_codes_regenerated").await?;
     tx.commit().await?;

@@ -8,6 +8,7 @@ export { OverviewPage } from './Overview'
 export { TradingAccountsPage } from './TradingAccountsPage'
 export { ResetPasswordPage } from './ResetPassword'
 export { UnfreezePage } from './Unfreeze'
+export { SecurityHistoryPage } from './SecurityHistory'
 export { SecurityPage } from './Security'
 export { VerifyEmailPage } from './VerifyEmail'
 

@@ -88,3 +88,28 @@ groups:
         labels: { severity: warn }
         annotations:
           summary: "order reject rate elevated — risk limits or a client bug"
+
+  - name: account-security
+    rules:
+      - alert: AccountMailDeliveryFailed
+        expr: increase(account_mail_failed_total[5m]) > 0 or increase(account_notice_expired_total[5m]) > 0
+        labels: { severity: warning }
+        annotations: { summary: "Account email delivery failed or a notice expired" }
+      - alert: AccountMailUnavailable
+        expr: account_mail_configured == 0 or up{job="account-service"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "Account mail unconfigured or account metrics unavailable" }
+      - alert: AccountNoticeBacklog
+        expr: account_notice_oldest_seconds > 120 or account_notice_pending > 120
+        for: 1m
+        labels: { severity: warning }
+        annotations: { summary: "Security notices are delayed" }
+      - alert: AccountMailThrottled
+        expr: increase(account_mail_rate_limited_total[5m]) > 10
+        labels: { severity: warning }
+        annotations: { summary: "More than ten mail requests throttled in five minutes" }
+      - alert: AccountTotpRotationFailed
+        expr: increase(account_totp_rotation_failed_total[5m]) > 0
+        labels: { severity: page }
+        annotations: { summary: "TOTP re-encryption failed" }

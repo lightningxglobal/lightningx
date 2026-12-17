@@ -1,3 +1,4 @@
+import { PasskeyLogin } from './Passkeys'
 import { GoogleButton, type SignIn } from './GoogleButton'
 import { grant, read, rust, currentUser, RustError } from '../../api/rust/http'
 import { useRef, useState, type FormEvent } from 'react'
@@ -9,7 +10,7 @@ import { nextFromSearch, PATHS } from '../../app/paths'
 import { BRAND } from '../../shared/brand'
 import { CODE, codeOf } from '../../shared/errors/errors'
 import { BrandMark, Button, ErrorNotice, Notice, TextInput, useToast } from '../../shared/ui'
-import { deferEnter, OTP_RE, passwordBytes, RECOVERY_RE, useScenario } from './common'
+import { deferEnter, OTP_RE, passwordBytes, strongPassword, RECOVERY_RE, useScenario } from './common'
 import { validateContact } from './contact'
 import './account.css'
 import './login.css'
@@ -18,7 +19,7 @@ import './login.css'
 // 错误是 account 命名空间里的文案键，显示时再取词（界面语言可切换）。
 export interface LoginErrors {
   username?: 'validate.usernameRequired' | 'validate.usernameFormat'
-  password?: 'validate.passwordRequired' | 'validate.passwordLength'
+  password?: 'validate.passwordRequired' | 'validate.passwordLength' | 'validate.passwordPolicy'
 }
 
 export function validateLogin(username: string, password: string): LoginErrors {
@@ -68,6 +69,7 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
   const [restarted, setRestarted] = useState(false)
   const registerKey = useRef<string | null>(null)
   const errors = validateLogin(username, password)
+  if (mode === 'register' && password && !strongPassword(password)) errors.password = 'validate.passwordPolicy'
   const contactErrors = !rust && mode === 'register' ? validateContact(email, phone) : {}
   const codeError = ticket !== null && submitted ? validateMfaCode(mfaCode, mfaMode) : undefined
   const bothCodes = factor === 'totp_email' && (!rust || mfaMode === 'recovery')
@@ -240,6 +242,7 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
                 value={password}
                 onChange={(e) => { registerKey.current = null; setPassword(e.target.value) }}
                 autoComplete={register ? 'new-password' : 'current-password'}
+                hint={register ? t('validate.passwordPolicy') : undefined}
                 error={submitted && errors.password ? t(errors.password) : undefined}
               />
               {register && !rust && (
@@ -281,6 +284,7 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
             </p>
           ) : (
             <>
+              {rust && !register && <PasskeyLogin onLogin={signedIn} />}
               {rust && <GoogleButton onLogin={signedIn} />}
               {!register && <p className="hint"><Link to={PATHS.resetPassword}>{t('login.forgot')}</Link> · <Link to={PATHS.unfreeze}>{t('unfreeze.link')}</Link></p>}
               <p className="hint">

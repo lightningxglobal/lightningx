@@ -92,7 +92,7 @@ pub async fn prove(mut tx: Tx, uid: i64, password: String) -> Result<Tx> {
         .fetch_optional(&mut *tx)
         .await?.ok_or(Failure::Unauthorized)?;
     if !identity::verify(password, stored).await? {
-        return password_failed(tx, uid).await;
+        return password_failed(tx, uid, None).await;
     }
     Ok(tx)
 }
@@ -132,8 +132,7 @@ pub async fn revoke(
     JsonBody(req): JsonBody<Proof>,
 ) -> Result<StatusCode> {
     let (actor, tx) = authorize(&s.db, &h).await?;
-    let tx = prove(tx, actor.uid, req.password).await?;
-    let mut tx = totp::check(tx, actor.uid, &req.totp, totp::Proof::Current).await?;
+    let mut tx = Action::RevokeSessions.check(tx, actor.uid, Some(req.password), &req.totp, "").await?;
     let action = match uri.path() {
         "/api/auth/logout-all" => {
             invalidate(&mut tx, actor.uid, true).await?;

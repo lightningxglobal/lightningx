@@ -10,6 +10,7 @@ export const PATHS = {
   overview: '/account/overview',
   futuresPnl: '/account/pnl',
   security: '/account/security',
+  securityHistory: '/account/security/history',
   apiKeys: '/account/api-keys',
   tradingAccounts: '/account/trading-accounts',
   login: '/login',

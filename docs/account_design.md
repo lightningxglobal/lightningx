@@ -1,6 +1,6 @@
 # LightningX 用户账户与登录安全设计
 
-本文对应 Rust 账户服务及数据库迁移至 `076_google_totp` 的版本，供前端、后端、测试和运维共同使用。代码能力与部署状态分开记录。文中时间为当前实现值，测试环境的免验证和赠金开关不适用于生产。
+本文对应 Rust 账户服务及数据库迁移至 `077_account_security_upgrade` 的版本，供前端、后端、测试和运维共同使用。代码能力与部署状态分开记录。文中时间为当前实现值，测试环境的免验证和赠金开关不适用于生产。
 
 **先看三个常见问题**
 
@@ -62,7 +62,7 @@ flowchart LR
 3. 用户、钱包、注册审计和初始会话共同提交。事务失败时不能留下半个账户。首次签发会话也会记录设备组合。
 4. 普通新账户未验证邮箱时，交易权限为只读。登录后调用 `POST auth/email/verify/send`，再调用 `POST auth/email/verify/confirm` 提交六位验证码。验证成功后刷新 JWT 并重连私有 WebSocket。已有用户及显式开启赠金的测试账户有过渡例外，不能只用测试账号验证准入。
 
-密码长度为 8–128 **字节**。生产模式还要求大写字母、数字，并拒绝一组常见密码。新密码使用 PBKDF2-HMAC-SHA256、600,000 次迭代、16 字节随机盐，支持校验历史 bcrypt 摘要。密码计算放在阻塞任务池，每个进程最多并行 4 个，等待许可超过 2 秒返回忙。见 [services/account/src/identity.rs](../services/account/src/identity.rs)。
+注册、Google 首次设密、改密和找回密码在所有环境要求至少 8 个 Unicode 字符，最多 128 个 UTF-8 字节，包含 ASCII 大写、小写、数字和标点各至少一项，拒绝常见密码 P@ssw0rd。新密码采用 Argon2id（19 MiB、2 轮、并行度 1，独立随机盐）。登录保留旧密码规则，PBKDF2-SHA256 或不足 72 字节的 bcrypt 密码验证成功后，在用户锁内核对原摘要再升级。bcrypt 的截断边界有歧义，达到或超过 72 字节须主动改密才能迁移。摘要升级不代替 MFA。密码计算放在阻塞任务池，每个进程最多并行 4 个，等待许可超过 2 秒返回忙。见 [services/account/src/identity.rs](../services/account/src/identity.rs)。
 
 ### 3.2 密码和 Google 两个入口
 
@@ -217,7 +217,7 @@ sequenceDiagram
 - 标准 TOTP，发行方 LightningX，HMAC-SHA1，6 位，30 秒一步。前端将验证码作为字符串提交，保留开头的零。
 - 服务端计算当前时间步及相邻前后各一步，优先匹配较新的时间步。只接受严格大于该用户 `last_step` 的步号。验证成功并提交后，同一步的动态码不能在另一网关、登录或敏感操作中再次使用。
 - 例如刚确认绑定就立即修改安全设置，手机可能仍显示刚才的码。等它刷新后再提交。若手机时钟提前导致服务端已接受下一步，后续也须超过已记录步号。
-- 服务器需要用种子重算动态码。种子以 AES-256-GCM 加密，用户 ID 作为附加认证数据。所有实例必须持有同一份 `ACCOUNT_TOTP_KEY`。数据库备份无法单独恢复验证器。
+- 服务器需要用种子重算动态码。种子以 AES-256-GCM 加密，用户 ID 作为附加认证数据。所有实例必须共享相同的版本化密钥环。数据库备份无法单独恢复验证器。
 - 恢复码每组 10 枚，每枚 10 个字符。校验时去除连字符并转大写，数据库只保存与用户关联的带密钥摘要。使用时在事务中删除匹配记录。验证器锁定时恢复码也不能绕过锁定。
 
 ### 5.3 手机丢失、换机和恢复码不足
@@ -335,6 +335,7 @@ sequenceDiagram
 | [migrations/073_trading_directory.sql](../migrations/073_trading_directory.sql) | 交易账户归属及 ID 约束 |
 | [migrations/074_account_admin.sql](../migrations/074_account_admin.sql) | 系统身份、管理变更和保险基金批次流水 |
 | [migrations/075_account_tiers_coins.sql](../migrations/075_account_tiers_coins.sql) | 用户等级覆盖和测试币领取历史 |
+| [migrations/077_account_security_upgrade.sql](../migrations/077_account_security_upgrade.sql) | 验证器密钥版本、Passkey、挑战和用户历史索引 |
 | [migrations/076_google_totp.sql](../migrations/076_google_totp.sql) | 新增 `account_totp.pending_sid`，将 Google 待确认绑定限制在发起会话，启用后清空 |
 
 ### 9.2 配置和上线检查
@@ -438,3 +439,27 @@ python3 scripts/enable-gmail.py
 邮件改动 `eac02167` 在隔离 SMTP 环境验证了 STARTTLS、认证、发码和跨网关确认，同时验证了拒绝明文和不可信证书。脚本 `cb4aca5d` 的测试见 [scripts/test_enable_gmail.py](../scripts/test_enable_gmail.py)，使用模拟 SMTP。服务端邮箱验证回归见 [services/pri-gateway/tests/email_provider.py](../services/pri-gateway/tests/email_provider.py)。
 
 本次文档核对不代表已完成真实手机扫码、Google 生产登录、真实邮件送达、生产 Nginx 分流或灾备恢复演练。上线前应在授权的预发布环境对这些路径分别验收。
+
+## 敏感操作与 Passkey
+
+[services/account/src/step_up.rs](../services/account/src/step_up.rs) 按操作统一检查密码、动态码、恢复码和专用邮箱码。新增操作应显式选择策略，处理器仍负责锁定本人、核对操作凭据和写入审计。创建 API Key 需要密码和动态码，吊销需要动态码。恢复码不能替代这两项的动态码。首次设密和增删 Passkey 在已启用验证器时要求动态码，未启用时要求对应用途的邮箱码。
+
+为全部副本设置相同的 `ACCOUNT_WEBAUTHN_ORIGIN`，填写浏览器实际访问的 HTTPS 来源，例如 `https://trade.example.com`。本地可用 `http://localhost:5174`。一次部署只接受一个来源，主机名是 RP ID。未配置时关闭注册和登录，可查询或删除已有凭据。浏览器需要支持 WebAuthn JSON 接口。
+
+- 在安全中心管理 Passkey。账户先验证邮箱。用 `POST /api/pri/v1/auth/passkeys/register/start` 取得挑战，再将浏览器创建的可发现凭据、ticket 和 code 送至同路径的 `finish`。绑定当前会话及安全版本。增删成功时撤销其他会话、暂停提现 24 小时。
+- 登录使用 `POST /api/pri/v1/auth/passkeys/login/start` 和对应的 `finish`，校验签名、用户验证标志、凭据归属及计数。挑战保存在共享 PostgreSQL，限时 2 分钟，绑定来源和浏览器。签名通过后仍走已有登录检查与 MFA。管理使用 `GET` 和 `DELETE /api/pri/v1/auth/passkeys`。
+- 在 `/account/security/history` 查看自己的登录结果和安全操作。接口 `GET /api/pri/v1/auth/history?before=<id>` 按 ID 倒序每页最多 50 条，第一页省略 before。仅返回允许的事件、时间及已记录的 IP 和浏览器，不返回原始审计详情。无法归属到用户的请求不展示。
+
+## 密钥轮换与升级顺序
+
+先应用迁移 077，再升级全部账户副本。旧程序不能验证 Argon2id，切换写入后不可直接回滚到仅认识旧摘要的程序。升级前备份数据库及独立密钥，确保所有登录入口使用支持新摘要的实例。更新 pri-gateway、Nginx 私有路由和 web-exchange 后再开放 Passkey。
+
+1. 原有 `ACCOUNT_TOTP_KEY` 默认对应版本 1。为新版本生成独立的 32 字节随机密钥，以 64 位小写十六进制通过密钥管理系统注入 `ACCOUNT_TOTP_KEY_2`。不要覆盖旧版本。
+2. `ACCOUNT_TOTP_CONFIG` 指向私有 JSON 文件。先在每个副本配置 `{"active":1,"keys":{"1":"ACCOUNT_TOTP_KEY","2":"ACCOUNT_TOTP_KEY_2"}}`，确认每台的版本和密钥一致后，再将 active 改为 2 并滚动重启。启动时每个已有版本抽取一条密文验证。
+3. 后台每批最多重加密 100 行，跳过已锁行，只更新密文和版本。用户无需重新扫码。检查 `account_totp_rotation_pending` 和 `SELECT key_version,count(*) FROM account_totp GROUP BY key_version`。全部副本切换、旧版本归零后才可从在线配置移除旧密钥。备份保留期内仍需保管对应历史密钥。若失败，恢复正确的密钥环并重启，不可手改数据库版本。
+
+## 邮件可观测性与本地捕获
+
+Prometheus 使用 job 名 `account-service` 抓取各副本内网 `/metrics`。在 rule_files 加载 [ops/alerts/exchange_alerts.yml](../ops/alerts/exchange_alerts.yml)，由 Alertmanager 处理 warning 和 page。不要经公网转发指标。失败、过期、配置不可用、积压、限频和密钥轮换失败分别告警。sent 只表示服务商接受或本地写入成功，不能确认进收件箱。限频计数反映应用拦截，供应商拒绝计入投递失败。队列指标只覆盖异步安全通知，多副本共享队列时取最大值，不能求和。
+
+开发或自动化测试可设置 `EXCHANGE_ENV=test` 或 `development`，用 `mktemp -d` 创建独立的 0700 目录。让 `ACCOUNT_MAIL_CONFIG` 指向 `{"mail":{"provider":"capture","directory":"/absolute/private/test-directory"}}`。服务只写 0600 的 JSON 文件，含 to、subject 和 text，不连接邮件服务。文件包含真实可用的测试验证码，只连接隔离测试库，测试后删除目录。未显式选择开发或测试环境时拒绝启动此模式。

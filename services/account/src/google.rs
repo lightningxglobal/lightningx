@@ -95,12 +95,7 @@ pub(super) async fn set_password(
 ) -> Result<Json<Value>> {
     let (actor, mut tx) = authorize(&s.db, &h).await?;
     require_passwordless(&mut tx, actor.uid).await?;
-    if totp::enabled(&mut tx, actor.uid).await? {
-        tx = totp::check(tx, actor.uid, &req.totp, totp::Proof::Required).await?;
-    } else {
-        tx = email::check(tx, actor.uid, "password_set", &req.email_code).await?;
-        email::consume(&mut tx, actor.uid, "password_set").await?;
-    }
+    let mut tx = Action::SetPassword.check(tx, actor.uid, None, &req.totp, &req.email_code).await?;
     let hash = identity::hash(req.new_password).await?;
     let updated = sqlx::query(
         "UPDATE users SET password_hash=$1,updated_at=now(),failed_logins=0,
@@ -315,9 +310,8 @@ pub async fn link(
 ) -> Result<Json<Value>> {
     let claims = req.verify().await?;
     let (actor, tx) = authorize(&s.db, &h).await?;
-    let mut tx = sessions::prove(tx, actor.uid, req.password.take().ok_or(Failure::Input)?).await?;
+    let mut tx = Action::LinkGoogle.check(tx, actor.uid, req.password.take(), &req.totp, "").await?;
     req.consume(&mut tx, &claims, Some(&actor.sid)).await?;
-    let mut tx = totp::check(tx, actor.uid, &req.totp, totp::Proof::Current).await?;
     let n = sqlx::query(
         "UPDATE users SET google_sub=$1,email_verified_at=now() WHERE id=$2
         AND lower(btrim(email))=$3 AND google_sub IS NULL",

@@ -79,8 +79,7 @@ pub async fn create(
     let id = if let Some(id) = settings::previous(&mut tx, a.uid, kind, op, &fp).await? {
         id
     } else {
-        tx = sessions::prove(tx, a.uid, r.password).await?;
-        tx = totp::check(tx, a.uid, &r.totp, totp::Proof::Required).await?;
+        tx = Action::CreateKey.check(tx, a.uid, Some(r.password), &r.totp, "").await?;
         let id = data_encoding::HEXLOWER.encode(&uuid::Uuid::new_v4().as_bytes()[..12]);
         sqlx::query("INSERT INTO account_public_keys(key_id,user_id,public_key,scope,ip_allowlist,label,trading_id) VALUES ($1,$2,$3,$4,$5,$6,$7)")
  .bind(&id).bind(a.uid).bind(pk).bind(r.scope).bind(r.ip_allowlist).bind(r.label).bind(a.trading).execute(&mut *tx).await?;
@@ -126,7 +125,7 @@ pub async fn revoke(
     .ok_or(Failure::NotFound)?;
     if active {
         let code = body.map(|v| v.0.totp).unwrap_or_default();
-        tx = totp::check(tx, a.uid, &code, totp::Proof::Required).await?;
+        tx = Action::RevokeKey.check(tx, a.uid, None, &code, "").await?;
         disable(&mut tx, a.uid, Some(&id.key_id)).await?;
         audit(&mut tx, a.uid, "key_revoked").await?;
     }

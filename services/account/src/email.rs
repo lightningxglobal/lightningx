@@ -48,6 +48,8 @@ pub use super::mail::Mail;
 impl Mail {
     pub async fn deliver(&self, to: &str, purpose: &str, code: &str) -> Result<()> {
         let (title, minutes) = match purpose {
+            "passkey_add" => ("Add a passkey", 5),
+            "passkey_remove" => ("Remove a passkey", 5),
             "password_set" => ("Set your first password", 5),
             "reset" => ("Password reset", 15),
             "totp_confirm" => ("Enable authenticator", 5),
@@ -105,6 +107,7 @@ pub async fn prepare(tx: &mut Tx, uid: i64, purpose: &str) -> Result<(String, St
     .fetch_one(&mut **tx)
     .await?;
     if limited {
+        metrics::THROTTLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Err(Failure::Limited);
     }
     let code = if reset { random_hex()? } else { otp()? };
@@ -232,7 +235,7 @@ pub async fn reset(
     if !valid {
         return Err(Failure::Input);
     }
-    let mut tx = totp::check(tx, uid, &req.code, totp::Proof::OrRecovery).await?;
+    let mut tx = Action::ResetPassword.check(tx, uid, None, &req.code, "").await?;
     consume(&mut tx, uid, "reset").await?;
     replace_password(&mut tx, uid, &hash).await?;
     audit(&mut tx, uid, "password_reset").await?;
@@ -298,7 +301,7 @@ pub async fn send_otp(
 ) -> Result<Json<Value>> {
     if !matches!(
         req.action.as_str(),
-        "totp_confirm" | "totp_disable" | "email_change" | "password_set"
+        "totp_confirm" | "totp_disable" | "email_change" | "password_set" | "passkey_add" | "passkey_remove"
     ) {
         return Err(Failure::Input);
     }
@@ -309,6 +312,9 @@ pub async fn send_otp(
         if totp::enabled(&mut tx, actor.uid).await? {
             return Err(Failure::Unauthorized);
         }
+    }
+    if matches!(req.action.as_str(), "passkey_add" | "passkey_remove") && totp::enabled(&mut tx, actor.uid).await? {
+        return Err(Failure::Unauthorized);
     }
     let (address, code) = prepare(&mut tx, actor.uid, &req.action).await?;
     tx.commit().await?;

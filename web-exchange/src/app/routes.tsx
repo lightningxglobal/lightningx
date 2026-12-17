@@ -3,7 +3,7 @@
 import { lazy, Suspense, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, Navigate } from 'react-router'
-import { ApiKeysPage, LoginPage, OverviewPage, RegisterPage, ResetPasswordPage, SecurityPage, TradingAccountsPage, UnfreezePage, VerifyEmailPage } from '../features/account/pages'
+import { ApiKeysPage, LoginPage, OverviewPage, RegisterPage, ResetPasswordPage, SecurityHistoryPage, SecurityPage, TradingAccountsPage, UnfreezePage, VerifyEmailPage } from '../features/account/pages'
 import { HomePage } from '../features/home/pages'
 import { AssetsPage, FuturesPnlPage, HistoryFillsPage, HistoryLedgerPage, HistoryOrdersPage } from '../features/assets/pages'
 import { MarketsPage } from '../features/market/pages'
@@ -61,6 +61,7 @@ export const ROUTES: readonly RouteDef[] = [
     children: [
       { path: '', access: 'auth', element: <Navigate to={PATHS.overview} replace /> },
       { path: 'overview', access: 'auth', element: <OverviewPage /> },
+      { path: 'security/history', access: 'auth', element: <SecurityHistoryPage /> },
       { path: 'security', access: 'auth', element: <SecurityPage /> },
       { path: 'pnl', access: 'auth', element: <FuturesPnlPage /> },
       { path: 'trading-accounts', access: 'auth', element: <TradingAccountsPage /> },

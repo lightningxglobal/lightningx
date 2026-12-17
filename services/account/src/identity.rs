@@ -56,29 +56,13 @@ pub fn login(raw: &str) -> Result<String> {
     Ok(name)
 }
 
-pub fn acceptable(value: &str, strong: bool) -> bool {
-    (8..=128).contains(&value.len())
-        && (!strong
-            || (value.bytes().any(|c| c.is_ascii_uppercase())
-                && value.bytes().any(|c| c.is_ascii_digit())
-                && !matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "password"
-                        | "password1"
-                        | "password123"
-                        | "passw0rd"
-                        | "p@ssw0rd"
-                        | "12345678"
-                        | "123456789"
-                        | "qwerty123"
-                        | "qwerty1234"
-                        | "letmein1"
-                        | "welcome1"
-                        | "admin123"
-                        | "iloveyou1"
-                        | "abc12345"
-                        | "1q2w3e4r"
-                )))
+pub fn acceptable(value: &str) -> bool {
+    value.len() <= 128 && value.chars().count() >= 8
+        && value.bytes().any(|c| c.is_ascii_uppercase())
+        && value.bytes().any(|c| c.is_ascii_lowercase())
+        && value.bytes().any(|c| c.is_ascii_digit())
+        && value.bytes().any(|c| c.is_ascii_punctuation())
+        && !value.eq_ignore_ascii_case("p@ssw0rd")
 }
 
 async fn bounded<T: Send + 'static>(
@@ -100,30 +84,23 @@ async fn bounded<T: Send + 'static>(
 const COST: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
 
 pub async fn hash(value: String) -> Result<String> {
-    if !acceptable(
-        &value,
-        std::env::var("EXCHANGE_ENV").as_deref() == Ok("production"),
-    ) {
+    if !acceptable(&value) {
         return Err(Failure::Input);
     }
+    derive(value).await
+}
+
+// Legacy passwords may predate the current policy.
+pub async fn derive(value: String) -> Result<String> {
     bounded(move || {
         let mut salt = [0; 16];
         SystemRandom::new()
             .fill(&mut salt)
             .map_err(|_| Failure::Busy)?;
-        let mut out = [0; 32];
-        pbkdf2::derive(
-            pbkdf2::PBKDF2_HMAC_SHA256,
-            COST,
-            &salt,
-            value.as_bytes(),
-            &mut out,
-        );
-        Ok(format!(
-            "pbkdf2-sha256:600000:{}:{}",
-            HEXLOWER.encode(&salt),
-            HEXLOWER.encode(&out)
-        ))
+        use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+        let salt = SaltString::encode_b64(&salt).map_err(|_| Failure::Internal)?;
+        Argon2::default().hash_password(value.as_bytes(), &salt)
+            .map(|v| v.to_string()).map_err(|_| Failure::Internal)
     })
     .await
 }
@@ -133,6 +110,11 @@ pub async fn verify(value: String, stored: String) -> Result<bool> {
         return Ok(false);
     }
     bounded(move || {
+        if stored.starts_with("$argon2id$") {
+            use argon2::{Argon2, PasswordHash, PasswordVerifier};
+            let hash = PasswordHash::new(&stored).map_err(|_| Failure::Internal)?;
+            return Ok(Argon2::default().verify_password(value.as_bytes(), &hash).is_ok());
+        }
         if stored.starts_with("$2") {
             return Ok(bcrypt::verify(value, &stored).unwrap_or(false));
         }
@@ -146,8 +128,12 @@ pub async fn verify(value: String, stored: String) -> Result<bool> {
                 ))
             })
             .filter(|(s, h)| s.len() == 16 && h.len() == 32);
-        let known = hash.is_some();
-        let (salt, expected) = hash.unwrap_or_else(|| (vec![0; 16], vec![0; 32]));
+        let Some((salt, expected)) = hash else {
+            let mut dummy = [0; 32];
+            argon2::Argon2::default().hash_password_into(value.as_bytes(), &[0; 16], &mut dummy)
+                .map_err(|_| Failure::Internal)?;
+            return Ok(false);
+        };
         Ok(pbkdf2::verify(
             pbkdf2::PBKDF2_HMAC_SHA256,
             COST,
@@ -155,8 +141,7 @@ pub async fn verify(value: String, stored: String) -> Result<bool> {
             value.as_bytes(),
             &expected,
         )
-        .is_ok()
-            && known)
+        .is_ok())
     })
     .await
 }
@@ -188,17 +173,21 @@ mod tests {
 
     #[test]
     fn password_rules_reject_common_secrets_and_length_overflow() {
-        assert!(!acceptable("Password123", true));
-        assert!(!acceptable("onlylower1", true));
-        assert!(!acceptable("OnlyLetters", true));
-        assert!(!acceptable(&"Aa1".repeat(43), true));
-        assert!(acceptable("ValueNotOnList9", true));
+        assert!(!acceptable("Password123"));
+        assert!(!acceptable("onlylower1"));
+        assert!(!acceptable("OnlyLetters"));
+        assert!(!acceptable(&"Aa1".repeat(43)));
+        for weak in ["12345678", "NoSymbol12", "NoDigits!", "lowercase1!", "UPPERCASE1!", "Aa1!中", "Aa1     "] {
+            assert!(!acceptable(weak), "{weak}");
+        }
+        assert!(acceptable("Abcdef1!"));
     }
 
     #[tokio::test]
     async fn password_tail_is_significant_after_bcrypt_limit() {
-        let value = "A1b".repeat(32);
+        let value = "A1b!".repeat(25);
         let stored = hash(value.clone()).await.unwrap();
+        assert!(stored.starts_with("$argon2id$"));
         assert!(verify(value.clone(), stored.clone()).await.unwrap());
         assert!(!verify(value + "x", stored).await.unwrap());
     }

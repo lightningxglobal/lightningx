@@ -26,9 +26,15 @@ mod keys;
 mod directory;
 mod admin;
 mod totp;
+mod totp_keys;
+mod passkeys;
+mod history;
+mod step_up;
+use step_up::Action;
 mod login_mfa;
 mod email;
 mod mail;
+mod metrics;
 mod google;
 mod identity;
 mod profile;
@@ -43,6 +49,7 @@ use state::*;
 fn router(state: AppState) -> Router {
     Router::new()
         .nest("/internal/v1/account",admin::routes())
+        .route("/metrics",get(metrics::scrape))
         .route("/api/subaccounts",get(directory::list).post(directory::create))
         .route("/api/api-keys",get(keys::list).post(keys::create).delete(keys::revoke))
         .route("/api/auth/unfreeze/request",post(email::request_unfreeze))
@@ -53,6 +60,12 @@ fn router(state: AppState) -> Router {
         .route("/api/auth/anti-phishing",get(settings::phrase).put(settings::set_phrase))
         .route("/api/auth/withdrawal-addresses",get(settings::addresses).post(settings::add))
         .route("/api/auth/withdrawal-addresses/:id",axum::routing::delete(settings::remove))
+        .route("/api/auth/history",get(history::list))
+        .route("/api/auth/passkeys",get(passkeys::list).delete(passkeys::remove))
+        .route("/api/auth/passkeys/register/start",post(passkeys::register_start))
+        .route("/api/auth/passkeys/register/finish",post(passkeys::register_finish))
+        .route("/api/auth/passkeys/login/start",post(passkeys::login_start))
+        .route("/api/auth/passkeys/login/finish",post(passkeys::login_finish))
         .route("/api/auth/login/mfa",post(login_mfa::complete))
         .route("/api/auth/totp/enroll",post(totp::enroll))
         .route("/api/auth/totp/confirm",post(totp::confirm))
@@ -102,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
             && std::env::var("RESEND_API_KEY").as_deref()==Ok("fixture"), "invalid test provider configuration");
     }
     mail::initialize()?;
+    passkeys::initialize()?;
     tracing_subscriber::fmt::init();
     lightning_infra::util::install_panic_hook();
 
@@ -122,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
+    totp_keys::start(db.clone()).await?;
     notice::start(db.clone());
     let app = router(AppState { db }).layer(cors);
     let host = std::env::var("ACCOUNT_HOST").unwrap_or_else(|_| "127.0.0.1".into());

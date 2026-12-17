@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+argon2 = "0.5"
+webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
 regex = "1"
 ipnet = "2"
@@ -24,7 +26,7 @@ axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tower-http.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["uuid"] }
 redis.workspace = true
 anyhow.workspace = true
 

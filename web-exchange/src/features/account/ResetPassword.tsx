@@ -7,7 +7,7 @@ import { Link } from 'react-router'
 import { confirmPasswordReset, requestPasswordReset } from '../../api/auth'
 import { PATHS } from '../../app/paths'
 import { usePageTitle } from '../../shared/hooks/usePageTitle'
-import { AuthCard, OTP_RE, passwordBytes, RECOVERY_RE } from './common'
+import { AuthCard, OTP_RE, strongPassword, RECOVERY_RE } from './common'
 import { OpBody } from './OpForm'
 
 export function ResetPasswordPage() {
@@ -41,7 +41,7 @@ export function ResetPasswordPage() {
           intro={<p className="muted">{t('reset.requested')}</p>}
           fields={[
             { name: 'token', label: t('reset.token'), check: (v) => (/^[0-9a-f]{32}$/.test(v.trim()) ? undefined : t('reset.tokenFormat')) },
-            { name: 'next', label: t('reset.newPassword'), secret: true, autoComplete: 'new-password', check: (v) => (passwordBytes(v) < 8 || passwordBytes(v) > 128 ? t('validate.passwordLength') : undefined) },
+            { name: 'next', hint: t('validate.passwordPolicy'), label: t('reset.newPassword'), secret: true, autoComplete: 'new-password', check: (v) => (!strongPassword(v) ? t('validate.passwordPolicy') : undefined) },
             { name: 'again', label: t('reset.newPasswordAgain'), secret: true, autoComplete: 'new-password', check: (v, all) => (v === all['next'] ? undefined : t('validate.mismatch')) },
             { name: 'code', label: t('reset.code'), optional: true, hint: t('reset.codeHint'), autoComplete: 'one-time-code', check: (v) => (OTP_RE.test(v) || RECOVERY_RE.test(v) ? undefined : t('validate.codeFormat')) },
           ]}

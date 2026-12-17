@@ -35,7 +35,7 @@ pub async fn begin(mut tx: Tx, h: &HeaderMap, user: &User) -> Result<Json<Value>
     let totp = totp::enabled(&mut tx, uid).await?;
     let Some(factor) = login_factor(totp, unfamiliar) else {
         let grant = sessions::issue(&mut tx, h, user).await?;
-        audit(&mut tx, uid, "login_ok").await?;
+        history::login(&mut tx, uid, &h, "login_ok").await?;
         tx.commit().await?;
         return Ok(Json(grant));
     };
@@ -144,7 +144,7 @@ pub async fn complete(
         .fetch_one(&mut *tx)
         .await?;
     let grant = sessions::issue(&mut tx, &h, &user).await?;
-    audit(&mut tx, uid, "login_mfa").await?;
+    history::login(&mut tx, uid, &h, "login_mfa").await?;
     tx.commit().await?;
     Ok(Json(grant))
 }

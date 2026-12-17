@@ -4,10 +4,10 @@ from contextlib import AsyncExitStack
 import json
 from pathlib import Path
 import secrets
-import socket
 import time
 from urllib.request import Request, urlopen
 
+from matcher_admin import Pair
 from run_gateway_oms_smoke import free_ports, wait_for
 
 
@@ -61,11 +61,7 @@ class Halt:
         wait_for(lambda: (self.root/"wal/10000.origin/0.sbe").exists(), "primary origin", children)
 
     def matcher(self, slot):
-        with socket.socket(socket.AF_UNIX) as client:
-            client.settimeout(2)
-            client.connect(str(self.root/"ctl"/f"{slot}.BTC_USDT.sock"))
-            client.sendall(b'{"cmd":"status"}\n')
-            return json.loads(client.makefile("rb").readline())["ok"]
+        return self.pair.call(slot, "BTC_USDT")
 
     def observe(self, version, children):
         def reached():
@@ -105,6 +101,15 @@ class Halt:
         return item
 
     def exercise(self, ports, credentials, children, sql, url, cookie, csrf, origin, totp):
+        self.pair = Pair(dict(control_dir=self.root/"ctl", symbols=["BTC_USDT"], versions={},
+                              environment=dict(MATCHER_WAL_DIR=str(self.root/"wal"), MATCHER_WAL_HISTORY="711"),
+                              workers={s:dict(MATCHER_DR_DIR=str(self.root/s)) for s in "ab"}))
+        with self.pair.guard:
+            wait_for(lambda: all(not self.matcher(slot)["primary"] for slot in "ab"), "empty pair",children)
+            assert self.pair.do(dict(id="init", action="bootstrap", slot="a", epoch=0))["phase"] == "done"
+            return self.check(ports, credentials, children, sql, url, cookie, csrf, origin, totp)
+
+    def check(self, ports, credentials, children, sql, url, cookie, csrf, origin, totp):
         instrument = self.observe(1, children)["instrument_id"]
 
         def transition(action, version):

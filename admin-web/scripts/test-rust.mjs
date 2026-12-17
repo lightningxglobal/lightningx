@@ -282,6 +282,40 @@ try {
       return applied.receipt
     }
   }
+  const snapshot = async () => (await (await client.get(url + '/instruments')).json()).catalog
+  const initial = await snapshot()
+  const assetId = code => initial.assets.find(a => a.code === code && a.active).asset_id
+  const underlying = assetId('TSTX')
+  const quote = assetId('USDT')
+  const draft = {
+    symbol: 'TSTX_USDT', display_name: 'Test perpetual', product_type: 'PERPETUAL', payoff_type: 'LINEAR',
+    underlying_asset_id: underlying, quote_asset_id: quote, settlement_asset_id: quote, margin_asset_id: quote,
+    multiplier_asset_id: underlying, multiplier: '1', qty_unit: 'BASE_ASSET', price_scale: 2, qty_scale: 6,
+    matcher_instance_id: 1, rules: { tick_size: '0.05', min_price: '0.1', limit_qty_step: '0.001',
+      limit_min_qty: '0.002', market_qty_step: '0.001', market_min_qty: '0.001' },
+  }
+  let instrumentId
+  let change
+  const lifecycle = [
+    ['', 'PRELISTED', 'HALTED'], ['list', 'LISTED', 'OPEN'], ['close-only', 'LISTED', 'CLOSE_ONLY'],
+    ['resume', 'LISTED', 'OPEN'], ['halt', 'LISTED', 'HALTED'], ['delist', 'DELISTED', 'HALTED'],
+  ]
+  for (const [index, [action, expected, mode]] of lifecycle.entries()) {
+    if (index % 2 === 0) change = await operator('catalog.admin' + index)
+    const path = action ? 'instruments/' + instrumentId + '/' + action : 'instruments'
+    const version = initial.version + index
+    const result = await change(path, { version, body: action ? {} : draft })
+    instrumentId ??= result.instrument.instrument_id
+    assert.equal(result.version, version + 1)
+    const live = await snapshot()
+    assert.equal(live.version, result.version)
+    const rows = live.instruments.filter(i => i.symbol === draft.symbol)
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].instrument_id, instrumentId)
+    assert.deepEqual([rows[0].lifecycle, rows[0].trading_mode], [expected, mode])
+  }
+  assert.equal(catalogSql('SELECT count(*) FROM catalog_operation_receipts'), '8')
+  console.log('Instrument creation, listing, close-only, resume, halt, delisting and gRPC readback passed')
   const freeze = await operator('freeze.admin')
   assert.equal((await freeze('users/90001/freeze')).admin_frozen, true)
   const thaw = await freeze('users/90001/unfreeze')

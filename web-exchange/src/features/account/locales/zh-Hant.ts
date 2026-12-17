@@ -5,7 +5,7 @@ export default {
     limited: 'Too many requests. Please wait before trying again.',
     linked: '已使用 Gmail 登入',
     setPassword: 'Set password',
-    passwordHint: 'Verify with Google. Other sessions will end and withdrawals will pause for 24 hours.',
+    passwordHint: 'Google sign-in stays available. Other sessions will be signed out and withdrawals paused for 24 hours.',
     passwordSaved: 'Password set.',
     verify: '使用 Google 登入',
     link: 'Link Gmail',

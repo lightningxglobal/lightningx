@@ -35,8 +35,7 @@ pub(super) fn requires_token(path: &str, method: &Method) -> Option<Result<bool,
         | "/api/auth/password/reset/confirm"
         | "/api/auth/login" | "/api/auth/register" => (method == Method::POST, false),
         "/api/auth/sessions" => (method == Method::GET, true),
-        "/api/auth/google/password/nonce"
-        | "/api/auth/google/password"
+        "/api/auth/google/password"
         | "/api/auth/google/totp/nonce"
         | "/api/auth/google/link/nonce"
         | "/api/auth/google/link"
@@ -178,9 +177,7 @@ pub(super) fn admin_path(path:&str,method:&Method)->bool{
 
 #[test]
 fn google_password_requires_session() {
-    for path in ["/api/auth/google/password/nonce", "/api/auth/google/password"] {
-        assert!(matches!(requires_token(path, &Method::POST), Some(Ok(true))));
-    }
+    assert!(matches!(requires_token("/api/auth/google/password", &Method::POST), Some(Ok(true))));
 }
 
 #[test]

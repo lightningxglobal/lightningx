@@ -24,7 +24,7 @@ function identity(): Promise<Identity> {
 }
 
 type Reauth = {
-  action: 'enroll' | 'regenerate' | 'disable' | 'password'
+  action: 'enroll' | 'regenerate' | 'disable'
   onProof: (proof: import('../../api/security').GoogleProof) => void | Promise<void>
 }
 
@@ -36,7 +36,7 @@ export function GoogleButton({ reauth, token, onLogin, onLinked, requireTotp }: 
   const [value, setValue] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
-  const path = reauth?.action === 'password' ? 'auth/google/password' : reauth ? 'auth/google/totp' : token ? 'auth/google/link' : 'auth/google'
+  const path = reauth ? 'auth/google/totp' : token ? 'auth/google/link' : 'auth/google'
   useEffect(() => {
     const target = node.current
     return () => { password.current = ''; target?.replaceChildren() }
@@ -49,7 +49,7 @@ export function GoogleButton({ reauth, token, onLogin, onLinked, requireTotp }: 
     setMessage('')
     let loadingGoogle = false
     try {
-      const { client_id, nonce, browser } = await read<Challenge>(path + '/nonce', token, reauth && reauth.action !== 'password' ? { action: reauth.action } : {})
+      const { client_id, nonce, browser } = await read<Challenge>(path + '/nonce', token, reauth ? { action: reauth.action } : {})
       loadingGoogle = true
       const sdk = await identity()
       if (node.current !== target) return

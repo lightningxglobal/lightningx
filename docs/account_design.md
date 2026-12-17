@@ -70,7 +70,7 @@ flowchart LR
 |---|---|
 | `POST auth/login` | 按登录名或邮箱查找，校验密码并在事务内复核用户状态。通过后进入统一 MFA 决策 |
 | `POST auth/google/nonce` → `POST auth/google` | 取得 client_id、nonce、browser。Google 组件使用 client_id 和 nonce，页面保留 browser。提交 Google ID token 到 credential 字段并带回 browser |
-| POST auth/google/password/nonce → POST auth/google/password | 仅已验证且未设密码的 Google 用户。安全中心首次设置密码时重新确认同一 Google 身份，挑战绑定操作、浏览器和当前会话，5 分钟有效。提交 google 对象（credential、browser）、new_password，已绑定验证器还必须提交六位 totp。保留 Google 登录、已启用的验证器与当前会话，撤销其他会话，提现暂停至少 24 小时。已设密码只能走改密或找回流程 |
+| POST auth/google/password | 仅限已登录、邮箱已验证且未设置密码的 Google 用户。无需再次登录 Google。提交 new_password 和六位验证码。已绑定验证器时必须使用新的 totp，不能用恢复码或邮件码替代。未绑定时先向 POST auth/email/otp/send 提交 `{"action":"password_set"}`，再用 email_code 提交五分钟内有效的专用邮件码。成功后保留 Google 登录、验证器和当前会话，撤销其他会话，暂停提现至少 24 小时，并排队发送安全提醒。已有密码只能走改密或找回流程 |
 | `POST auth/google/link/nonce` → `POST auth/google/link` | 已登录用户显式绑定。要求同一 SID、当前密码、同一邮箱及尚未绑定的 Google 身份。若已启用 TOTP，还须提供当前动态码，不能用恢复码代替 |
 
 Google 登录仅接受已验证的 `@gmail.com`。服务端用 Google 公钥校验 RS256、签发方、受众、有效期、签发时间和主体等字段，核对并一次性消费 5 分钟有效的 nonce 与浏览器挑战。后续按 Google 的 `sub` 识别用户。

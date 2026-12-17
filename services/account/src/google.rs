@@ -63,20 +63,27 @@ impl TotpAction {
     }
 }
 
-const FIRST_PASSWORD: &str = "password:set";
-
-pub(super) async fn password_nonce(
-    State(s): State<AppState>,
-    h: HeaderMap,
-) -> Result<Json<Value>> {
-    reauth_nonce(&s, &h, FIRST_PASSWORD).await
+pub(super) async fn require_passwordless(tx: &mut Tx, uid: i64) -> Result<()> {
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT password_hash='!google' AND email_verified_at IS NOT NULL
+         AND google_sub IS NOT NULL AND (locked_until IS NULL OR locked_until<=now())
+         FROM users WHERE id=$1",
+    )
+    .bind(uid)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !eligible {
+        return Err(Failure::Unauthorized);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FirstPassword {
-    google: Credential,
     new_password: String,
+    #[serde(default)]
+    email_code: String,
     #[serde(default)]
     totp: String,
 }
@@ -86,8 +93,14 @@ pub(super) async fn set_password(
     h: HeaderMap,
     JsonBody(req): JsonBody<FirstPassword>,
 ) -> Result<Json<Value>> {
-    let (actor, tx) = prove_passwordless(&s, &h, req.google, FIRST_PASSWORD).await?;
-    let mut tx = totp::check(tx, actor.uid, &req.totp, totp::Proof::Current).await?;
+    let (actor, mut tx) = authorize(&s.db, &h).await?;
+    require_passwordless(&mut tx, actor.uid).await?;
+    if totp::enabled(&mut tx, actor.uid).await? {
+        tx = totp::check(tx, actor.uid, &req.totp, totp::Proof::Required).await?;
+    } else {
+        tx = email::check(tx, actor.uid, "password_set", &req.email_code).await?;
+        email::consume(&mut tx, actor.uid, "password_set").await?;
+    }
     let hash = identity::hash(req.new_password).await?;
     let updated = sqlx::query(
         "UPDATE users SET password_hash=$1,updated_at=now(),failed_logins=0,

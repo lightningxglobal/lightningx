@@ -9,7 +9,6 @@ import {read, rust} from '../../api/rust/http'
 import { useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router'
-import type { GoogleProof } from '../../api/security'
 import { changeEmail, changePassword, freezeAccount, logoutAll, sendEmailChangeCode } from '../../api/security'
 import { PATHS } from '../../app/paths'
 import { useSession } from '../../app/session/SessionProvider'
@@ -26,29 +25,36 @@ import { recordSecurityKnown, useSecurityKnown } from './securityKnown'
 import { RecoveryDialog, TotpDialog, type Known } from './TwoStep'
 import { VerifyEmailFlow } from './VerifyEmail'
 
-function FirstPassword({ token, fields, onSaved }: { token: string; fields: FieldSpec[]; onSaved: () => void }) {
+function FirstPassword({ token, fields, totp, onSaved }: { token: string; fields: FieldSpec[]; totp: boolean; onSaved: () => void }) {
   const { t } = useTranslation('account')
-  const [proof, setProof] = useState<GoogleProof>()
+  const [sent, setSent] = useState(false)
   const [error, setError] = useState<unknown>(null)
-  if (!proof) return <>
-    <p>{t('google.passwordHint')}</p>
-    {error !== null && <ErrorNotice error={error} />}
-    <GoogleButton token={token} reauth={{ action: 'password', onProof: setProof }} />
-  </>
+  const [send, sending] = useAsyncAction(async () => {
+    setError(null)
+    try {
+      await read('auth/email/otp/send', token, { action: 'password_set' })
+      setSent(true)
+    } catch (err) {
+      setError(err)
+    }
+  })
   return <OpBody
     testId="first-password"
-    fields={fields}
+    intro={<p>{t('google.passwordHint')}</p>}
+    fields={[...fields, {
+      name: 'code', label: totp ? t('field.totp') : t('field.emailCode'), inputMode: 'numeric', autoComplete: 'one-time-code',
+      check: (v) => OTP_RE.test(v) ? undefined : t('validate.otpFormat'),
+    }]}
+    extra={!totp && <div className="acct-actions">
+      <Button type="button" size="sm" loading={sending} onClick={() => void send()}>{sent ? t('email.resendCode') : t('email.sendCode')}</Button>
+      {sent && <span className="muted">{t('email.codeSent')}</span>}
+      {error !== null && <ErrorNotice error={error} />}
+    </div>}
     requiredMessage={t('validate.required')}
     submitLabel={t('google.setPassword')}
     run={async (v) => {
-      try {
-        await read('auth/google/password', token, { google: proof, new_password: v['next'], totp: v['totp'] })
-        onSaved()
-      } catch (err) {
-        setError(err)
-        setProof(undefined)
-        throw err
-      }
+      await read('auth/google/password', token, { new_password: v['next'], [totp ? 'totp' : 'email_code']: v['code'] })
+      onSaved()
     }}
   />
 }
@@ -203,10 +209,7 @@ export function SecurityPage() {
       </section>
 
       {googleOnly && <LockDialog {...dlg('firstPassword')} title={t('google.setPassword')}>
-        <FirstPassword key={token} token={token} fields={totp ? [...newPasswordFields, {
-          name: 'totp', label: t('field.totp'), inputMode: 'numeric', autoComplete: 'one-time-code',
-          check: (v) => OTP_RE.test(v) ? undefined : t('validate.otpFormat'),
-        }] : newPasswordFields} onSaved={() => {
+        <FirstPassword key={token} token={token} fields={newPasswordFields} totp={!!totp} onSaved={() => {
           setOpen(null)
           setPasswordSet(true)
           toast({ kind: 'success', title: t('google.passwordSaved') })

@@ -7,7 +7,7 @@ const en: typeof zhHant = {
     limited: 'Too many requests. Please wait before trying again.',
     linked: 'Gmail linked',
     setPassword: 'Set password',
-    passwordHint: 'Verify with the same Google account. Google sign-in stays available. Other sessions will be signed out and withdrawals paused for 24 hours.',
+    passwordHint: 'Google sign-in stays available. Other sessions will be signed out and withdrawals paused for 24 hours.',
     passwordSaved: 'Password set. You can now sign in with Gmail or your email and password.',
     verify: 'Verify with Google',
     link: 'Link Gmail',

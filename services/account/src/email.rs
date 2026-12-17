@@ -63,6 +63,7 @@ impl Mail {
     }
     pub async fn deliver(&self, to: &str, purpose: &str, code: &str) -> Result<()> {
         let (title, minutes) = match purpose {
+            "password_set" => ("Set your first password", 5),
             "reset" => ("Password reset", 15),
             "totp_confirm" => ("Enable authenticator", 5),
             "totp_disable" => ("Disable authenticator", 5),
@@ -304,12 +305,18 @@ pub async fn send_otp(
 ) -> Result<Json<Value>> {
     if !matches!(
         req.action.as_str(),
-        "totp_confirm" | "totp_disable" | "email_change"
+        "totp_confirm" | "totp_disable" | "email_change" | "password_set"
     ) {
         return Err(Failure::Input);
     }
     let mail = Mail::configured()?;
     let (actor, mut tx) = authorize(&s.db, &h).await?;
+    if req.action == "password_set" {
+        google::require_passwordless(&mut tx, actor.uid).await?;
+        if totp::enabled(&mut tx, actor.uid).await? {
+            return Err(Failure::Unauthorized);
+        }
+    }
     let (address, code) = prepare(&mut tx, actor.uid, &req.action).await?;
     tx.commit().await?;
     mail.deliver(&address, &req.action, &code).await?;

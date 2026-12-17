@@ -17,7 +17,7 @@
 | google/nonce | 返回 client_id、nonce、browser。仅将 nonce 和 client_id 传入 Google 登录组件，browser 仅保留在当前页面内存。 |
 | google | 传 credential 和 browser。已验证 Gmail 首次登录创建账户，之后按 Google sub 登录。已有同邮箱的本地账户返回 409。 |
 | google/totp/nonce | 登录后申请一次性 Google 验证挑战，按会话和操作隔离。 |
-| google/password/nonce、google/password | 已登录的 Google 无密码用户首次设置密码。用独立挑战重新验证 Google，传 google 对象、new_password 和已启用时的六位 totp。保留当前会话和 Google 绑定，撤销其他会话，提现暂停 24 小时。 |
+| google/password | 已登录的 Google 无密码用户首次设置密码。传 new_password。已启用验证器时必须传新的六位 totp，未启用时传 password_set 专用邮件码 email_code。无需再次登录 Google。保留当前会话和 Google 绑定，撤销其他会话，提现暂停 24 小时。 |
 | google/link/nonce、google/link | 需要同一登录会话。绑定时另传本地 password，邮箱必须一致。 |
 | email/verify/send、email/verify/confirm | 需要登录，发送到当前账户邮箱，用六位 code 确认。有效 5 分钟，同用途 60 秒冷却，同地址每小时最多 10 封。错误 5 次锁 15 分钟。 |
 | password/reset/request | 传 email 或 username。成功仅表示受理，后台只向已验证且可用的账户发信。邮件投递失败后可在冷却结束后重试。 |
@@ -44,7 +44,7 @@
 以下接口均在 `/api/pri/v1/auth/` 下。除解冻请求和确认之外都需要登录。
 
 - POST `freeze` 使用密码和已启用的动态码，自冻后撤销全部会话和 API Key。POST `unfreeze/request` 和 `unfreeze/confirm` 通过密码、专用邮箱验证码、已启用的动态码或恢复码解冻。管理员冻结的账户无法自助解冻。
-- POST `email/otp/send` 的 action 可取 email_change、totp_confirm、totp_disable。POST `email/change` 需要新邮箱、当前密码、已启用的动态码和已验证原邮箱的专用验证码。两次变更至少间隔 24 小时，变更会清除旧 Gmail 绑定、旧会话和 API Key。
+- POST `email/otp/send` 的 action 可取 password_set、email_change、totp_confirm、totp_disable。POST `email/change` 需要新邮箱、当前密码、已启用的动态码和已验证原邮箱的专用验证码。两次变更至少间隔 24 小时，变更会清除旧 Gmail 绑定、旧会话和 API Key。
 - GET、PUT `notifications` 查看和修改通知偏好。只允许关闭 login_new_address 和 login_new_device。安全提醒按用户限频，每类 5 分钟最多一次，每小时最多 10 封。待发数据保存一小时，已发送后清空收件地址和防钓鱼码。无邮件配置时无法发送。
 - GET、PUT `anti-phishing` 读取或设置安全提醒中的 phrase，空字符串可清除。GET、POST `withdrawal-addresses` 查询或新增地址，DELETE `withdrawal-addresses/{id}` 软删除。写操作需 Idempotency-Key。设置短语和新增地址需密码和已启用的动态码。最多 50 个有效地址，历史总数最多 200 条。新地址 24 小时后可用。当前提供地址簿管理，尚未提供按地址 ID 提现。直接输入地址提现沿用原有规则。
 

@@ -7,6 +7,7 @@ import type { Order, Position, Funds } from './account'
 import { parseDecimalInput } from '../../shared/format/fixed'
 
 interface OrderRow extends Order {
+  margin_mode?: 'cross' | 'isolated' | null
   created_at: number
   type: string
   time_in_force: string
@@ -74,7 +75,7 @@ export async function orderView(row: OrderRow): Promise<OrderView> {
   const s = await rules(o.symbol)
   const qty = scaled(row.quantity, s.qtyScale),
     filledQty = scaled(row.filled_quantity, s.qtyScale)
-  return { ...o, price: scaled(row.price ?? '0', s.priceScale), qty, filledQty, remainingQty: qty - filledQty, errMsg: '' }
+  return { ...o, marginMode: row.margin_mode ?? undefined, price: scaled(row.price ?? '0', s.priceScale), qty, filledQty, remainingQty: qty - filledQty, errMsg: '' }
 }
 function historyFill(f: FillRow): HistoryFill {
   if (!['maker', 'taker'].includes(f.liquidity)) throw new Error('Invalid liquidity')

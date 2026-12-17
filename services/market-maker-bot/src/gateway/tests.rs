@@ -84,6 +84,7 @@ fn independent_pairs_ignore_repeats_and_replenish_only_filled_side() {
         .as_str()
         .unwrap();
     let fill = ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
+        margin_mode: Some(lightning_model::MarginKind::Cross),
         order_id: 1,
         client_order_id: Some(lightning_model::ClientOrderId::parse(client).unwrap()),
         status: Filled,
@@ -148,6 +149,7 @@ fn startup_waits_for_every_terminal_and_ignores_batch_acceptance() {
         (2, Filled, 0),
     ] {
         let reply = ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
+            margin_mode: Some(lightning_model::MarginKind::Cross),
             order_id: id,
             status,
             reason: None,
@@ -247,6 +249,7 @@ fn measures_first_open_and_each_accepted_entry_even_when_ack_arrives_last() {
     let batch = req["batch_id"].as_str().unwrap();
     books[0].sent(batch, sent);
     let open = ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
+        margin_mode: Some(lightning_model::MarginKind::Cross),
         order_id: 1,
         client_order_id: Some(
             lightning_model::ClientOrderId::parse(

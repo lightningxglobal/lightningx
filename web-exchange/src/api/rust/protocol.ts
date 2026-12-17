@@ -66,7 +66,12 @@ export function orderEvent(b: ArrayBuffer) {
   const filled = v.getFloat64(17, true)
   if (v.getUint8(0) !== 6 || n > 32 || b.byteLength !== 49 + n || !status || !Number.isFinite(filled) || filled < 0)
     throw new Error('Invalid order update')
-  return { id: v.getBigUint64(1, true).toString(), client: text(b, 49, n), status, filled, reason: v.getUint8(10) }
+  const mode = v.getUint8(12)
+  const version = v.getUint8(13)
+  if (!(version === 0 && mode === 0) && !(version === 1 && (mode === 1 || mode === 2)))
+    throw new Error('Invalid order margin mode')
+  const marginMode: 'cross' | 'isolated' | undefined = mode === 1 ? 'cross' : mode === 2 ? 'isolated' : undefined
+  return { marginMode, id: v.getBigUint64(1, true).toString(), client: text(b, 49, n), status, filled, reason: v.getUint8(10) }
 }
 
 // The gateway accepts JSON integers. Never round a 64-bit ID through a JS number.

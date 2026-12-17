@@ -170,9 +170,11 @@ pub(crate) fn run_order_send(
             let rest_waiter = pending_orders.remove(&coid);
             let mut first_reply_slot = None;
             let mut client_order_id = None;
+            let mut margin_mode = None;
             if let Some((_, mut meta)) = pending_meta.remove(&coid) {
                 first_reply_slot = meta.first_reply_slot.take();
                 client_order_id = meta.client_order_id;
+                margin_mode = meta.terms.flags.margin_mode();
                 release_rejected_reservation(
                     coid,
                     &meta,
@@ -189,7 +191,7 @@ pub(crate) fn run_order_send(
             }
             // The order has an id (`coid` is the OMS order id) and its row is
             // closed: the customer gets its final ORDER_UPDATE.
-            let rejection = || closed_order_frame(coid, client_order_id, reject_reason);
+            let rejection = || closed_order_frame(coid, client_order_id, margin_mode, reject_reason);
             if let Some(slot) = first_reply_slot {
                 slot.send((rejection(), coid));
             } else if let Some(tx) = user_tx.get(uid as i64) {
@@ -348,7 +350,8 @@ pub(crate) fn run_order_send(
                     let mut reject = |reason: OrderReason| {
                         let mut buf =
                             [0u8; lightning_transport::wire::ws_sbe::ORDER_UPDATE_MAX_LEN];
-                        let n = encode_closed_order(order_id, forwarded_coid, reason, &mut buf);
+                        let n = encode_closed_order(order_id, forwarded_coid,
+                            meta.terms().and_then(|t| t.flags.margin_mode()), reason, &mut buf);
                         if let Some(frame) =
                             CounterForwardWsFrame::new(user_id, order_id, &buf[..n])
                         {
@@ -554,6 +557,7 @@ pub(crate) fn run_order_send(
                                 let frame = closed_order_frame(
                                     order_id,
                                     fwd.meta.client_order_id(),
+                                    fwd.meta.terms().and_then(|t| t.flags.margin_mode()),
                                     OrderReason::SystemBusy,
                                 );
                                 let _ = tx.try_send((frame, order_id));
@@ -660,11 +664,13 @@ fn count_forward_refusal_without_row(order_id: u64, reason: &str) {
 fn encode_closed_order(
     order_id: u64,
     client_order_id: Option<lightning_model::ClientOrderId>,
+    margin_mode: Option<lightning_model::MarginKind>,
     reason: OrderReason,
     buf: &mut [u8; lightning_transport::wire::ws_sbe::ORDER_UPDATE_MAX_LEN],
 ) -> usize {
     lightning_transport::wire::ws_sbe::encode_order_update_into(
         &lightning_transport::wire::ws_sbe::WsOrderUpdate {
+            margin_mode,
             order_id,
             status: reason.status(),
             reason: Some(reason),
@@ -682,9 +688,10 @@ fn encode_closed_order(
 fn closed_order_frame(
     order_id: u64,
     client_order_id: Option<lightning_model::ClientOrderId>,
+    margin_mode: Option<lightning_model::MarginKind>,
     reason: OrderReason,
 ) -> Vec<u8> {
     let mut buf = [0u8; lightning_transport::wire::ws_sbe::ORDER_UPDATE_MAX_LEN];
-    let n = encode_closed_order(order_id, client_order_id, reason, &mut buf);
+    let n = encode_closed_order(order_id, client_order_id, margin_mode, reason, &mut buf);
     buf[..n].to_vec()
 }

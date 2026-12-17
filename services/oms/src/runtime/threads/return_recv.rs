@@ -444,6 +444,8 @@ pub(crate) fn run_return_recv(
                     let fill =
                         matches!(kind, OrderUpdateKind::PartialFill | OrderUpdateKind::Filled);
                     lightning_transport::wire::ws_sbe::WsOrderUpdate {
+                        margin_mode: ws_meta.as_ref().and_then(|m| m.terms.flags.margin_mode())
+                            .or_else(|| known_order.map(|m| m.margin_mode)),
                         order_id,
                         status,
                         reason,

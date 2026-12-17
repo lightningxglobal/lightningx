@@ -128,6 +128,7 @@ fn settle_staged(
             let mut frame = [0u8; ws_sbe::ORDER_UPDATE_MAX_LEN];
             let n = ws_sbe::encode_order_update_into(
                 &ws_sbe::WsOrderUpdate {
+                    margin_mode: Some(mode),
                     order_id: e.maker_id as u64,
                     status,
                     reason: None,

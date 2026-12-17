@@ -33,7 +33,7 @@ it('includes orders missing from PG in cancel-all and refuses an overlapping can
       priceScale: 2,
       qtyScale: 6,
     }, 13n)
-    session.live.apply({ id: '13', client: 'a', filled: 0, status: 'open', reason: 0 })
+    session.live.apply({ marginMode: 'cross', id: '13', client: 'a', filled: 0, status: 'open', reason: 0 })
     expect(openRows('jwt', [])).toHaveLength(1)
     const sent = session.cancelAll('BTC_USDT')
     await vi.waitFor(() => expect(sockets[0]!.send).toHaveBeenCalledWith('{"type":"batch_cancel","order_ids":[13]}'))

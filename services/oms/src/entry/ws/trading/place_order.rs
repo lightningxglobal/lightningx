@@ -200,6 +200,7 @@ pub(super) async fn ws_place_order(
                 crate::runtime::publish_owed(state.persist_pub.as_deref(), staged).await;
             }
             return Some(ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
+                margin_mode: terms.flags.margin_mode(),
                 order_id,
                 status: OrderStatus::Rejected,
                 reason: Some(OrderReason::SystemBusy),
@@ -328,6 +329,7 @@ pub(super) async fn ws_place_order(
             }
             // The order has an id and a row: it is closed, not refused.
             return Some(ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
+                margin_mode: terms.flags.margin_mode(),
                 order_id,
                 status: OrderStatus::Rejected,
                 reason: Some(OrderReason::SystemBusy),

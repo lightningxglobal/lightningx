@@ -162,6 +162,7 @@ export type LiquidityRole = (typeof LIQUIDITY_ROLES)[number]
 
 /** GET /api/v1/orders 的一行（线路形状，不是事件）。 */
 export interface OrderView {
+  marginMode?: 'cross' | 'isolated'
   exchOrderId: bigint
   clientOrderId: string
   symbol: string

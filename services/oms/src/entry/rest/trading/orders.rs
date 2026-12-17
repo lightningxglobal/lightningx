@@ -1279,8 +1279,8 @@ mod margin_tests {
         let (status, body) = json_body(response.await.unwrap()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            (&body["price"], &body["quantity"], &body["status"]),
-            (&json!("60000"), &json!("0.01"), &json!("open"))
+            (&body["price"], &body["quantity"], &body["status"], &body["margin_mode"]),
+            (&json!("60000"), &json!("0.01"), &json!("open"), &json!("cross"))
         );
     }
 

@@ -162,6 +162,7 @@ pub fn encode_order_submitted(order_id: u64, client_order_id: u64, ts: u64) -> V
 /// One order's state for an ORDER_UPDATE frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WsOrderUpdate {
+    pub margin_mode: Option<lightning_model::MarginKind>,
     pub order_id: u64,
     pub status: OrderStatus,
     pub reason: Option<OrderReason>,
@@ -182,7 +183,7 @@ pub const ORDER_UPDATE_FIXED_LEN: usize = 49;
 pub const ORDER_UPDATE_MAX_LEN: usize = ORDER_UPDATE_FIXED_LEN + ClientOrderId::MAX_LEN;
 
 /// ORDER_UPDATE = 6
-/// [order_id:u64][status:u8][reason:u8][coid_len:u8][_pad:5][filled_qty:f64]
+/// [order_id:u64][status:u8][reason:u8][coid_len:u8][mode:u8][mode_version:u8][_pad:3][filled_qty:f64]
 /// [last_fill_price:f64][ts_ms:u64][trade_id:u64][coid × coid_len]
 /// → 49 + coid_len B. `status` is an `OrderStatus` code, `reason` an
 /// `OrderReason` code (0 = none).
@@ -197,7 +198,9 @@ pub fn encode_order_update_into(u: &WsOrderUpdate, buf: &mut [u8; ORDER_UPDATE_M
     buf[9] = u.status.code();
     buf[10] = u.reason.map_or(0, |r| r.code());
     buf[11] = coid.len() as u8;
-    buf[12..17].fill(0);
+    buf[12] = u.margin_mode.map_or(0, |m| m as u8);
+    buf[13] = u.margin_mode.is_some() as u8;
+    buf[14..17].fill(0);
     buf[17..25].copy_from_slice(&u.filled_qty.to_le_bytes());
     buf[25..33].copy_from_slice(&u.last_fill_price.to_le_bytes());
     buf[33..41].copy_from_slice(&u.ts_ms.to_le_bytes());
@@ -569,6 +572,11 @@ pub fn decode_order_update(buf: &[u8]) -> Option<WsOrderUpdate> {
         _ => Some(ClientOrderId::parse(std::str::from_utf8(coid).ok()?).ok()?),
     };
     Some(WsOrderUpdate {
+        margin_mode: match (buf[12], buf[13]) {
+            (0, 0) => None,
+            (code, 1) => Some(lightning_model::MarginKind::from_code(code)?),
+            _ => return None,
+        },
         order_id: u64_at(1)?,
         status,
         reason,
@@ -991,6 +999,7 @@ mod tests {
     #[test]
     fn order_update_roundtrip_with_coid_and_reason() {
         let update = WsOrderUpdate {
+            margin_mode: Some(lightning_model::MarginKind::Isolated),
             order_id: 0x0102_0304_0506_0708,
             status: OrderStatus::Canceled,
             reason: Some(OrderReason::IocRemainder),
@@ -1005,7 +1014,15 @@ mod tests {
         assert_eq!(buf[0], ORDER_UPDATE);
         assert_eq!(&buf[1..9], &0x0102_0304_0506_0708u64.to_le_bytes());
         assert_eq!((buf[9], buf[10], buf[11]), (5, 3, 3));
-        assert_eq!(&buf[12..17], &[0; 5]);
+        assert_eq!(&buf[12..17], &[2, 1, 0, 0, 0]);
+        let mut other = buf.clone();
+        for (mode, version) in [(0, 1), (3, 1), (1, 0), (2, 2)] {
+            other[12] = mode;
+            other[13] = version;
+            assert_eq!(decode_order_update(&other), None);
+        }
+        other[12..14].fill(0);
+        assert_eq!(decode_order_update(&other).unwrap().margin_mode, None);
         assert_eq!(&buf[17..25], &0.25f64.to_le_bytes());
         assert_eq!(&buf[25..33], &50_000.5f64.to_le_bytes());
         assert_eq!(&buf[33..41], &1_700_000_000_123u64.to_le_bytes());

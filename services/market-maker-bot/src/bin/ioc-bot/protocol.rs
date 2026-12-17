@@ -79,6 +79,7 @@ mod tests {
 
     fn update(client: &str, status: OrderStatus) -> Vec<u8> {
         ws_sbe::encode_order_update(&ws_sbe::WsOrderUpdate {
+            margin_mode: Some(lightning_model::MarginKind::Cross),
             order_id: 42,
             client_order_id: Some(ClientOrderId::parse(client).unwrap()),
             status,

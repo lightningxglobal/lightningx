@@ -44,6 +44,7 @@ export class LiveOrders {
     this.live.set(id, {
       exchOrderId: id,
       clientOrderId: e.client,
+      marginMode: e.marginMode,
       symbol: draft.symbol,
       side: draft.side,
       type: draft.type,
@@ -64,7 +65,7 @@ export class LiveOrders {
     for (const [id, o] of this.live) {
       if (symbol && symbol !== o.symbol) continue
       const pg = merged.get(id)
-      if (!pg || pg.filledQty < o.filledQty) merged.set(id, pg ? { ...o, tsNs: pg.tsNs } : o)
+      if (!pg || pg.filledQty < o.filledQty) merged.set(id, pg ? { ...o, marginMode: pg.marginMode ?? o.marginMode, tsNs: pg.tsNs } : o)
     }
     return Array.from(merged.values())
   }

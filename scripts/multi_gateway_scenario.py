@@ -135,7 +135,10 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
                 else:
                     placed = http(gateway, uid, "POST", body=body)
                     assert placed["margin_mode"] == mode
-                assert (await expect(c, 6))[9] == (2 if uid == 5 else 4)
+                update = await expect(c, 6)
+                assert update[9] == (2 if uid == 5 else 4)
+                # c subscribes to user 5 on a separate gateway, including the maker fill.
+                assert update[12:14] == bytes([1 if maker_mode == "cross" else 2, 1])
             for ws, mode in [(b, maker_mode), (other, taker_mode)]:
                 code = 1 if mode == "cross" else 2
                 assert (await expect(ws, 18))[69:] == bytes([code])

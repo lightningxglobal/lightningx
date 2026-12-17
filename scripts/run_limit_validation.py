@@ -1,5 +1,8 @@
 """Run against isolated instances only. Uses the gateway/OMS baseline fixture."""
 import argparse
+import sys
+import base64
+from datetime import datetime, timezone
 import asyncio
 from contextlib import AsyncExitStack
 import hashlib
@@ -34,7 +37,9 @@ class Scenario:
         for key in list(env):
             if key.startswith(("LIMIT_", "WS_RL_")):
                 del env[key]
-        env.update(AERON_TERM_BUFFER_SPARSE_FILE="false", AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY="true")
+        # The macOS Aeron fallback writes zero to page starts even on existing logs.
+        env.update(AERON_TERM_BUFFER_SPARSE_FILE="false",
+                   AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY="false" if sys.platform == "darwin" else "true")
         if name.startswith(("gateway-", "oms-", "market-data-gateway")):
             if self.mode == "on":
                 env["LIMIT_POLICY_FILE"] = str(self.file)
@@ -66,9 +71,13 @@ class Scenario:
         limits = rates(3)
         limits["overrides"] = [dict(user_id=1001, orders_10s=67, orders_60s=67)]
         self.write("admin", {"order_rate_limit": limits})
-        self.keys = [secrets.token_hex(24) for _ in range(2)]
+        self.keys = [secrets.token_hex(12) for _ in range(2)]
         for key in self.keys:
-            sql(f"INSERT INTO api_keys(api_key,user_id) VALUES('{key}',1000)")
+            path = self.root / key
+            subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", path], check=True)
+            public = subprocess.check_output(["openssl", "pkey", "-in", path, "-pubout", "-outform", "DER"])[-32:]
+            sql(f"""INSERT INTO account_public_keys(key_id,user_id,trading_id,public_key,scope,ip_allowlist,label)
+                  VALUES('{key}',1000,1000,decode('{public.hex()}','hex'),ARRAY['read','trade'],'{{}}','fixture')""")
         self.write("account-service", {"users": {"1000": ["127.0.0.0/8"]}})
         start("admin", ADMIN_ADDR=f"127.0.0.1:{http}", DATA_MGMT_ADDR=f"127.0.0.1:{backend}",
               ADMIN_TOKEN=secrets.token_hex(32), DATA_MGMT_TOKEN=secrets.token_hex(32),
@@ -88,6 +97,14 @@ class Scenario:
 
     def funded(self, ports, credentials, children, sql):
         if self.mode == "check":
+            # TCP liveness and funding (management HTTP) do not exercise the Aeron reply stream.
+            def ready(port):
+                request = Request(f"http://127.0.0.1:{port}/api/pri/v1/positions",
+                                  headers={"Authorization": "Bearer " + credentials[0][1]})
+                with urlopen(request, timeout=.5) as reply:
+                    return reply.status == 200
+            for port in ports:
+                wait_for(lambda: ready(port), f"gateway {port} OMS roundtrip", children)
             asyncio.run(self.check(ports, credentials))
             wait_for(lambda: sql("SELECT count(*) FROM admission_policies WHERE NOT sent") == "0",
                      "outbox catch-up after broker resume", children)
@@ -99,6 +116,8 @@ class Scenario:
             assert sql("SELECT count(*) FROM orders WHERE user_id=1001") == "66"
             assert sql("SELECT count(*) FROM orders WHERE user_id=1000") == "3"
             return {"passed": True}
+        if sys.platform == "darwin":
+            return
         # Linux 88 has 16 physical cores with adjacent SMT siblings.
         groups = {"gateway-0": [2, 4, 6, 8], "oms-0": [10, 12, 14, 16, 18, 20, 22],
                   "exchange-engine": [24], "aeronmd": [26], "pg-writer": [0, 1]}
@@ -131,7 +150,7 @@ class Scenario:
 
     async def pin_probe(self, pid):
         # The pipeline probe has a dedicated busy pacer and a Tokio IO thread.
-        if not self.args.interval:
+        if not self.args.interval or sys.platform == "darwin":
             return
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
@@ -143,6 +162,14 @@ class Scenario:
                     return
             await asyncio.sleep(.001)
         raise RuntimeError("pacer thread missing")
+
+    def sign(self, key, target):
+        stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        message = self.root / "message"
+        message.write_bytes(f"{stamp}\nGET\n{target}\n".encode())
+        sig = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-inkey", self.root / key,
+                                       "-rawin", "-in", message])
+        return dict(op="login", api_key=key, timestamp=stamp, sign=base64.b64encode(sig).decode())
 
     async def check(self, ports, credentials):
         import websockets
@@ -162,7 +189,7 @@ class Scenario:
             async def connect(i, key=None, token=jwt):
                 ws = await stack.enter_async_context(websockets.connect(
                     f"ws://127.0.0.1:{ports[i]}/api/pri/v1/ws", proxy=None))
-                auth = dict(type="auth_key", api_key=key) if key else dict(type="auth", token=token)
+                auth = self.sign(key, "/api/pri/v1/ws") if key else dict(type="auth", token=token)
                 await ws.send(json.dumps(dict(auth, channels=[])))
                 msg = await asyncio.wait_for(ws.recv(), 3)
                 assert msg[0] == 1, msg
@@ -211,6 +238,18 @@ class Scenario:
             oid = int.from_bytes(ack[1:9], "little")
             result = rest(ports[2], "DELETE", f"?order_id={oid}")
             assert result[0] == 202, result
+            target = "/api/pri/v1/orders?status=open"
+            signed = self.sign(self.keys[0], target)
+            headers = {"X-Access-Key": signed["api_key"], "X-Access-Sign": signed["sign"],
+                       "X-Access-Timestamp": signed["timestamp"]}
+            def signed_get(port):
+                try:
+                    with urlopen(Request(f"http://127.0.0.1:{port}{target}", headers=headers), timeout=4) as res:
+                        return res.status
+                except HTTPError as error:
+                    return error.code
+            statuses = await asyncio.gather(*(asyncio.to_thread(signed_get, port) for port in ports[:2]))
+            assert sorted(statuses) == [200, 401], statuses
             # A lost notification must not keep a banned session alive.
             subprocess.run(["docker", "pause", self.broker_id], check=True)
             try:

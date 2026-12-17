@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+ring = "0.17"
+data-encoding = "2"
+chrono.workspace = true
 anyhow.workspace = true
 external-data = { path = "../external-data" }
 fastwebsockets.workspace = true

@@ -43,10 +43,6 @@ tmux new-window   -t "$SESSION" -n data \
 tmux new-window   -t "$SESSION" -n market \
   "cd '$ROOT_DIR' && MARKET_DATA_PORT=4010 cargo watch -q -w services -w libs -x 'run --bin market-data-gateway'; read"
 
-# 做市商 (mirrors Binance prices, keeps orderbook liquid)
-tmux new-window   -t "$SESSION" -n maker \
-  "cd '$ROOT_DIR' && EXCHANGE_URL=http://localhost:4003 cargo watch -q -w tools -w libs -x 'run --bin market-maker'; read"
-
 # 交易机器人 (generates synthetic trading activity)
 tmux new-window   -t "$SESSION" -n bot \
   "cd '$ROOT_DIR' && EXCHANGE_URL=http://localhost:4003 cargo watch -q -w tools -w libs -x 'run --bin trade-bot'; read"

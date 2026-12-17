@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
-use lightning_domain::user::user_service::compute_api_signature;
+use ring::signature::Ed25519KeyPair;
+use data_encoding::BASE64;
 use reqwest::RequestBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,7 +16,7 @@ pub enum AuthMode {
 
 pub enum Credentials {
     Jwt(String),
-    Api { key: String, secret: String },
+    Api { key: String, signer: Ed25519KeyPair },
 }
 
 impl AuthMode {
@@ -34,29 +35,35 @@ impl AuthMode {
             Self::Jwt => Credentials::Jwt(read("TOKEN")?),
             Self::Api => Credentials::Api {
                 key: read("API_KEY")?,
-                secret: read("API_SECRET")?,
+                signer: Ed25519KeyPair::from_seed_unchecked(
+                    &BASE64.decode(read("API_PRIVATE_KEY")?.as_bytes())?
+                ).map_err(|_| anyhow::anyhow!("expected a Base64 Ed25519 seed (32 bytes)"))?,
             },
         })
     }
 }
 
-fn now() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
-}
-
-fn sign(secret: &str) -> Result<(String, String)> {
-    let timestamp = now()?.to_string();
-    let signature = compute_api_signature(secret, &timestamp);
-    Ok((timestamp, signature))
+// Concurrent logins with the same key and timestamp would produce identical signatures.
+fn sign(signer: &Ed25519KeyPair, method: &str, target: &str, body: &[u8]) -> Result<(String, String)> {
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = chrono::Utc::now().timestamp_millis();
+    let prev = LAST.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        Some(now.max(last + 1))
+    }).unwrap();
+    let timestamp = chrono::DateTime::from_timestamp_millis(now.max(prev + 1))
+        .context("invalid signing time")?.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut bytes = format!("{timestamp}\n{method}\n{target}\n").into_bytes();
+    bytes.extend_from_slice(body);
+    Ok((timestamp, BASE64.encode(signer.sign(&bytes).as_ref())))
 }
 
 impl Credentials {
     pub fn ws(&self) -> Result<Value> {
         Ok(match self {
             Self::Jwt(token) => json!({"type":"auth","token":token}),
-            Self::Api { key, secret } => {
-                let (timestamp, signature) = sign(secret)?;
-                json!({"type":"auth_key","api_key":key,"timestamp":timestamp,"signature":signature})
+            Self::Api { key, signer } => {
+                let (timestamp, signature) = sign(signer, "GET", "/api/pri/v1/ws", b"")?;
+                json!({"op":"login","api_key":key,"timestamp":timestamp,"sign":signature})
             }
         })
     }
@@ -64,12 +71,18 @@ impl Credentials {
     pub fn http(&self, request: RequestBuilder) -> Result<RequestBuilder> {
         Ok(match self {
             Self::Jwt(token) => request.bearer_auth(token),
-            Self::Api { key, secret } => {
-                let (timestamp, signature) = sign(secret)?;
-                request
-                    .header("X-API-KEY", key)
-                    .header("X-API-TIMESTAMP", timestamp)
-                    .header("X-API-SIGNATURE", signature)
+            Self::Api { key, signer } => {
+                let req = request.try_clone().context("cannot sign streaming body")?.build()?;
+                let body = match req.body() {
+                    Some(b) => b.as_bytes().context("cannot sign streaming body")?,
+                    None => &[],
+                };
+                let mut target = req.url().path().to_owned();
+                if let Some(q) = req.url().query() { target.push('?'); target.push_str(q); }
+                let (timestamp, signature) = sign(signer, req.method().as_str(), &target, body)?;
+                request.header("X-Access-Key", key)
+                    .header("X-Access-Timestamp", timestamp)
+                    .header("X-Access-Sign", signature)
             }
         })
     }
@@ -78,7 +91,7 @@ impl Credentials {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightning_domain::user::user_service::check_api_signature;
+    use ring::signature::{KeyPair, UnparsedPublicKey, ED25519, Ed25519KeyPair};
 
     #[test]
     fn jwt_is_default_and_exclusive() {
@@ -101,51 +114,25 @@ mod tests {
     #[test]
     fn api_requires_both_credentials_and_signs_each_transport() {
         let mode: AuthMode = serde_json::from_str(r#""api""#).unwrap();
-        for missing in ["BOT_API_KEY", "BOT_API_SECRET"] {
-            assert!(
-                mode.load("BOT", |k| (k != missing).then(|| "value".into()))
-                    .is_err()
-            );
-        }
-        assert!(mode.load("BOT", |_| Some(" ".into())).is_err());
-        let auth = mode
-            .load("BOT", |k| {
-                Some(
-                    match k {
-                        "BOT_API_KEY" => "id",
-                        "BOT_API_SECRET" => "private",
-                        _ => panic!(),
-                    }
-                    .into(),
-                )
-            })
-            .unwrap();
+        let seed = [19;32];
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let auth = mode.load("BOT", |name| match name {
+            "BOT_API_KEY" => Some("ab".repeat(12)),
+            "BOT_API_PRIVATE_KEY" => Some(data_encoding::BASE64.encode(&seed)),
+            _ => None,
+        }).unwrap();
+        assert!(mode.load("BOT", |_| Some("legacy".into())).is_err());
+        let public = UnparsedPublicKey::new(&ED25519, pair.public_key());
+        let verify = |timestamp:&str, target:&str, sig:&str| {
+            let bytes = data_encoding::BASE64.decode(sig.as_bytes()).unwrap();
+            public.verify(format!("{timestamp}\n{target}").as_bytes(), &bytes).unwrap();
+        };
         let ws = auth.ws().unwrap();
-        assert_eq!(ws["type"], "auth_key");
-        assert_eq!(ws["api_key"], "id");
-        assert!(!ws.to_string().contains("private"));
-        assert!(ws.get("token").is_none());
-        check_api_signature(
-            "private",
-            ws["timestamp"].as_str().unwrap(),
-            ws["signature"].as_str().unwrap(),
-            now().unwrap() as i64,
-        )
-        .unwrap();
-        let req = auth
-            .http(reqwest::Client::new().get("http://localhost"))
-            .unwrap()
-            .build()
-            .unwrap();
+        assert_eq!(ws["op"], "login");
+        verify(ws["timestamp"].as_str().unwrap(), "GET\n/api/pri/v1/ws\n", ws["sign"].as_str().unwrap());
+        let req = auth.http(reqwest::Client::new().post("http://localhost/api/pri/v1/orders?q=a%20b").body("payload")).unwrap().build().unwrap();
         let h = req.headers();
-        assert_eq!(h["x-api-key"], "id");
-        assert!(!h.contains_key("authorization"));
-        check_api_signature(
-            "private",
-            h["x-api-timestamp"].to_str().unwrap(),
-            h["x-api-signature"].to_str().unwrap(),
-            now().unwrap() as i64,
-        )
-        .unwrap();
+        assert_eq!(h["x-access-key"], "ab".repeat(12));
+        verify(h["x-access-timestamp"].to_str().unwrap(), "POST\n/api/pri/v1/orders?q=a%20b\npayload",h["x-access-sign"].to_str().unwrap());
     }
 }

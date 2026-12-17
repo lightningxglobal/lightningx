@@ -48,7 +48,7 @@ The current implementation is still a demo/testnet system. It is useful for stud
 ```
 External clients
   +-- Browser / API client
-  +-- market-maker / trade-bot / pressure-client
+  +-- market-maker-bot / ioc-bot / trade-bot / pressure-client
   +-- chain watcher or admin tooling
         |
         | HTTPS / WSS
@@ -146,7 +146,7 @@ The root `Cargo.toml` defines the workspace. Run Cargo from the repository root 
 | `libs/storage` | PostgreSQL and Redis stores, order-state mapping |
 | `libs/infra` | Database pool and migrations, leader lease, metrics, ids, idle strategy |
 | `libs/redpandalink` | Redpanda backup link library |
-| `tools/clients` | `market-maker`, `trade-bot`, and `pressure-client` |
+| `tools/clients` | `trade-bot` and `pressure-client` |
 | `tools/journal` | `journal-audit` and `journal-replicate` |
 | `test-suite` | Cross-service integration tests, examples, and benchmarks |
 | `migrations/`, `scripts/`, `ops/`, `docs/` | SQL migrations, local tooling, operations assets, and documentation |
@@ -174,7 +174,7 @@ Integration tests that launch services build the required workspace binaries on 
 | `market-data-gateway` | Public live market-data WebSocket: trades, depth, ticker, kline, aggregate trade fanout |
 | `lightning-data` | Slow/cold REST data service: public market history (tickers, symbols, klines, trades) from PostgreSQL; `GET /api/market-trades?symbol=&limit=` answers `[{trade_id, symbol, price, quantity, side, time}]` (ids and amounts as strings, `side` the taker's, `time` Unix ms) |
 | `query-service` | Read-only REST service for a user's own funding and trading accounts, positions, orders, trades and transfers from PostgreSQL (see [Query service](#query-service)) |
-| `market-maker` | Mirrors Binance top-20 depth into LightningX via diff-based order management |
+| market-maker-bot / ioc-bot | [services/market-maker-bot/README.md](services/market-maker-bot/README.md) |
 | `kline-service` | Aggregates trades from Aeron into OHLCV candles and persists to PostgreSQL |
 | `trade-bot` | Demo user that places random orders to keep the book active |
 | `beacon` | Reads HDR histogram latency traces from the engine, pushes `latency_us` metrics to VictoriaMetrics |
@@ -653,7 +653,6 @@ Account- and transfer-related settings (not a complete list).
 | `MGMT_ADDR` | `oms` | Management HTTP port (`/mgmt/v1/health`, `/mgmt/v1/transfers`, `/mgmt/v1/trading-account`, `/mgmt/v1/mark-prices`); unset = not served; set but unusable (short token, bind failure) = the OMS exits |
 | `OMS_MGMT_TOKEN` | `oms`, `gateway` | Bearer token of the management port, at least 32 characters |
 | `GATEWAY_OMS_MGMT_TARGETS` | `gateway` | Management `host:port` of each OMS shard, in shard order; unset = transfer routes answer 503 |
-| `MM_TRANSFER_ATOMS` | `market-maker` | Amount moved into trading at start; default `1000000000000` (10,000 USDT) |
 
 **Liquidator state source (wire change, upgrade together).** The liquidator no longer receives periodic full account snapshots from the OMS. It reads cash, positions and margin mode from PostgreSQL when it starts, then applies the OMS's persist events as it receives them (no gap, freshness or heartbeat check). For this the position persist frame gained the maintenance margin, bankruptcy price and liquidation remainder, and migration `055_position_liquidation_inputs` adds the columns. The position upsert, position delete and order upsert frames also name the instrument by its 2-byte `symbols.instrument_id` instead of the 16-byte symbol text, and lost their padding (upsert 78 bytes, delete 12, order 100). Every configured symbol therefore needs an `instrument_id` before the OMS starts (it refuses to start otherwise); pg-writer and redis-writer load the id table at start and reload it every 2 s, the liquidator reads it at start. Frames with an id the writers do not know are skipped and counted. Upgrade the OMS, pg-writer, redis-writer and liquidator together, and roll them back together: the old and new layouts are not readable by each other. `LIQUIDATOR_STATE_CHANNEL` and `LIQUIDATOR_OWNER_SWEEP_TTL_MS` no longer exist.
 

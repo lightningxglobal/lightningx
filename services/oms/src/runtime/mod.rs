@@ -4434,26 +4434,6 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     lightning_storage::pg::insurance::configure(&pool, fund).await?;
     tracing::info!("Migrations applied");
 
-    // Ensure the market-maker robot account and its API key exist.
-    if oms_shard.is_none_or(|(shard, _)| shard == 0) {
-        let robot_api_key = std::env::var("ROBOT_API_KEY")
-            .unwrap_or_else(|_| "robot_ak_2026_lightningx".to_string());
-        match lightning_domain::user::user_service::ensure_robot_api_key(
-            &pool,
-            "robot@lightningx.exchange",
-            "robot_secret_2026",
-            &robot_api_key,
-            "Market Maker Robot",
-        )
-        .await
-        {
-            Ok(uid) => {
-                tracing::info!("Robot account ready (user_id={uid}, api_key={robot_api_key})")
-            }
-            Err(e) => tracing::warn!("Robot account setup failed: {e}"),
-        }
-    }
-
     // Pre-sized so they do not rehash on the order threads (see hot_maps).
     // Only a single desk forwards orders between counter shards.
     let forwarded_capacity = if oms_mode {

@@ -434,44 +434,6 @@ pub async fn audit(
     }
 }
 
-/// Ensure the robot account exists and has the given API key registered.
-/// Called once at desk_server startup.
-pub async fn ensure_robot_api_key(
-    pool: &PgPool,
-    email: &str,
-    password: &str,
-    api_key: &str,
-    description: &str,
-) -> Result<i64> {
-    // Find or create the robot user.
-    let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
-        .bind(email)
-        .fetch_optional(pool)
-        .await?;
-    let user_id = if let Some(id) = existing {
-        id
-    } else {
-        let req = RegisterRequest {
-            email: email.to_owned(),
-            password: password.to_owned(),
-            full_name: None,
-        };
-        register(pool, req, None).await?.user.id
-    };
-    // Upsert API key.
-    sqlx::query(
-        "INSERT INTO api_keys (api_key, user_id, description)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (api_key) DO NOTHING",
-    )
-    .bind(api_key)
-    .bind(user_id)
-    .bind(description)
-    .execute(pool)
-    .await?;
-    Ok(user_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

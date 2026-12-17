@@ -26,10 +26,6 @@ anyhow.workspace = true
 reqwest.workspace = true
 
 [[bin]]
-name = "market-maker"
-path = "src/bin/market_maker/main.rs"
-
-[[bin]]
 name = "trade-bot"
 path = "src/bin/trade_bot.rs"
 

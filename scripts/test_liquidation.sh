@@ -3,7 +3,7 @@
 #
 # Prerequisites:
 #   - desk-server running with TEST_ENDPOINTS=1 and (optionally) TRACER_ENABLED=1
-#   - market-maker running (to fill the limit buy order)
+#   - market-maker-bot running (to fill the limit buy order)
 #   - Aeron + exchange-engine running
 #
 # Run:
@@ -21,7 +21,7 @@ BASE="http://${HOST}"
 SYMBOL="BTC_USDT"
 LEVERAGE=10
 OPEN_QTY=0.001       # small position to keep margin requirements low
-OPEN_PRICE=50000     # limit buy price (market-maker should fill)
+OPEN_PRICE=50000     # limit buy price (market-maker-bot should fill)
 
 BOLD='\033[1m'
 GREEN='\033[0;32m'
@@ -100,7 +100,7 @@ pass "Transferred 10,000 USDT to the trading account"
 
 # ── Step 3: Place limit buy order ─────────────────────────────────────────────
 hr
-info "Step 3: Place limit buy $OPEN_QTY BTC @ \$$OPEN_PRICE (waiting for market-maker fill)"
+info "Step 3: Place limit buy $OPEN_QTY BTC @ \$$OPEN_PRICE (waiting for market-maker-bot fill)"
 ts_start
 
 order_resp=$(post "/api/orders" \
@@ -129,7 +129,7 @@ if $FILLED; then
   elapsed=$(ts_elapsed_ms)
   pass "Order filled in ${elapsed}ms (status=$status)"
 else
-  fail "Order not filled within 30s — is market-maker running? status=$status"
+  fail "Order not filled within 30s — is market-maker-bot running? status=$status"
 fi
 
 # ── Step 4: Verify position opened ────────────────────────────────────────────

@@ -2248,6 +2248,8 @@ name = "market-maker-bot"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "data-encoding",
  "external-data",
  "fastwebsockets",
  "hdrhistogram",
@@ -2255,6 +2257,7 @@ dependencies = [
  "lightning-model",
  "lightning-transport",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

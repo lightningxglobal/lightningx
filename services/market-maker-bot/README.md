@@ -12,16 +12,13 @@
 | 模式 | market-maker-bot | ioc-bot |
 | --- | --- | --- |
 | jwt | `MARKET_MAKER_BOT_TOKEN` | `IOC_BOT_TOKEN` |
-| api | `MARKET_MAKER_BOT_API_KEY`、`MARKET_MAKER_BOT_API_SECRET` | `IOC_BOT_API_KEY`、`IOC_BOT_API_SECRET` |
+| api | `MARKET_MAKER_BOT_API_KEY`、`MARKET_MAKER_BOT_API_PRIVATE_KEY` | `IOC_BOT_API_KEY`、`IOC_BOT_API_PRIVATE_KEY` |
 
-API 模式要求带签名密钥的 API Key。私有网关通过 `GATEWAY_AUTH_DATABASE_URL`
-或默认数据库连接读取 `api_keys`。Maker 需要支持签名 `GET /api/pri/v1/orders` 的网关版本。
+API 模式使用 Account 签发的 24 位 Key ID 和客户端本地保管的 Ed25519 私钥种子（32 字节，标准 Base64）。在 Account 登记对应公钥及 read、trade 权限。每个进程单独使用一个 Key。旧 HMAC secret 无法转换。旧命令 market-maker 已移除。使用 MARKET_MAKER_BOT_CONFIG 和上表凭证，启动前请提前入金。
 
 若 OMS 已接入 Redis，须确保同一环境的 `redis-writer` 已完成初始化并持续消费。
 否则活跃单列表可能为空，导致启动时漏撤旧单。
-每次私有 WebSocket 登录（`auth_key`）和每次 Maker 活跃单查询均用当前 Unix 秒
-生成 HMAC-SHA256 签名。请保持时钟同步。登录后下单、撤单和接收推送沿用同一连接。
-密钥不发往网关。签名窗口内凭证可重放，限可信网络或加密通道使用。
+WS 登录使用 op=login，HTTP 使用 X-Access-* 请求头签名方法、含查询串的路径及原始正文。网关跨实例拒绝重复签名。仅在可信网络或加密通道使用。
 
 ## 运行
 

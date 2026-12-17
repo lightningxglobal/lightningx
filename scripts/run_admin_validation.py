@@ -5,9 +5,11 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import HTTPError
@@ -33,6 +35,13 @@ class Admin(Scenario):
 
     async def pin_probe(self, pid):
         await super().pin_probe(pid)
+        if sys.platform == "linux" and self.args.mode in ("load", "baseline"):
+            # The trading probe has already inherited CPU 30. Keep the HTTP
+            # client on an auxiliary CPU shared with pg-writer instead.
+            assert os.sched_getaffinity(pid) == {30}
+            os.sched_setaffinity(0, [1])
+            assert os.sched_getaffinity(0) == {1}
+            print("CPU probe 30 controller 1", flush=True)
         if self.args.mode == "load":
             # run_case uses asyncio.run for the client lifetime, including cancellation on exit.
             self.poller = asyncio.create_task(self.poll())
@@ -103,7 +112,12 @@ class Admin(Scenario):
             with urlopen(Request(url + path, headers={"Cookie": cookie}), timeout=5) as response:
                 return json.load(response)
 
-        self.read = read
+        def measured_read(path):
+            if sys.platform == "linux":
+                assert os.sched_getaffinity(0) == {1}
+            return read(path)
+
+        self.read = measured_read
         shards = int(self.env["OMS_SHARD_COUNT"])
         for uid in range(1000, 1000 + shards):
             path = f"/accounts/{uid}"

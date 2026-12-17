@@ -128,6 +128,11 @@ def verify(root, env, call, sql, common, key, uid, seed):
     print('Password policy, local delivery, failed delivery, throttling and backlog metrics passed', flush=True)
 
     verify_phrase(call, sql, box, user, email)
+    for _ in range(3):
+        call('POST', 'auth/login', dict(email=email, password='Incorrect-123'), expected=401)
+    events = call('GET', 'auth/history', token=user['token'])['events']
+    assert events[0]['action'] == 'login_failed' and events[0]['risk']['repeated_failures']
+    assert not events[1]['risk']['repeated_failures']
 
     def otp():
         sql(f'UPDATE account_totp SET last_step=-1 WHERE user_id={uid}')
@@ -143,6 +148,8 @@ def verify(root, env, call, sql, common, key, uid, seed):
     token = complete(call('POST', 'auth/login', dict(email='first-True@gmail.com', password='12345678')))
     assert sql(f"SELECT password_hash LIKE '$argon2id$%' FROM users WHERE id={uid}") == 't'
     print('Legacy password migration and rotated TOTP passed', flush=True)
+    history = call('GET', 'auth/history', token=token)['events']
+    assert any(e['action']=='login_mfa' and e['risk']['new_device'] for e in history)
     proof = dict(password='12345678', phrase='River')
     call('PUT', 'auth/anti-phishing', proof, token, 401, operation='require-totp')
     call('PUT', 'auth/anti-phishing', dict(proof, totp=otp()), token, operation='require-totp')

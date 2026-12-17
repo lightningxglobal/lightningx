@@ -20,6 +20,7 @@ const en: typeof zhHant = {
     created: 'Added', used: 'Last used', add: 'Add passkey', remove: 'Remove passkey', cancel: 'Cancel',
   },
   history: {
+    address: 'New network', device: 'New browser or network', repeated: '3+ failed logins in 15 minutes',
     title: 'Login and security history', description: 'Check recent sign-ins, failed attempts and account changes.',
     view: 'View history', back: 'Back to security', more: 'Show older events', failed: 'Failed', empty: 'No events yet.',
   },

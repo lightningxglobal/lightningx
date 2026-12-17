@@ -7,7 +7,8 @@ import { Button, ErrorNotice, Skeleton, Tag } from '../../shared/ui'
 import { usePageTitle } from '../../shared/hooks/usePageTitle'
 import { useToken } from './common'
 
-type Event = { id: string; action: string; time: string; ip: string | null; browser: string | null }
+type Risk = { new_address: boolean; new_device: boolean; repeated_failures: boolean }
+type Event = { risk?: Risk | null; id: string; action: string; time: string; ip: string | null; browser: string | null }
 
 export function SecurityHistoryPage() {
   const token = useToken()
@@ -47,6 +48,9 @@ function History({ token }: { token: string }) {
       {events.map((item) => <li className="acct-row" key={item.id}>
         <div className="acct-row-text">
           <strong>{item.action.replaceAll('_', ' ')}</strong>
+          {item.risk?.new_address && <Tag tone="warn">{t('history.address')}</Tag>}
+          {item.risk?.new_device && <Tag tone="warn">{t('history.device')}</Tag>}
+          {item.risk?.repeated_failures && <Tag tone="warn">{t('history.repeated')}</Tag>}
           {item.ip && <span className="muted">{item.ip} · {item.browser}</span>}
         </div>
         {item.action.endsWith('_failed') && <Tag tone="warn">{t('history.failed')}</Tag>}

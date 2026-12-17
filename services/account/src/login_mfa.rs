@@ -34,8 +34,8 @@ pub async fn begin(db:&PgPool, mut tx: Tx, h: &HeaderMap, user: &User) -> Result
     let (version, unfamiliar) = device_state(&mut tx, uid, &summary, &source).await?;
     let totp = totp::enabled(&mut tx, uid).await?;
     let Some(factor) = login_factor(totp, unfamiliar) else {
-        let grant = sessions::issue(&mut tx, h, user).await?;
         history::login(&mut tx, uid, &h, "login_ok").await?;
+        let grant = sessions::issue(&mut tx, h, user).await?;
         tx.commit().await?;
         return Ok(Json(grant));
     };
@@ -141,8 +141,8 @@ pub async fn complete(
         .bind(uid)
         .fetch_one(&mut *tx)
         .await?;
-    let grant = sessions::issue(&mut tx, &h, &user).await?;
     history::login(&mut tx, uid, &h, "login_mfa").await?;
+    let grant = sessions::issue(&mut tx, &h, &user).await?;
     tx.commit().await?;
     Ok(Json(grant))
 }

@@ -7,12 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) enum Credential {
     #[default]
     Legacy,
     Session(String),
     Key(String),
+    Signed(String, Vec<String>, Vec<String>),
 }
 
 struct Snapshot {
@@ -65,18 +66,42 @@ impl Snapshot {
     }
 
     fn allows(&self, uid: i64, credential: &Credential) -> bool {
-        let owner=lightning_domain::counter_shard::account_owner(uid);
+        let owner = lightning_domain::counter_shard::account_owner(uid);
         self.loaded.elapsed() < Duration::from_secs(5)
-            && !self.frozen.contains(&uid) && (owner==uid || !self.frozen.contains(&owner))
+            && !self.frozen.contains(&uid)
+            && (owner == uid || !self.frozen.contains(&owner))
             && match credential {
                 Credential::Legacy => !self.migrated.contains(&uid),
                 Credential::Session(sid) => !self.sessions.contains(sid),
-                Credential::Key(id) => !self.keys.contains(id),
+                Credential::Key(id) | Credential::Signed(id, ..) => !self.keys.contains(id),
             }
     }
 }
 
+pub(super) static LIVE: OnceLock<Arc<lightning_authorization::View>> = OnceLock::new();
+
 pub(super) fn allowed(uid: i64, credential: &Credential) -> bool {
+    if let Some(live) = LIVE.get() {
+        let s = live.state.load();
+        let owner = lightning_domain::counter_shard::account_owner(uid);
+        return s.fresh()
+            && !s.frozen(uid)
+            && (owner == uid || !s.frozen(owner))
+            && match credential {
+                Credential::Legacy => !s.managed(uid),
+                Credential::Session(id) => !s.ended(id),
+                Credential::Key(id) => !s.revoked(id),
+                Credential::Signed(id, scope, ips) => {
+                    !s.revoked(id)
+                        && s.key(id).is_some_and(|k| {
+                            k.uid == uid
+                                && k.scope == *scope
+                                && k.ips == *ips
+                                && k.expires > chrono::Utc::now().timestamp()
+                        })
+                }
+            };
+    }
     match POLICY.get() {
         None => cfg!(test),
         Some(policy) => policy
@@ -86,7 +111,21 @@ pub(super) fn allowed(uid: i64, credential: &Credential) -> bool {
     }
 }
 
-pub(super) async fn start(db: Option<&PgPool>) -> anyhow::Result<()> {
+pub(super) async fn start(
+    db: Option<&PgPool>,
+    id: u16,
+    client: super::account_client::AccountClient,
+) -> anyhow::Result<()> {
+    if let Some(view) =
+        lightning_authorization::connect(id, move || client.rpc_credential()).await?
+    {
+        anyhow::ensure!(
+            db.is_some(),
+            "signed requests require shared replay storage"
+        );
+        anyhow::ensure!(LIVE.set(view).is_ok());
+        return Ok(());
+    }
     let Some(db) = db.cloned() else { return Ok(()) };
     let policy = POLICY.get_or_init(ArcSwapOption::empty);
     policy.store(Some(Arc::new(Snapshot::load(&db).await?)));
@@ -116,15 +155,15 @@ fn policy_distinguishes_sessions_keys_and_frozen_users() {
     assert!(!p.allows(1, &Credential::Session("gone".into())));
     assert!(!p.allows(8, &Credential::Key("ok".into())));
     assert!(!p.allows(1, &Credential::Key("disabled".into())));
-    let child=lightning_domain::counter_shard::child_id(1,1,4).unwrap();
-    let sibling=lightning_domain::counter_shard::child_id(1,2,4).unwrap();
-    let session=Credential::Session("ok".into());
+    let child = lightning_domain::counter_shard::child_id(1, 1, 4).unwrap();
+    let sibling = lightning_domain::counter_shard::child_id(1, 2, 4).unwrap();
+    let session = Credential::Session("ok".into());
     p.frozen.insert(child);
-    assert!(!p.allows(child,&session));
-    assert!(p.allows(1,&session) && p.allows(sibling,&session));
+    assert!(!p.allows(child, &session));
+    assert!(p.allows(1, &session) && p.allows(sibling, &session));
     p.frozen.remove(&child);
     p.frozen.insert(1);
-    assert!(!p.allows(child,&session) && !p.allows(sibling,&session));
+    assert!(!p.allows(child, &session) && !p.allows(sibling, &session));
     p.frozen.remove(&1);
     p.loaded -= Duration::from_secs(6);
     assert!(!p.allows(1, &Credential::Session("ok".into())));

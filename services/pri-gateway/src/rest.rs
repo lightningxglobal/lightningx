@@ -163,6 +163,18 @@ fn customer_uri(uri: &axum::http::Uri) -> Result<axum::http::Uri, StatusCode> {
 }
 
 async fn forward_request(router: RestRouter, mut request: Request) -> Result<Response, StatusCode> {
+    if request.uri().path()=="/internal/v1/authorization/metrics" && request.method()==axum::http::Method::GET {
+        require_service_token(bearer(request.headers()),"ACCOUNT_ADMIN_TOKEN")?;
+        let live=super::session_policy::LIVE.get().ok_or(StatusCode::NOT_FOUND)?;
+        let s=live.state.load();
+        use std::sync::atomic::Ordering::Relaxed;
+        return Ok(format!("gateway_auth_revision {}
+gateway_auth_age_seconds {}
+gateway_auth_gaps_total {}
+gateway_auth_bus_total {}
+gateway_auth_last_change_ms {}
+",s.version,s.age(),live.gaps.load(Relaxed),live.received.load(Relaxed),s.lag_ms).into_response())
+    }
     super::signed::authenticate(&router.gateway,&mut request,MAX_BODY).await?;
     if let Some(path)=request.uri().path().strip_prefix("/internal/v1/account/") {
         if !account_client::admin_path(path,request.method()){return Err(StatusCode::NOT_FOUND)}

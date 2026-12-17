@@ -19,6 +19,8 @@ pub(super) struct Grant {
     pub uid: i64,
     pub expires: u64,
     pub trade: bool,
+    pub scope: Vec<String>,
+    pub ips: Vec<String>,
 }
 
 pub(super) fn ip(req: &Request) -> Option<IpAddr> {
@@ -109,6 +111,7 @@ pub(super) async fn verify(
         uid,
         expires: expires as u64,
         trade: scopes.iter().any(|s| s == "trade"),
+        scope:scopes,ips,
     })
 }
 pub(super) async fn authenticate(

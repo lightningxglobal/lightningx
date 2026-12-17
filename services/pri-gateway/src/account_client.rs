@@ -11,7 +11,7 @@ use std::{net::SocketAddr, time::Duration};
 pub(super) struct AccountClient {
     base: reqwest::Url,
     client: reqwest::Client,
-    credential: Option<(u16, header::HeaderValue)>,
+    credential: Option<(u16, std::sync::Arc<arc_swap::ArcSwap<header::HeaderValue>>)>,
 }
 
 pub(super) fn customer_path(path:&str)->bool {
@@ -88,17 +88,32 @@ impl AccountClient {
             .build()?;
         let local = base.host_str().is_some_and(|h| matches!(h,"localhost"|"[::1]") ||
             h.parse::<std::net::IpAddr>().is_ok_and(|ip|ip.is_loopback()));
-        let credential = if let Some(raw) = std::env::var_os("GATEWAY_ACCOUNT_TOKEN") {
-            let raw = raw.to_str().unwrap_or_default();
-            anyhow::ensure!(raw.len()==64 && raw.bytes().all(|c|c.is_ascii_hexdigit()), "invalid account gateway token");
-            let mut value = header::HeaderValue::from_str(raw)?;
-            value.set_sensitive(true);
-            Some((id,value))
-        } else { None };
+        let credential=if std::env::var_os("GATEWAY_ACCOUNT_TOKEN").is_some()||std::env::var_os("GATEWAY_ACCOUNT_TOKEN_FILE").is_some(){
+            fn load()->anyhow::Result<header::HeaderValue>{
+                let mut value=header::HeaderValue::from_str(&lightning_authorization::credentials()?)?;
+                value.set_sensitive(true);
+                Ok(value)
+            }
+            let active=std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(load()?));
+            if std::env::var_os("GATEWAY_ACCOUNT_TOKEN_FILE").is_some(){
+                let cell=active.clone();
+                tokio::spawn(async move{
+                    loop{
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        match load(){Ok(x)=>cell.store(std::sync::Arc::new(x)),Err(_)=>tracing::warn!("invalid gateway credential reload")}
+                    }
+                });
+            }
+            Some((id,active))
+        }else{None};
         anyhow::ensure!(local || (base.scheme()=="https" && credential.is_some()), "remote account requires HTTPS and GATEWAY_ACCOUNT_TOKEN");
         Ok(Self { base, client, credential })
     }
 
+    pub(super) fn rpc_credential(&self)->anyhow::Result<String>{
+        let (_,value)=self.credential.as_ref().ok_or_else(||anyhow::anyhow!("gateway credential missing"))?;
+        Ok(value.load().to_str()?.to_owned())
+    }
     pub(super) async fn forward(&self, request: Request) -> Result<Response, StatusCode> {
         let (parts, body) = request.into_parts();
         let mut url = self.base.clone();
@@ -106,7 +121,7 @@ impl AccountClient {
         url.set_query(parts.uri.query());
         let mut call = self.client.request(parts.method, url);
         if let Some((id, secret)) = &self.credential {
-            call = call.header("x-lx-gateway",id.to_string()).header("x-lx-credential",secret.clone());
+            call = call.header("x-lx-gateway",id.to_string()).header("x-lx-credential",secret.load().as_ref().clone());
         }
         for key in [
             "authorization",
@@ -144,6 +159,16 @@ impl AccountClient {
         })?;
         if response.status().is_redirection() {
             return Err(StatusCode::BAD_GATEWAY);
+        }
+        // Only identity-service mutations reach this path. Avoid a stale read
+        // immediately after issuing a credential. Never retry a committed write.
+        if let (Some(live),Some(target))=(super::session_policy::LIVE.get(),response.headers().get("x-lx-auth-version").and_then(|v|v.to_str().ok()?.parse::<i64>().ok())){
+            if live.state.load().version<target{
+                live.wake.notify_one();
+                let _=tokio::time::timeout(Duration::from_millis(300),async{
+                    while live.state.load().version<target{tokio::time::sleep(Duration::from_millis(2)).await;}
+                }).await;
+            }
         }
         let status = response.status();
         let headers = response.headers().clone();

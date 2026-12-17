@@ -73,7 +73,7 @@ pub async fn run(addr: std::net::SocketAddr, id: u16, shard_count: u16) -> Resul
         .transpose()?;
     let (_catalog, admission) = catalog::start().await?;
     if let Some(db)=&api_keys {lightning_domain::counter_shard::check_directory(db).await?;}
-    session_policy::start(api_keys.as_ref()).await?;
+    session_policy::start(api_keys.as_ref(),id,account.clone()).await?;
     refresh_revocations().await;
     let epoch = uuid::Uuid::new_v4().as_u128() as u64;
     let gateway = Arc::new(Gateway {

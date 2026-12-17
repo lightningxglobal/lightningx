@@ -36,6 +36,9 @@ def verify(base, secret, token, uid, sql, call, port):
     assert api('maintenance',dict(paused=True))['paused']
     try:
         assert api('maintenance')['in_flight']==0
+        assert api('maintenance',dict(instance_id='test-account',mode='MAINTENANCE'))['mode']=='MAINTENANCE'
+        assert sql("SELECT mode FROM account_service_controls WHERE instance_id='test-account'")=='MAINTENANCE'
+        api('maintenance',dict(instance_id='other',mode='RUNNING'),409)
         call('GET','user/profile',token=token,alternate=True)
         err=call('POST','auth/register',dict(email='paused@test.invalid',password='Blue-Local-123'),expected=503,alternate=True)
         assert err['code']=='account_maintenance'

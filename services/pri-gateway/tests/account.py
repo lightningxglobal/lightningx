@@ -56,9 +56,22 @@ def exercise(root, env, sql, provider, messages, private):
     trust = root / 'trust.json'
     trust.write_text(json.dumps({'7':'TEST_GW7','8':'TEST_GW8'}))
     peers = dict(ACCOUNT_GATEWAY_CONFIG=str(trust),TEST_GW7=secrets.token_hex(32),TEST_GW8=secrets.token_hex(32))
-    account = env.launch('account-service', ACCOUNT_TIER_RULES=rules, **common, **control, **provider, ACCOUNT_TOTP_KEY=totp_key, **peers, ACCOUNT_HOST='127.0.0.1',
+    feed_config = root / 'projection.json'
+    broker = json.loads(env.config.read_text())['catalog']['redpanda']['brokers'][0]
+    docker('exec', env.rp, 'rpk', 'topic', 'create', 'auth.changes', '-p', '1', '-r', '1', '-X', 'brokers='+broker)
+    feed_config.write_text(json.dumps(dict(grpc=f'127.0.0.1:{free_ports(1)[0]}', brokers=broker,
+                                           topic='auth.changes', secret_env='TEST_AUTH_SECRET')))
+    common.update(ACCOUNT_PROJECTION_CONFIG=str(feed_config), TEST_AUTH_SECRET=secrets.token_hex(32))
+    maintenance = root / 'maintenance.json'
+    maintenance.write_text(json.dumps(dict(instance_id='test-account')))
+    peers.update(ACCOUNT_MAINTENANCE_CONFIG=str(maintenance))
+    active = root / 'active'
+    active.write_text(peers['TEST_GW7'])
+    def start_primary():
+        return env.launch('account-service', ACCOUNT_TIER_RULES=rules, **common, **control, **provider, ACCOUNT_TOTP_KEY=totp_key, **peers, ACCOUNT_HOST='127.0.0.1',
                          ACCOUNT_PORT=env.internal.split(':')[1], ACCOUNT_DEMO_FUNDS='1')
-    first_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=env.public, GATEWAY_ID='7', GATEWAY_ACCOUNT_TOKEN=peers['TEST_GW7'],
+    account = start_primary()
+    first_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=env.public, GATEWAY_ID='7', GATEWAY_ACCOUNT_TOKEN_FILE=str(active),
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
                GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
     wait(lambda: http.open('http://' + env.public + '/health', timeout=1).status == 200)
@@ -99,6 +112,28 @@ def exercise(root, env, sql, provider, messages, private):
             assert res.status == expected, (method, path, res.status, expected)
             body = res.read()
             return json.loads(body) if body else None
+
+    def internal(gateway_secret):
+        req = Request('http://' + env.internal + '/internal/v1/account/maintenance',
+                      headers={'Authorization':'Bearer '+control['ACCOUNT_ADMIN_TOKEN'],
+                               'X-LX-Gateway':'7','X-LX-Credential':gateway_secret})
+        try:
+            with http.open(req, timeout=2) as r:
+                return r.status
+        except HTTPError as err:
+            return err.code
+    replacement = root / 'replacement'
+    replacement.write_text(secrets.token_hex(32))
+    newer = replacement.read_text()
+    trust.write_text(json.dumps({'7':{'1':'TEST_GW7','2':'file:'+str(replacement)},'8':'TEST_GW8'}))
+    wait(lambda: internal(newer)==200)
+    assert internal(peers['TEST_GW7'])==200
+    active.write_text(newer)
+    time.sleep(1.2)
+    trust.write_text(json.dumps({'7':{'2':'file:'+str(replacement)},'8':'TEST_GW8'}))
+    wait(lambda: internal(peers['TEST_GW7'])==403)
+    assert internal(newer)==200
+    print('Overlapping credential reload and withdrawal passed',flush=True)
 
     credentials = dict(email='account@test.invalid', password='Account-Valid-949!')
     sql('ALTER TABLE accounts ADD CONSTRAINT fail_wallet CHECK (false) NOT VALID')
@@ -189,13 +224,33 @@ def exercise(root, env, sql, provider, messages, private):
     assert call('POST', 'auth/login', new)['user']['id'] == uid
     credential, (mfa_uid, seed, password) = email_provider.verify(call, sql, messages, private, int(env.public.split(':')[1]))
     assert first_gateway.poll() is None and second_gateway.poll() is None
-    stop(account)
+    assert sql("SELECT mode FROM account_service_controls WHERE instance_id='test-account'")=='RUNNING'
+    assert int(sql("SELECT count(*) FROM account_security_events"))>0
+    assert sql("SELECT count(*) FROM account_security_events_default")=='0'
+    wait(lambda: sql("SELECT count(*) FROM account_auth_outbox WHERE published_at IS NULL")=='0')
+    import account_operations
+    account_operations.archive(root,env,sql)
+    account_operations.observe(env,control["ACCOUNT_ADMIN_TOKEN"],second,active,sql)
+    account=account_operations.replicas(root,env,common,peers,control,totp_key,newer,account,start_primary)
+    final=call('POST','auth/login',new)
+    ws=Ws('127.0.0.1',int(second.split(':')[1]))
+    with closing(ws.sock):
+        ws.send_text(json.dumps(dict(type='auth',token=final['token'])))
+        assert ws.wait_for({1,2})[0]==1
+        stop(account)
+        started=time.monotonic()
+        ws.sock.settimeout(8)
+        assert ws.sock.recv(1)==b''
+        elapsed=time.monotonic()-started
+        assert 3<elapsed<6.5,elapsed
+        print("Dual feed failure closed the active socket after",round(elapsed,3),"s",flush=True)
     call('POST', 'auth/login', new, expected=502)
     print('Password, login and no OMS fallback passed', flush=True)
     no_mail = env.launch('account-service', **common, **dict(provider, ACCOUNT_MAIL_FROM=''),
                ACCOUNT_TOTP_KEY=totp_key, **peers, ACCOUNT_HOST='127.0.0.1',
                ACCOUNT_PORT=env.internal.split(':')[1])
     wait(lambda: http.open('http://' + env.internal + '/health', timeout=1).status == 200)
+    time.sleep(.5)
     sql(f"UPDATE users SET email_verified_at=now() WHERE id={uid}")
     error = call('POST', 'auth/login', new, expected=503, device='new-browser-without-mail')
     assert error['code'] == 'login_email_unavailable'

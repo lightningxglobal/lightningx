@@ -58,7 +58,7 @@ def verify_first_password(call, sql, credential, messages):
         assert sql(f"SELECT count(*) FROM account_email_codes WHERE user_id={uid} AND purpose='password_set'") == '0'
         assert sql(f"SELECT count(*) FROM account_notices WHERE user_id={uid} AND kind='password_set'") == '1'
         assert sql(f"SELECT withdrawal_blocked_until>now() FROM users WHERE id={uid}") == 't'
-        assert sql(f"SELECT count(*) FROM audit_log WHERE actor_user_id={uid} AND action='password_set'") == '1'
+        assert sql(f"SELECT count(*) FROM account_event_history WHERE actor_user_id={uid} AND action='password_set'") == '1'
         for grant in [login(), call('POST', 'auth/login', dict(email=identity['email'], password=password))]:
             if mfa:
                 assert grant['factor'] == 'totp' and 'token' not in grant

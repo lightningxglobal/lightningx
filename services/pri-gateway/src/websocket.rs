@@ -65,7 +65,7 @@ pub(super) async fn authenticate_ws(gateway: &Gateway, ip:Option<std::net::IpAdd
         let key=message["api_key"].as_str()?;
         let grant=signed::verify(gateway,signed::Proof{key,stamp:message["timestamp"].as_str()?,sign:message["sign"].as_str()?,ip},"GET","/api/pri/v1/ws",b"","read").await.ok()?;
         let id=lightning_limits::key_id(key);
-        return Some((grant.uid,grant.expires,Some(id.clone()),Credential::Key(id),!grant.trade))
+        return Some((grant.uid,grant.expires,Some(id.clone()),Credential::Signed(id,grant.scope,grant.ips),!grant.trade))
     }
     let user = match message["type"].as_str()? {
         "auth" if !has(&["op","signature","sign","api_key","timestamp"]) => {
@@ -142,6 +142,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
         let mut request = 1;
         let batch_clock = batch_metrics::clock();
         let mut user = None;
+        let mut proof = Credential::Legacy;
         let mut restriction=None;
         let mut channels = 0;
         let (tx, mut rx) = mpsc::channel::<Reply>(REPLY_CAPACITY);
@@ -248,7 +249,8 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                                 return finish_websocket(&control, "invalid channels").await;
                             };
                             channels = initial;
-                            restriction=read_only.then_some(if matches!(credential,Credential::Key(_)) {"trade scope required"} else {"email verification required"});
+                            proof=credential.clone();
+                            restriction=read_only.then_some(if matches!(credential,Credential::Key(_)|Credential::Signed(..)) {"trade scope required"} else {"email verification required"});
                             gateway.connections.insert(
                                 connection,
                                 Connection {
@@ -265,7 +267,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                         }
                         OpCode::Binary | OpCode::Text => {
                             if let Some(uid) = user {
-                                if user_service::is_revoked(uid) {
+                                if user_service::is_revoked(uid) || (session_policy::LIVE.get().is_some() && !session_policy::allowed(uid,&proof)) {
                                     return finish_websocket(&control, "token revoked").await;
                                 }
                                 if frame.opcode == OpCode::Text && frame.payload.len() < MAX_PAYLOAD

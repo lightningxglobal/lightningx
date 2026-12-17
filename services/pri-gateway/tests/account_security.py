@@ -73,7 +73,7 @@ def verify_phrase(call, sql, box, user, email):
 
     set_phrase('Blue-Ocean', 'setup')
     set_phrase('Blue-Ocean', 'setup')
-    assert sql(f"SELECT count(*) FROM audit_log WHERE actor_user_id={uid} AND action='anti_phishing_changed'") == '1'
+    assert sql(f"SELECT count(*) FROM account_event_history WHERE actor_user_id={uid} AND action='anti_phishing_changed'") == '1'
     call('POST', 'auth/password/reset/request', dict(email=email))
     mail_contains('Password reset', 'Blue-Ocean')
     set_phrase('Blue-River', 'change')

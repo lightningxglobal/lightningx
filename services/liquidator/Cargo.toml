@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 lightning-catalog = { workspace = true, features = ["live"] }
 lightning-domain.workspace = true
+lightning-model.workspace = true
 aeron-wrapper.workspace = true
 lightning-transport.workspace = true
 lightning-infra.workspace = true

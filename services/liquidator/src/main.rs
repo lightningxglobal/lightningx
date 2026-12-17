@@ -326,7 +326,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         while events < MAX_BATCH_RECORDS {
             let Some(frame) = persist.poll() else { break };
             events += 1;
-            if let Some(user_id) = book.apply(&frame) {
+            if let Some(user_id) = book.apply(&frame)? {
                 if let Some(account) = book.get(user_id) {
                     handle_account(account.duplicate(), Instant::now());
                 }
@@ -616,7 +616,7 @@ mod tests {
         };
         let command = LiquidationCommand::new(&frame, &frame.positions[0], 3);
         let book = AccountBook::new(1, 1, vec![], Baseline {
-            checkpoints: BTreeMap::new(), accounts: BTreeMap::from([(7, frame)]), isolated: HashSet::new(),
+            checkpoints: BTreeMap::new(), accounts: BTreeMap::from([(7, frame)]),
         });
         let mut queue = PendingCommands::default();
         queue.push(command, true);

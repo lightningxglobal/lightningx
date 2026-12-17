@@ -47,6 +47,14 @@ async fn baseline_reads_cash_positions_mode_and_checkpoints() {
             .bind(id).bind(seq).execute(&pg).await.unwrap();
     }
 
+    // The preference remains isolated. The same instrument also has a cross leg.
+    sqlx::query("INSERT INTO positions (user_id, instrument_id, margin_mode, side, qty_lots, entry_price_ticks,
+                     leverage, used_margin_atoms, cost_atoms, maintenance_atoms)
+                 VALUES (910002, instrument_id_of('BTC_USDT'), 1, 'long', 2, 50000, 10, 40, 1000, 12)")
+        .execute(&pg).await.unwrap();
+    sqlx::query("UPDATE risk_accounts SET used_margin_atoms=140 WHERE user_id=910002")
+        .execute(&pg).await.unwrap();
+
     let symbols = [(symbol(), 1_000_000i64)];
     let baseline = read_baseline(&pg, 2, 5, &symbols).await.expect("baseline");
 
@@ -68,8 +76,12 @@ async fn baseline_reads_cash_positions_mode_and_checkpoints() {
 
     let isolated = baseline.accounts.get(&910_002).expect("shard-0 user present");
     assert_eq!(isolated.owner, 0);
-    assert!(isolated.positions[0].mode == MarginMode::Isolated { collateral_atoms: 100 });
-    assert!(isolated.positions[0].liquidation_remainder.is_none());
+    assert_eq!(isolated.used_margin_atoms, Some(140));
+    assert_eq!(isolated.positions.len(), 2);
+    assert!(isolated.positions[0].mode == MarginMode::Cross);
+    assert_eq!(isolated.positions[0].qty_lots, 2);
+    assert!(isolated.positions[1].mode == MarginMode::Isolated { collateral_atoms: 100 });
+    assert!(isolated.positions[1].liquidation_remainder.is_none());
 
     // A user with cash and no position is still an account (cash can change what a later fill means).
     let flat = baseline.accounts.get(&910_004).expect("flat user present");

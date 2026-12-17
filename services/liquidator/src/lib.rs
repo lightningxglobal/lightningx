@@ -1,3 +1,4 @@
+use lightning_model::MarginKind;
 use lightning_domain::risk::{PositionSide, RiskStatus, assessment::AccountAssessment, calc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5,6 +6,23 @@ pub enum MarginMode {
     Cross,
     Isolated { collateral_atoms: i64 },
     Portfolio,
+}
+
+impl MarginMode {
+    fn from_kind(kind: MarginKind, collateral_atoms: i64) -> Self {
+        match kind {
+            MarginKind::Cross => Self::Cross,
+            MarginKind::Isolated => Self::Isolated { collateral_atoms },
+        }
+    }
+
+    fn kind(self) -> Option<MarginKind> {
+        match self {
+            Self::Cross => Some(MarginKind::Cross),
+            Self::Isolated { .. } => Some(MarginKind::Isolated),
+            Self::Portfolio => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

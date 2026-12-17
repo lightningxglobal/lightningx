@@ -16,8 +16,6 @@ pub struct Baseline {
     /// pg-writer's applied-up-to sequence per publisher at the moment of the read.
     pub checkpoints: BTreeMap<i64, i64>,
     pub accounts: BTreeMap<i64, AccountFrame>,
-    /// (user, symbol) pairs the owner chose to trade isolated. Not carried by change events.
-    pub isolated: std::collections::HashSet<(i64, [u8; 16])>,
 }
 
 /// Cash, positions and margin mode of every account, in one REPEATABLE READ snapshot together
@@ -59,15 +57,10 @@ pub async fn read_baseline(
         });
     }
 
-    let isolated: std::collections::HashSet<(i64, [u8; 16])> =
-        sqlx::query("SELECT user_id, symbol FROM isolated_margin_markets_readable")
-            .fetch_all(&mut *tx).await?
-            .into_iter().map(|row| (row.get::<i64, _>(0), pack(&row.get::<String, _>(1)))).collect();
-
     for row in sqlx::query(
         "SELECT user_id, symbol, side, qty_lots, entry_price_ticks, used_margin_atoms, cost_atoms,
-                maintenance_atoms, bankruptcy_price_ticks, remainder_order_id, remainder_qty_lots
-           FROM positions_readable ORDER BY user_id, symbol")
+                maintenance_atoms, bankruptcy_price_ticks, remainder_order_id, remainder_qty_lots, margin_mode
+           FROM positions_readable ORDER BY user_id, symbol, margin_mode")
         .fetch_all(&mut *tx).await?
     {
         let user_id: i64 = row.get(0);
@@ -81,16 +74,14 @@ pub async fn read_baseline(
             "short" => PositionSide::Short,
             other => anyhow::bail!("unknown position side {other:?} for user {user_id}"),
         };
+        let kind = lightning_model::MarginKind::from_code(u8::try_from(row.get::<i16, _>("margin_mode"))?)
+            .ok_or_else(|| anyhow::anyhow!("invalid position margin mode"))?;
         let used_margin: i64 = row.get(5);
         let bankruptcy: i64 = row.get(8);
         let (remainder_id, remainder_qty): (i64, i64) = (row.get(9), row.get(10));
         account.positions.push(Position {
             symbol,
-            mode: if isolated.contains(&(user_id, symbol)) {
-                MarginMode::Isolated { collateral_atoms: used_margin }
-            } else {
-                MarginMode::Cross
-            },
+            mode: MarginMode::from_kind(kind, used_margin),
             side,
             qty_lots: row.get(3),
             entry_ticks: row.get(4),
@@ -105,18 +96,10 @@ pub async fn read_baseline(
         });
     }
     tx.commit().await?;
-    Ok(Baseline { checkpoints, accounts, isolated })
+    Ok(Baseline { checkpoints, accounts })
 }
 
 fn symbol_name(symbol: &[u8; 16]) -> &str {
     let end = symbol.iter().position(|b| *b == 0).unwrap_or(symbol.len());
     std::str::from_utf8(&symbol[..end]).unwrap_or("")
-}
-
-fn pack(name: &str) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    let bytes = name.as_bytes();
-    let n = bytes.len().min(16);
-    out[..n].copy_from_slice(&bytes[..n]);
-    out
 }

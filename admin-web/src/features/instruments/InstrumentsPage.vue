@@ -33,6 +33,8 @@ import { emptyListPayload, scaleOf } from './listForm.ts'
 import { listPayload, parseRisk, scaleOfPayload, type RiskSource } from './riskForm.ts'
 import { haltView, type HaltView } from '../danger/haltView.ts'
 import { currentOf, updatableState, updatePayload } from './updateForm.ts'
+import CatalogEditor from './CatalogEditor.vue'
+import type { Snapshot } from './rustCatalog.ts'
 import { parseItems } from './catalogModel.ts'
 import { safeText } from './pushModel.ts'
 import { useCatalog } from './useCatalog.ts'
@@ -46,6 +48,8 @@ const instruments = useInstrumentsSource()
 const ticker = useTickerSource()
 const state = useStateSource()
 const catalog = useCatalog(() => useApi().getInstrumentCatalog())
+const live = computed(() => catalog.data.value as { source?: string; catalog?: Snapshot; writable?: boolean } | null)
+const legacyActions = computed(() => live.value?.source !== 'lightning-data' && !catalog.failed.value && !catalog.loading.value)
 const assets = useCatalog(() => useApi().getInstrumentAssets())
 const assetCodes = computed(() => {
   const view = assets.data.value
@@ -250,18 +254,24 @@ const toggle = (sym: string) => {
       <strong>{{ t('danger.audit.title') }}</strong>
       {{ t('danger.audit.body') }}
     </Banner>
+    <CatalogEditor
+      v-if="live?.catalog"
+      :snapshot="live.catalog"
+      :writable="live.writable === true && !catalog.failed.value && !catalog.loading.value"
+      @refresh="catalog.load(); assets.load()"
+    />
     <CatalogCard
       :catalog="catalog"
-      :can-write="manage.canWrite.value"
-      :can-stop="stop.canWrite.value"
-      :can-resume="resume.canWrite.value"
+      :can-write="legacyActions && manage.canWrite.value"
+      :can-stop="legacyActions && stop.canWrite.value"
+      :can-resume="legacyActions && resume.canWrite.value"
       :public-states="publicStates"
       :halt-views="haltViews"
       :live-views="liveViews"
       :public-ids="publicIds"
       :asset-scales="assetScales"
-      :can-edit-risk="canEditRisk"
-      :can-resend-matcher="canResendMatcher"
+      :can-edit-risk="legacyActions && canEditRisk"
+      :can-resend-matcher="legacyActions && canResendMatcher"
       @register="openRegister"
       @bootstrap="openBootstrap"
       @list="openList"
@@ -281,7 +291,7 @@ const toggle = (sym: string) => {
     <AssetCatalogCard
       v-if="canReadState"
       :assets="assets"
-      :can-write="canRegisterAsset"
+      :can-write="legacyActions && canRegisterAsset"
       @register="action.begin('registerInstrumentAsset')"
     />
     <PushStatusCard

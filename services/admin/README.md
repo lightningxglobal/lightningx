@@ -19,3 +19,9 @@ ADMIN_FACTOR_KEY 从独立密钥管理系统注入，格式为 32 个随机字�
 沿用 lightning-data 的目录路径和 HTTP 方法，管理入口请求体使用 `{"version":12,"reason":"调整显示精度","ref":"OPS-42","body":{"name":"Example","display_scale":4,"active":true}}`。version 来自最近一次完整目录读取。请求头带 Idempotency-Key、X-CSRF-Token 和新的 X-Admin-TOTP。幂等键在同一操作的所有重试中保持一致。查询结果使用 GET /api/pri/v1/admin/operations/{operation_id}。pending 和 unknown 都不能作为成功处理。后台只查询回执，不重新投递。
 
 本地隔离联测需 Docker Desktop、postgres:16-alpine、Chromium。先构建 admin 与 lightning-data 到同一目录。在 admin-web 下运行 `ADMIN_TEST_BINARY=/absolute/path/to/admin node scripts/test-rust.mjs`。脚本使用临时 PostgreSQL 容器及两个独立数据库。
+
+## 管理目录
+
+设置 DATA_CATALOG_GRPC_ADDR 为 lightning-data 内网 gRPC 地址（例如 127.0.0.1:14002），并使其与写入地址对应同一套目录。管理员在合约页选择资产或合约，查看完整定义，按权限更新。新合约先登记并设置规则和撮合路由，再执行上市。下市前必须先暂停交易。定点数字段使用十进制字符串。保存后显示目录版本，不能依据该版本推断所有交易实例均已应用。
+
+读取 `GET /api/pri/v1/admin/instruments` 包含目录定义和未上市、下市记录。读取 `GET /api/pri/v1/admin/instruments/assets` 返回资产列表。响应丢失时可以使用原 Idempotency-Key 请求 `GET /api/pri/v1/admin/operations/by-key`，只允许查询本人操作。

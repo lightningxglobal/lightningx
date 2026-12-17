@@ -20,6 +20,7 @@ use sqlx::PgPool;
 use std::{env, sync::Arc};
 
 struct Backend {
+    catalog_grpc: Option<std::net::SocketAddr>,
     catalog: Option<operations::Destination>,
     db: PgPool,
     origin: String,
@@ -85,6 +86,11 @@ fn router(app: App) -> Router {
         .route("/session/logout", post(auth::logout))
         .route("/whoami", get(auth::whoami))
         .route("/state", get(state))
+        .route(
+            "/instruments",
+            get(catalog::read).post(operations::create_instrument),
+        )
+        .route("/instruments/assets", get(catalog::read))
         .route("/operations/:id", get(operations::read))
         .route("/me/history", get(operations::history))
         .route("/audit/records", get(operations::history))
@@ -118,6 +124,10 @@ async fn main() -> anyhow::Result<()> {
         "invalid admin origin"
     );
     let app = Arc::new(Backend {
+        catalog_grpc: env::var("DATA_CATALOG_GRPC_ADDR")
+            .ok()
+            .map(|a| lightning_catalog::internal_addr(&a))
+            .transpose()?,
         catalog: operations::Destination::configured()?,
         db,
         key,

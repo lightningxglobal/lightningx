@@ -197,8 +197,24 @@ pub async fn read(
     Path(id): Path<String>,
 ) -> Result<Response> {
     let actor = auth::session(&app, &headers, false).await?;
-    let mut record:Record=sqlx::query_as("SELECT operation_id,fingerprint,state,receipt FROM admin_operations WHERE operation_id=$1 AND (operator=$2 OR $3)")
-        .bind(id).bind(&actor.name).bind(actor.require("audit.read").is_ok()).fetch_optional(&app.db).await?.ok_or(Error::Denied)?;
+    let record: Option<Record> = if id == "by-key" {
+        let key = headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .ok_or(Error::Invalid)?;
+        sqlx::query_as("SELECT operation_id,fingerprint,state,receipt FROM admin_operations WHERE idem_key=$1 AND operator=$2")
+            .bind(key).bind(&actor.name).fetch_optional(&app.db).await?
+    } else {
+        sqlx::query_as("SELECT operation_id,fingerprint,state,receipt FROM admin_operations WHERE operation_id=$1 AND (operator=$2 OR $3)")
+        .bind(id).bind(&actor.name).bind(actor.require("audit.read").is_ok()).fetch_optional(&app.db).await?
+    };
+    let Some(mut record) = record else {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"result":"unknown","operation_id":""})),
+        )
+            .into_response());
+    };
     if matches!(record.state.as_str(), "pending" | "unknown") {
         reconcile(&app, &mut record).await?;
     }
@@ -279,4 +295,19 @@ pub async fn recover(app: App) {
             }
         }
     }
+}
+
+pub async fn create_instrument(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response> {
+    write(
+        State(app),
+        headers,
+        Method::POST,
+        Path("instruments".into()),
+        body,
+    )
+    .await
 }

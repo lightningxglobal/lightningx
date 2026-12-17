@@ -58,12 +58,13 @@ try {
   const origin = 'http://127.0.0.1:' + webPort
   const env = {
     PATH: process.env.PATH,
+    DATA_CATALOG_GRPC_ADDR: '127.0.0.1:' + await port(),
     DATA_MGMT_ADDR: '127.0.0.1:' + await port(), DATA_MGMT_TOKEN: randomBytes(32).toString('hex'),
     ADMIN_ADDR: apiAddress, ADMIN_ORIGIN: origin, ADMIN_FACTOR_KEY: randomBytes(32).toString('hex'),
     ADMIN_DATABASE_URL: 'postgres://postgres:' + dbPassword + '@127.0.0.1:' + dbPort + '/postgres',
   }
   data = spawn(join(dirname(binary), 'lightning-data'), [], {
-    env: { PATH: env.PATH, DATA_ADDR: '127.0.0.1:' + await port(), DATA_MGMT_ADDR: env.DATA_MGMT_ADDR,
+    env: { PATH: env.PATH, DATA_CATALOG_GRPC_ADDR: env.DATA_CATALOG_GRPC_ADDR, DATA_ADDR: '127.0.0.1:' + await port(), DATA_MGMT_ADDR: env.DATA_MGMT_ADDR,
       DATA_MGMT_TOKEN: env.DATA_MGMT_TOKEN, DATABASE_URL: env.ADMIN_DATABASE_URL.replace(/postgres$/, 'catalog') },
     stdio: ['ignore', 'ignore', 'inherit'],
   })
@@ -87,7 +88,8 @@ try {
   const input = key => page.getByTestId(key + '-input').locator('input')
   await input('name').fill('test-admin')
   await input('password').fill(password)
-  const otp = code()
+  // Log in with the previous accepted time step to reserve the current code for a write.
+  const otp = code(-1)
   await input('totp').fill(otp)
   await page.getByTestId('submit').click()
   await page.getByTestId('side-nav').waitFor()
@@ -104,6 +106,18 @@ try {
   assert(cookies.find(c => c.name === '__Host-admin').httpOnly)
   const headers = { Origin: origin, 'X-CSRF-Token': csrf }
   assert.equal((await client.post(url + '/session/logout', { data: {}, headers: { ...headers, Origin: 'https://invalid.test' } })).status(), 403)
+  await page.goto(origin + '/instruments')
+  const editor = page.getByTestId('catalog-editor')
+  await editor.getByTestId('edit-newAsset').click()
+  await editor.getByTestId('catalog-json').fill(JSON.stringify({ code: 'UITEST', name: 'Test asset', scale: 8, display_scale: 2, active: false }))
+  const fields = editor.locator('form input')
+  await fields.nth(0).fill('Browser test')
+  await fields.nth(1).fill('UITEST')
+  await fields.nth(2).fill(code())
+  await editor.locator('button[type=submit]').click()
+  await page.getByTestId('asset-row-UITEST').waitFor()
+  assert.equal(catalogSql("SELECT count(*) FROM assets WHERE definition->>'code'='UITEST'"), '1')
+  console.log('Chromium catalog form, TOTP, gRPC snapshot refresh and asset list passed')
   const version = Number(catalogSql('SELECT version FROM instrument_catalog_head'))
   const body = { code: 'TSTX', name: 'Sandbox', scale: 8, display_scale: 4, active: true }
   const command = { reason: 'test registration', version, body }
@@ -126,9 +140,9 @@ try {
   assert.equal((await client.post(internal + '/assets', { data: { ...body, name: 'different' }, headers: direct })).status(), 409)
   assert.equal((await client.post(internal + '/assets', { data: { ...body, code: 'TSTY' }, headers: { ...direct, 'X-Operation-Id': randomBytes(32).toString('hex') } })).status(), 409)
   assert.equal(Number(catalogSql('SELECT version FROM instrument_catalog_head')), version + 1)
-  assert.equal(catalogSql('SELECT count(*) FROM catalog_operation_receipts'), '1')
-  assert.equal(sql('SELECT count(*) FROM admin_operations'), '1')
-  sql("UPDATE admin_operations SET state='unknown',receipt=NULL")
+  assert.equal(catalogSql('SELECT count(*) FROM catalog_operation_receipts'), '2')
+  assert.equal(sql('SELECT count(*) FROM admin_operations'), '2')
+  sql("UPDATE admin_operations SET state='unknown',receipt=NULL WHERE idem_key='register-1'")
   const restored = await (await client.get(url + '/operations/' + first.operation_id)).json()
   assert.deepEqual(restored.receipt, first.receipt)
   const history = await (await client.get(url + '/me/history')).json()

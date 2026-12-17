@@ -45,3 +45,25 @@ fn admin_only_forwards_catalog_writes() {
     }
     assert!(!allowed(&Method::DELETE, "instruments/1"));
 }
+
+#[test]
+fn administrative_catalog_retains_delisted_instruments_and_exact_ticks() {
+    let mut c = lightning_catalog::Catalog {
+        version: 17,
+        ..Default::default()
+    };
+    c.instruments.push(lightning_catalog::Instrument {
+        instrument_id: 7,
+        lifecycle: "DELISTED".into(),
+        rules: Some(lightning_catalog::Rules {
+            tick_size: "0.00000001".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let view = catalog::view(&c, true);
+    assert_eq!(view["items"][0]["status"], "delisted");
+    assert_eq!(view["items"][0]["tick"], "0.00000001");
+    assert_eq!(view["catalog"]["instruments"][0]["instrument_id"], 7);
+    assert_eq!(view["release_id"], "17");
+}

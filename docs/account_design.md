@@ -287,11 +287,37 @@ sequenceDiagram
 ### 7.2 从网关 A 撤销网关 B 的连接
 
 1. 用户在 A 撤销一个设备。Account 提交对应会话的 revoked_at。密钥撤销使用指纹，冻结使用用户状态。
-2. 默认各网关后台约每秒从 PostgreSQL 刷新一次只读快照。配置 ACCOUNT_PROJECTION_CONFIG 时通过 gRPC 初始化和补缺，Redpanda 订阅授权增量及签名水位，独立线程通过 ArcSwap 发布分片快照。快照检查包括主用户和当前交易账户的冻结状态、撤销的 SID、密钥指纹和已迁移用户的旧凭据限制。
+2. 默认各网关后台约每秒从 PostgreSQL 刷新一次只读快照。配置 ACCOUNT_PROJECTION_CONFIG 时独立线程通过一条双向 gRPC 流按需订阅活跃用户及凭据，通过 ArcSwap 发布分片快照。授权 Redpanda 仅连接账户副本。快照检查包括主用户和当前交易账户的冻结状态、撤销的 SID、密钥指纹和已迁移用户的旧凭据限制。
 3. B 的存量连接检查会移除凭据已过期或被撤销的连接。撤销传播有刷新和连接检查延迟，不承诺提交同一瞬间跨网关断开。快照年龄达到 5 秒时依赖该策略的鉴权拒绝放行。5 秒是快照新鲜度阈值，不能当作断开连接的硬时限。
 4. 私有 WebSocket 每笔命令使用连接权限，开启 SDK 后每次命令在本地复核授权，后台还会断开已撤权的空闲连接。无需逐笔请求 Account、发送邮件或等待数据库校验 TOTP。**签名 REST 请求仍有数据库校验成本**，不能用 WebSocket 的处理方式估算其时延。
 
 实现见 [services/pri-gateway/src/session_policy.rs](../services/pri-gateway/src/session_policy.rs)、[services/pri-gateway/src/subscriptions.rs](../services/pri-gateway/src/subscriptions.rs) 和 [services/pri-gateway/src/websocket.rs](../services/pri-gateway/src/websocket.rs)。
+
+#### 按需授权流
+
+```mermaid
+sequenceDiagram
+    participant W as 私有 WS
+    participant G as pri-gateway
+    participant A as Account 副本
+    participant P as PostgreSQL
+    W->>G: JWT 或 API Key 认证
+    G->>A: 首次关注用户、主账户、SID 或密钥指纹
+    A->>P: 同一快照读取提交版本和关注记录
+    A-->>G: 订阅代次、版本、授权状态
+    G->>G: 原子发布并复核凭据
+    G-->>W: 认证结果
+    P-->>A: 已提交变更（Redpanda 通知或轮询）
+    A-->>G: 仅相关变更以及源端进度
+    W->>G: 最后一个使用该凭据的连接退出
+    G->>A: 退订不再使用的记录
+```
+
+网关引用计数以授权记录为单位，同一用户的不同凭据分别验证。重复连接共享用户记录。HTTP 不登记在线关系，启用 SDK 时独立查库。首次 WS 准入等待对应订阅代次已完整发布。每次只发一组订阅变更，传输分块不作为在线数上限。授权流断开时，Account 释放该流的关注集合，网关保留仍在线的本地引用。新流按当前集合重新查询，包括断线期间的撤权。增量版本跨度超过 2048 或有缺口时重取关注集合。没有用户级租约。配置与切换见 [docs/ops/account-operations.md](ops/account-operations.md)。
+
+#### 后续需求：API Key 断线撤单（本次未启用）
+
+计划允许用户选择在程序异常退出、所有相关交易连接消失后，撤销受保护的活动委托。当前只跟踪网关内授权引用，不能直接作为跨网关撤单信号。后续需明确按 Key 还是按交易账户保护、订单归属及重连等待时长。应跨网关汇总实际交易连接，由订单所属 OMS 执行。单条 WS 退出、授权流重连、Account 滚动升级、HTTP 请求结束均不能单独触发撤单。HTTP-only 客户端没有常驻连接，需另定存活信号。
 
 ### 7.3 程序化交易
 

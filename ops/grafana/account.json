@@ -196,9 +196,9 @@
           "legendFormat": "gateway_auth_gaps_total {{instance}}"
         },
         {
-          "expr": "increase(gateway_auth_bus_total[5m])",
+          "expr": "increase(gateway_auth_batches_total[5m])",
           "refId": "B",
-          "legendFormat": "gateway_auth_bus_total {{instance}}"
+          "legendFormat": "gateway_auth_batches_total {{instance}}"
         }
       ]
     },

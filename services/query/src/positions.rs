@@ -24,6 +24,7 @@ pub(super) fn should_warn(symbol: &str, now: std::time::Instant) -> bool {
 #[derive(sqlx::FromRow)]
 struct PositionRow {
     instrument_id: i32,
+    margin_mode: i16,
     symbol: String,
     side: String,
     qty_lots: i64,
@@ -33,8 +34,8 @@ struct PositionRow {
     updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// GET /api/positions — the stored perpetual positions, one per symbol,
-/// ordered by symbol. Raw lots/ticks/atoms plus the display fields the
+/// GET /api/positions — the stored perpetual positions, one per symbol and mode,
+/// ordered by symbol and mode. Raw lots/ticks/atoms plus the display fields the
 /// OMS positions endpoint uses (`quantity`, `entry_price`, `used_margin`).
 pub(super) async fn handle_positions(
     State(s): State<AppState>,
@@ -62,8 +63,8 @@ pub(super) async fn handle_positions(
         .fetch_one(&mut *tx)
         .await?;
         let rows = sqlx::query_as::<_, PositionRow>(
-            "SELECT instrument_id, symbol, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, updated_at
-             FROM positions_readable WHERE user_id = $1 ORDER BY symbol LIMIT $2 OFFSET $3",
+            "SELECT instrument_id, symbol, margin_mode, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms, updated_at
+             FROM positions_readable WHERE user_id = $1 ORDER BY symbol, margin_mode LIMIT $2 OFFSET $3",
         )
         .bind(user_id)
         .bind(paging.read_limit())
@@ -84,6 +85,7 @@ pub(super) async fn handle_positions(
                     }
                     json!({
                         "symbol": p.symbol,
+                        "margin_mode": lightning_model::MarginKind::from_code(p.margin_mode as u8),
                         "side": p.side,
                         "qty_lots": p.qty_lots,
                         "entry_price_ticks": p.entry_price_ticks,

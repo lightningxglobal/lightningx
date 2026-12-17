@@ -1141,3 +1141,27 @@ async fn funding_payments_require_auth_and_filter_by_owner_and_symbol() {
     assert_eq!(empty["total"], 0);
     pg.close().await;
 }
+
+#[tokio::test]
+async fn dual_margin_position_pages_keep_same_direction_legs_separate() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let uid = user(&pg, "dual-margin").await;
+    sqlx::query("INSERT INTO positions(user_id,instrument_id,margin_mode,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
+                 VALUES ($1,instrument_id_of('BTC_USDT'),2,'long',2,100,10,20,200),
+                        ($1,instrument_id_of('BTC_USDT'),1,'long',1,100,10,10,100)")
+        .bind(uid).execute(&pg).await.unwrap();
+    let state = AppState { units: Default::default(), db: Arc::new(pg.clone()), revocations: None };
+    for (page, mode) in [(1, "cross"), (2, "isolated")] {
+        let uri = format!("/x?page={page}&page_size=1").parse().unwrap();
+        let response = handle_positions(State(state.clone()), bearer(uid), Query::try_from_uri(&uri)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_of(response).await;
+        assert_eq!(body["items"][0]["margin_mode"], mode);
+        assert_eq!(body["items"][0]["qty_lots"], page);
+    }
+    sqlx::query("DELETE FROM positions WHERE user_id=$1").bind(uid).execute(&pg).await.unwrap();
+    cleanup(&pg, &[uid]).await;
+}

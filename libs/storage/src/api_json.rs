@@ -33,6 +33,7 @@ pub fn order_json(o: &DbOrder) -> Value {
         "side": name(o.side, Side::from_code, Side::name),
         "type": name(o.order_type, OrderType::from_code, OrderType::name),
         "time_in_force": name(o.time_in_force, TimeInForce::from_code, TimeInForce::name),
+        "margin_mode": u8::try_from(o.flags).ok().and_then(|f| OrderFlags(f).margin_mode()),
         "reduce_only": u8::try_from(o.flags).is_ok_and(|f| OrderFlags(f).reduce_only()),
         "source": name(o.source, OrderSource::from_code, OrderSource::name),
         "price": o.price_atoms.map(decimal),
@@ -94,7 +95,7 @@ mod tests {
             side: 2,
             order_type: 1,
             time_in_force: 4,
-            flags: 1,
+            flags: 5,
             source: 3,
             price_atoms: Some(6_500_000_000_000),
             quantity_atoms: 1_000_000,
@@ -123,6 +124,7 @@ mod tests {
                 "type": "limit",
                 "time_in_force": "post_only",
                 "reduce_only": true,
+                "margin_mode": "isolated",
                 "source": "trigger",
                 "price": "65000",
                 "quantity": "0.01",
@@ -198,6 +200,7 @@ mod tests {
             assert!(v[key].is_null(), "{key} must be null");
         }
         assert_eq!(v["reduce_only"], false);
+        assert_eq!(v.get("margin_mode"), Some(&Value::Null));
         assert_eq!(v["status"], "canceled");
         assert_eq!(v["reason"], "triggered");
     }

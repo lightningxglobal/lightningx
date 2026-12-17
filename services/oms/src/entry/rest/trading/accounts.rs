@@ -90,35 +90,40 @@ pub(crate) async fn handle_positions(
     // Perp positions of the trading account, from the risk engine. Wallet
     // balances are not positions (there is no spot trading).
     let mut views: Vec<Value> = Vec::new();
-    for symbol in s.valid_symbols.iter() {
-        let key = pack_str16(symbol);
-        let Some(position) = s.risk_engine.positions.get(&s.risk_engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(&key))) else {
-            continue;
-        };
-        let (mark_ticks, upnl) = s.risk_engine.position_at_mark(&position);
-        // Listed: valid_symbols comes from SYMBOLS, checked at boot.
-        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
-        // Decimal strings (D2), as the query service answers; null only on
-        // an atoms overflow.
-        let price = |ticks| {
-            rules
-                .ticks_to_price_atoms(ticks)
-                .ok()
-                .map(AmountAtoms::to_decimal_string)
-        };
-        views.push(json!({
-            "symbol": symbol,
-            "side": position.side.as_db_str(),
-            "quantity": rules.lots_to_quantity_atoms(position.qty_lots).ok().map(AmountAtoms::to_decimal_string),
-            "cost": AmountAtoms::from_atoms(position.cost_atoms).to_decimal_string(),
-            "maintenance_margin": AmountAtoms::from_atoms(position.maintenance_margin).to_decimal_string(),
-            "entry_price": price(position.entry_price_ticks),
-            "mark_price": price(mark_ticks),
-            "liquidation_price": price(position.liquidation_price_ticks),
-            "unrealized_pnl": AmountAtoms::from_atoms(upnl).to_decimal_string(),
-            "used_margin": AmountAtoms::from_atoms(position.initial_margin).to_decimal_string(),
-            "leverage": position.leverage,
-        }));
+    let mut symbols: Vec<_> = s.valid_symbols.iter().collect();
+    symbols.sort_unstable();
+    for symbol in symbols {
+        let instrument = lightning_transport::wire::instruments::id_of(&pack_str16(symbol));
+        for mode in lightning_model::MarginKind::ALL {
+            let Some(position) = s.risk_engine.positions.get(&(user_id, instrument, mode)) else {
+                continue;
+            };
+            let (mark_ticks, upnl) = s.risk_engine.position_at_mark(&position);
+            // Listed: valid_symbols comes from SYMBOLS, checked at boot.
+            let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(symbol);
+            // Decimal strings (D2), as the query service answers; null only on
+            // an atoms overflow.
+            let price = |ticks| {
+                rules
+                    .ticks_to_price_atoms(ticks)
+                    .ok()
+                    .map(AmountAtoms::to_decimal_string)
+            };
+            views.push(json!({
+                "symbol": symbol,
+                "margin_mode": mode.as_str(),
+                "side": position.side.as_db_str(),
+                "quantity": rules.lots_to_quantity_atoms(position.qty_lots).ok().map(AmountAtoms::to_decimal_string),
+                "cost": AmountAtoms::from_atoms(position.cost_atoms).to_decimal_string(),
+                "maintenance_margin": AmountAtoms::from_atoms(position.maintenance_margin).to_decimal_string(),
+                "entry_price": price(position.entry_price_ticks),
+                "mark_price": price(mark_ticks),
+                "liquidation_price": price(position.liquidation_price_ticks),
+                "unrealized_pnl": AmountAtoms::from_atoms(upnl).to_decimal_string(),
+                "used_margin": AmountAtoms::from_atoms(position.initial_margin).to_decimal_string(),
+                "leverage": position.leverage,
+            }));
+        }
     }
     (StatusCode::OK, Json(json!(views))).into_response()
 }
@@ -151,6 +156,11 @@ mod tests {
             0,
         );
 
+        state.risk_engine.on_fill_for(
+            (uid, lightning_transport::wire::instruments::ensure(&pack_str16("BTC_USDT")), lightning_model::MarginKind::Isolated),
+            Side::Buy, (50_000.0 / rules.price_tick) as i64, rules.quantity_to_lots(0.02).unwrap(),
+            10_000_000_000, 0, rules.notional_scale, rules.default_leverage, rules.maintenance_rate_bps, 0,
+        );
         let claims = user_service::Claims {
             sub: uid,
             email: String::new(),
@@ -167,7 +177,10 @@ mod tests {
             .unwrap();
         let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
 
-        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["margin_mode"], "cross");
+        assert_eq!(rows[1]["margin_mode"], "isolated");
+        assert_eq!(rows[1]["quantity"], "0.02");
         assert_eq!(rows[0]["symbol"], "BTC_USDT");
         assert_eq!(rows[0]["side"], "long");
         // Amounts are decimal strings (D2), as in the query service.

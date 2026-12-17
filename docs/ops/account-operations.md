@@ -1,0 +1,52 @@
+# Account 上线与值班手册
+
+先备份数据库和密钥，执行迁移 082 至 084。保留旧 audit_log。升级账户服务后再按网关逐台启用 SDK。首次升级旧版服务时旧进程没有持久维护协议，先由负载均衡摘流并排空。新部署要求每个账户副本有独立、固定的 instance_id，每个私有网关有独立 ID。不要复用同一 ID 并行启动两个进程。
+
+## 授权同步
+
+账户和网关的 ACCOUNT_PROJECTION_CONFIG 指向各自的 JSON 文件。
+
+```json
+{"grpc":"127.0.0.1:5061","brokers":"127.0.0.1:9092","topic":"account.auth.v1","secret_env":"ACCOUNT_BUS_SECRET"}
+```
+
+- 每个集群预建一个专用单分区 topic。双方注入同一独立随机密钥 ACCOUNT_BUS_SECRET，至少 32 字节。仅允许账户服务写入、网关读取。HMAC 校验来源和完整性，消息包含会话标识及 IP 等敏感信息。客户端使用明文协议，仅在隔离可信网络使用，跨机通过受保护的隧道。gRPC 只允许回环地址，使用本地代理转至账户服务并校验对端。所有机器对时。
+- 网关先获取一致快照，再并行接收 Redpanda 增量和 gRPC 校准。检查两个来源的进度，实际冻结测试账户并核对所有网关。源端提交成功与所有网关生效存在时间差。两路失联 5 秒后拒绝依赖过期数据的授权，空闲 WS 由周期检查断开。先修复来源并追平，再接流。
+- 未配置时网关沿用数据库轮询。迁移后授权写操作仍在原事务更新全局版本和 outbox，避免按自增 ID 猜测提交顺序。观察写锁等待和积压。回退时先确认数据库可用，逐台摘流并移除网关配置、重启、验证。若恢复较旧的数据库，先隔离旧发布方，切换新 topic 和签名密钥，所有网关重新加载快照。
+- HTTP 签名及 WS 签名登录仍查库并写入共享防重放记录。已认证 WS 发单只读本地授权状态。账户写操作等待本机同步有时间上限，超时先查询结果，切勿自动重发业务操作。
+
+## 轮换网关凭据
+
+账户端 ACCOUNT_GATEWAY_CONFIG 示例为 `{"7":{"1":"ACCOUNT_GW7","2":"file:/run/secrets/g7-next"},"8":"ACCOUNT_GW8"}`。每个版本使用独立 64 位十六进制字符串。网关用 GATEWAY_ACCOUNT_TOKEN_FILE 引用只含凭据的文件。文件限服务用户读取，使用同目录临时文件原子替换。先让所有账户实例同时接受两个版本，等待至少一轮重载（约一秒），再切换网关文件。确认每个副本接受新版本且旧版本已停用，最后移除旧版本并验证旧凭据被拒绝。配置解析失败会保留上次有效值，检查重载告警。格式正确但值错误时恢复已知可用版本。
+
+## 滚动升级
+
+ACCOUNT_MAINTENANCE_CONFIG 示例为 `{"instance_id":"account-a","paused":false}`。首次初始化后数据库保存的模式优先。未配置的临时实例不得用于自动升级。管理接口 GET 或 POST /internal/v1/account/maintenance 只走定向内网地址，带管理员 Bearer 和网关身份。手工操作提交 `{"instance_id":"account-a","mode":"DRAINING","reason":"planned upgrade"}`。确认 in_flight 为零再进入 MAINTENANCE。紧急撤权和后台任务仍可能写库。
+
+运行 `python3 scripts/account_rollout.py /secure/roll.json`。配置顶层 instances 数组至少两项，每项结构如下，替换真实路径和摘要。脚本信任配置文件中的可执行命令，限制写权限。
+
+```json
+{
+  "id":"account-a","endpoint":"http://127.0.0.1:4030","timeout":60,
+  "admin_env":"ACCOUNT_ADMIN_TOKEN","gateway_env":"ACCOUNT_GW7","gateway_id":7,
+  "sha256":"<64 lowercase hex digits>",
+  "capacity":["/ops/capacity","account-a"],"drain":["/ops/drain","account-a"],
+  "install":["/ops/install","account-a","/staging/account-service"],
+  "verify":["/ops/verify","account-a"],"smoke":["/ops/smoke","account-a"],
+  "join":["/ops/join","account-a"],"check":["/ops/check","account-a"]
+}
+```
+
+由部署环境提供命令，成功返回 0。依次验证剩余容量、摘流、安装并重启、检查数据库和授权进度、恢复写入后用测试账号验证登录和撤权、接流、确认实际路由和错误率。脚本检查实例、启动标识、维护模式和制品摘要。失败立即停止，人工确认摘流状态，核实当前进程和数据库模式。仅当 Schema 兼容时回装旧制品，重复检查后恢复 RUNNING 和接流。禁止直接重跑掩盖失败。
+
+## 分区与归档
+
+账户服务预建 UTC 日分区。默认分区有数据时先查缺失日期和 DDL 锁等待，安排受控迁移，禁止直接清空。资金和管理员审计保留原表。
+
+用受限 PGHOST、PGDATABASE、PGUSER 和 PGPASSFILE，配置每天执行 `python3 -B scripts/account_archive.py /secure/archive.json`。示例 `{"directory":"/archive/account","retention_days":365}`。提前创建独立加密磁盘目录，权限 0700。使用 psql 和 PostgreSQL 二进制 COPY，保留兼容的数据库版本、表结构和 account_archive_manifest 备份。脚本校验压缩文件摘要并读回逐行比对，失败检查退出码、空间、清单和源分区。
+
+恢复演练在隔离数据库副本上用同一工具和 `{"directory":"/archive/account","restore_day":"2025-01-01"}`，检查 recovered_20250101 的行数、时间范围、匿名事件和指定用户记录。恢复表不自动并入在线历史。默认保留源分区。业务批准保留期且异地备份和恢复通过后，才可同时设置 remove_verified 和 restore_drill_confirmed 为 true，后续轮次重新校验后才移除已归档分区。
+
+## 监控
+
+Prometheus 采集各账户实例 /metrics 和网关 /internal/v1/authorization/metrics。网关使用 ACCOUNT_ADMIN_TOKEN 的 Bearer 认证，采集路径仅开放给受控内网。导入 [ops/grafana/account.json](../../ops/grafana/account.json)，选择 Prometheus 数据源。加载 [ops/grafana/account.rules.yml](../../ops/grafana/account.rules.yml)，接入值班通知。分别检查目标在线、授权过期、积压、邮件延迟、重载失败、清理和归档。测试环境注入过期后恢复，确认收到触发和恢复两次通知。

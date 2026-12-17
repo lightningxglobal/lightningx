@@ -1,6 +1,6 @@
 # LightningX 用户账户与登录安全设计
 
-本文对应 Rust 账户服务及数据库迁移至 `081_passkey_name` 的版本，供前端、后端、测试和运维共同使用。代码能力与部署状态分开记录。文中时间为当前实现值，测试环境的免验证和赠金开关不适用于生产。
+本文对应 Rust 账户服务及数据库迁移至 `084_account_events` 的版本，供前端、后端、测试和运维共同使用。代码能力与部署状态分开记录。文中时间为当前实现值，测试环境的免验证和赠金开关不适用于生产。
 
 **先看三个常见问题**
 
@@ -287,9 +287,9 @@ sequenceDiagram
 ### 7.2 从网关 A 撤销网关 B 的连接
 
 1. 用户在 A 撤销一个设备。Account 提交对应会话的 revoked_at。密钥撤销使用指纹，冻结使用用户状态。
-2. 各网关后台约每秒从 PostgreSQL 刷新一次只读快照，通过 ArcSwap 发布。快照检查包括主用户和当前交易账户的冻结状态、撤销的 SID、密钥指纹和已迁移用户的旧凭据限制。
+2. 默认各网关后台约每秒从 PostgreSQL 刷新一次只读快照。配置 ACCOUNT_PROJECTION_CONFIG 时通过 gRPC 初始化和补缺，Redpanda 订阅授权增量及签名水位，独立线程通过 ArcSwap 发布分片快照。快照检查包括主用户和当前交易账户的冻结状态、撤销的 SID、密钥指纹和已迁移用户的旧凭据限制。
 3. B 的存量连接检查会移除凭据已过期或被撤销的连接。撤销传播有刷新和连接检查延迟，不承诺提交同一瞬间跨网关断开。快照年龄达到 5 秒时依赖该策略的鉴权拒绝放行。5 秒是快照新鲜度阈值，不能当作断开连接的硬时限。
-4. 私有 WebSocket 每笔命令使用连接权限，后台负责撤销检查。无需逐笔请求 Account、发送邮件或等待数据库校验 TOTP。**签名 REST 请求仍有数据库校验成本**，不能用 WebSocket 的处理方式估算其时延。
+4. 私有 WebSocket 每笔命令使用连接权限，开启 SDK 后每次命令在本地复核授权，后台还会断开已撤权的空闲连接。无需逐笔请求 Account、发送邮件或等待数据库校验 TOTP。**签名 REST 请求仍有数据库校验成本**，不能用 WebSocket 的处理方式估算其时延。
 
 实现见 [services/pri-gateway/src/session_policy.rs](../services/pri-gateway/src/session_policy.rs)、[services/pri-gateway/src/subscriptions.rs](../services/pri-gateway/src/subscriptions.rs) 和 [services/pri-gateway/src/websocket.rs](../services/pri-gateway/src/websocket.rs)。
 
@@ -453,7 +453,7 @@ python3 scripts/enable-gmail.py
 
 ## 密钥轮换与升级顺序
 
-先顺序应用迁移至 081，再升级全部账户副本。旧程序不能验证 Argon2id，切换写入后不可直接回滚到仅认识旧摘要的程序。升级前备份数据库及独立密钥，确保所有登录入口使用支持新摘要的实例。更新 pri-gateway、Nginx 私有路由和 web-exchange 后再开放 Passkey。
+先顺序应用迁移至 084，再升级全部账户副本。旧程序不能验证 Argon2id，切换写入后不可直接回滚到仅认识旧摘要的程序。升级前备份数据库及独立密钥，确保所有登录入口使用支持新摘要的实例。更新 pri-gateway、Nginx 私有路由和 web-exchange 后再开放 Passkey。
 
 1. 原有 `ACCOUNT_TOTP_KEY` 默认对应版本 1。为新版本生成独立的 32 字节随机密钥，以 64 位小写十六进制通过密钥管理系统注入 `ACCOUNT_TOTP_KEY_2`。不要覆盖旧版本。
 2. `ACCOUNT_TOTP_CONFIG` 指向私有 JSON 文件。先在每个副本配置 `{"active":1,"keys":{"1":"ACCOUNT_TOTP_KEY","2":"ACCOUNT_TOTP_KEY_2"}}`，确认每台的版本和密钥一致后，再将 active 改为 2 并滚动重启。启动时每个已有版本抽取一条密文验证。
@@ -467,7 +467,7 @@ Prometheus 使用 job 名 `account-service` 抓取各副本内网 `/metrics`。�
 
 ## 账户多网关部署与运维
 
-顺序执行 078（过期索引）、079（邮件投递）、080（登录分析索引）、081（Passkey 名称）。以下以 CONFIG 结尾的变量均指向启动时读取的 JSON 文件。先部署能发送凭据的网关，再切换账户服务，最后升级前端。网关认证仅用于账户 HTTP 转发，无需改动 OMS 或撮合。
+顺序执行 078（过期索引）、079（邮件投递）、080（登录分析索引）、081（Passkey 名称）、082（授权变更）、083（维护状态）、084（安全事件分区）。以下以 CONFIG 结尾的变量均指向 JSON 文件。先部署能发送凭据的网关，再切换账户服务，最后升级前端。网关身份凭据用于账户 HTTP 转发与授权 gRPC 同步，无需改动 OMS 或撮合。
 
 ### 网关身份
 
@@ -478,7 +478,7 @@ Prometheus 使用 job 名 `account-service` 抓取各副本内网 `/metrics`。�
 
 ### 数据保留与邮件排查
 
-ACCOUNT_RETENTION_CONFIG 默认 `{"interval_seconds":60,"batch":2000,"session_days":30}`。按表短事务清理，跳过已锁行。满批后 100 ms 继续。管理员 POST /retention/run 执行一轮并返回各表清理数。会话过期后保留 30 天，邮件限频记录保留 1 小时，投递元数据保留 30 天。过期登录票据、挑战、签名、验证码和未启用的验证器临时数据按失效时间清理，保留仍在锁定期的记录。已知设备和追加式审计仍会增长。导出有用户主体的审计行时，在受限目录按 UTC 日期执行，妥善保护导出的 IP 和详情。此命令不删除数据。
+ACCOUNT_RETENTION_CONFIG 默认 `{"interval_seconds":60,"batch":2000,"session_days":30}`。按表短事务清理，跳过已锁行。满批后 100 ms 继续。管理员 POST /retention/run 执行一轮并返回各表清理数。会话过期后保留 30 天，邮件限频记录保留 1 小时，投递元数据保留 30 天。过期登录票据、挑战、签名、验证码和未启用的验证器临时数据按失效时间清理，保留仍在锁定期的记录。已发布授权变更保留 1 小时，未发布变更最长保留 7 天。新增账户安全事件按 UTC 日分区，account_event_history 联合读取旧审计表与新表。已知设备和未归档审计仍会增长。导出有用户主体的审计行时，在受限目录按 UTC 日期执行，妥善保护导出的 IP 和详情。此命令不删除数据。
 
 ```sh
 umask 077
@@ -495,4 +495,4 @@ ACCOUNT_ARGON2_CONFIG 默认 `{"memory_kib":19456,"iterations":2,"parallelism":1
 
 ### 计划维护
 
-ACCOUNT_MAINTENANCE_CONFIG 可设置启动状态 `{"paused":true}`，默认开放。逐个实例 POST /maintenance 设置 paused，GET /maintenance 核对 pid、paused 和 in_flight，等待所有受控请求排空再升级。期间新登录、注册和普通写操作返回 503 account_maintenance，允许查询、退出、撤销会话、删除 API Key、自助冻结。后台投递和清理仍运行，不能据此认定数据库已停写。恢复时逐个 POST `{"paused":false}` 并检查查询和登录。运行中切换仅在该进程有效，重启重新读取启动配置。
+ACCOUNT_MAINTENANCE_CONFIG 可设置稳定实例 ID 和首次启动状态 `{"instance_id":"account-a","paused":true}`，默认开放。逐个实例 POST /maintenance 设置 paused，GET /maintenance 核对 pid、paused 和 in_flight，等待所有受控请求排空再升级。期间新登录、注册和普通写操作返回 503 account_maintenance，允许查询、退出、撤销会话、删除 API Key、自助冻结。后台投递和清理仍运行，不能据此认定数据库已停写。恢复时逐个 POST `{"paused":false}` 并检查查询和登录。配置稳定实例 ID 后重启恢复数据库保存的模式。未配置时仅进程内有效。授权同步、凭据轮换、滚动升级和归档步骤见 [docs/ops/account-operations.md](ops/account-operations.md)。

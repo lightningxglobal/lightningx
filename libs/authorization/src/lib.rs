@@ -10,8 +10,10 @@ use std::{
 pub mod wire {
     tonic::include_proto!("authorization");
 }
+mod client;
 mod feed;
-pub use feed::{View, connect, credentials, serve};
+pub use client::{Subscription, View, connect};
+pub use feed::{credentials, serve};
 
 #[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
@@ -73,6 +75,9 @@ impl Snapshot {
     pub fn frozen(&self, id: i64) -> bool {
         self.user(id).is_none_or(|u| u.frozen)
     }
+    pub fn belongs_to(&self, uid: i64, owner: i64) -> bool {
+        self.user(uid).is_some_and(|u| u.owner == Some(owner))
+    }
     pub fn managed(&self, id: i64) -> bool {
         self.user(id).is_none_or(|u| u.managed)
     }
@@ -128,16 +133,19 @@ impl Snapshot {
                 }
             }
             "revoked" => {
-                shard.revoked.insert(id, true);
+                if row.removed {
+                    shard.revoked.remove(&id);
+                } else {
+                    shard.revoked.insert(id, true);
+                }
             }
             _ => anyhow::bail!("unknown authorization event"),
         }
         Ok(())
     }
-    fn apply(&mut self, version: i64, full: bool, rows: &[String]) -> Result<()> {
+    fn apply(&mut self, version: i64, full: bool, previous: i64, rows: &[String]) -> Result<()> {
         ensure!(
-            version >= self.version
-                && (full || self.version >= 0 && version - self.version == rows.len() as i64),
+            version >= self.version && (full || self.version >= 0 && previous == self.version),
             "authorization gap"
         );
         if full {
@@ -163,7 +171,7 @@ mod tests {
         let entries = (0..100000)
             .map(|id| format!(r#"{{"kind":"user","id":"{id}","verified":true}}"#))
             .collect::<Vec<_>>();
-        s.apply(1, true, &entries).unwrap();
+        s.apply(1, true, -1, &entries).unwrap();
         s.loaded = Some(Instant::now());
         let active = arc_swap::ArcSwap::from_pointee(s);
         let mut times = Vec::with_capacity(100000);
@@ -184,6 +192,38 @@ mod tests {
         );
     }
     #[test]
+    fn one_subscription_until_last_socket_drops() {
+        let view = Arc::new(View::default());
+        let a = view.acquire(vec!["user:7".into(), "session:s1:7".into()]);
+        let b = view.acquire(vec!["user:7".into(), "session:s2:7".into()]);
+        let c = view.acquire(vec!["user:7".into(), "session:s2:7".into()]);
+        assert_eq!(b.generation, c.generation);
+        assert_eq!(view.targets(true).add.len(), 3);
+        drop(a);
+        assert_eq!(view.targets(false).remove, ["session:s1:7"]);
+        drop(b);
+        assert!(view.targets(false).remove.is_empty());
+        assert_eq!(view.targets(true).add.len(), 2);
+        drop(c);
+        assert_eq!(view.targets(false).remove.len(), 2);
+        assert!(view.targets(true).add.is_empty());
+    }
+
+    #[test]
+    fn only_interested_rows_cross_the_stream() {
+        let active = [("user:7".to_owned(), "user:7".to_owned())]
+            .into_iter()
+            .collect();
+        let rows = vec![
+            r#"{"kind":"user","id":"8"}"#.to_string(),
+            r#"{"kind":"user","id":"7","frozen":true}"#.to_string(),
+        ];
+        let filtered = feed::select_rows(&active, rows).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].contains("frozen"));
+    }
+
+    #[test]
     fn expires_without_progress() {
         let mut s = Snapshot::default();
         s.loaded = Some(Instant::now() - Duration::from_secs(5));
@@ -196,12 +236,13 @@ mod tests {
         s.apply(
             4,
             true,
+            -1,
             &[r#"{"kind":"user","id":"1","frozen":true,"verified":true,"managed":true}"#.into()],
         )
         .unwrap();
         assert!(s.frozen(1));
-        assert!(s.apply(6, false, &[]).is_err());
-        assert!(s.apply(3, false, &[]).is_err());
+        assert!(s.apply(6, false, 5, &[]).is_err());
+        assert!(s.apply(3, false, 4, &[]).is_err());
         assert!(s.frozen(1));
     }
 }

@@ -1,12 +1,10 @@
 use super::{
     wire::{
-        Batch, Cursor,
-        authorization_client::AuthorizationClient,
+        Batch, Interests,
         authorization_server::{Authorization, AuthorizationServer},
     },
     *,
 };
-use arc_swap::ArcSwap;
 use rdkafka::{
     ClientConfig, Message,
     consumer::{Consumer, StreamConsumer},
@@ -16,7 +14,6 @@ use ring::hmac;
 use sqlx::PgPool;
 use std::{
     net::SocketAddr,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -24,19 +21,24 @@ use tonic::{Request, Response, Status};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    grpc: SocketAddr,
+pub(super) struct Config {
+    pub(super) grpc: SocketAddr,
+    #[serde(default)]
+    pub(super) alternates: Vec<SocketAddr>,
+    #[serde(default)]
     brokers: String,
+    #[serde(default)]
     topic: String,
+    #[serde(default)]
     secret_env: String,
 }
 impl Config {
-    fn load() -> Result<Option<Self>> {
+    pub(super) fn load() -> Result<Option<Self>> {
         let Some(p) = std::env::var_os("ACCOUNT_PROJECTION_CONFIG") else {
             return Ok(None);
         };
         let c: Self = serde_json::from_slice(&std::fs::read(p)?)?;
-        ensure!(c.grpc.ip().is_loopback() && !c.topic.is_empty() && !c.brokers.is_empty());
+        ensure!(c.grpc.ip().is_loopback() && c.alternates.iter().all(|a| a.ip().is_loopback()));
         Ok(Some(c))
     }
     fn key(&self) -> Result<hmac::Key> {
@@ -57,90 +59,15 @@ pub fn credentials() -> Result<String> {
     Ok(value)
 }
 type Check = Arc<dyn Fn(u16, &str) -> bool + Send + Sync>;
-struct Source(PgPool, Check);
 const HEAD: &str = "SELECT revision FROM account_auth_head";
-#[tonic::async_trait]
-impl Authorization for Source {
-    type ReadStream = ReceiverStream<Result<Batch, Status>>;
-    async fn read(&self, req: Request<Cursor>) -> Result<Response<Self::ReadStream>, Status> {
-        let get = |k: &'static str| {
-            req.metadata()
-                .get(k)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-        };
-        if !get("x-lx-gateway")
-            .parse()
-            .is_ok_and(|id| (self.1)(id, get("x-lx-credential")))
-        {
-            return Err(Status::permission_denied("gateway"));
-        }
-        let (tx, rx) = tokio::sync::mpsc::channel(2);
-        let db = self.0.clone();
-        let after = req.into_inner().after;
-        tokio::spawn(async move {
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(60), read(&db, after, &tx)).await,
-                Ok(Ok(()))
-            ) {
-                let _ = tx
-                    .send(Err(Status::unavailable("snapshot unavailable")))
-                    .await;
-            }
-        });
-        Ok(Response::new(ReceiverStream::new(rx)))
-    }
-}
-async fn read(
-    db: &PgPool,
-    after: i64,
-    send: &tokio::sync::mpsc::Sender<Result<Batch, Status>>,
-) -> Result<()> {
-    let mut tx = db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let version: i64 = sqlx::query_scalar(HEAD).fetch_one(&mut *tx).await?;
-    ensure!(version >= after);
-    if after >= 0 && version - after <= 2048 {
-        let changes:Vec<String>=sqlx::query_scalar("SELECT (change||jsonb_build_object('emitted',floor(extract(epoch FROM created_at)*1000)::bigint))::text FROM account_auth_outbox WHERE revision>$1 ORDER BY revision").bind(after).fetch_all(&mut *tx).await?;
-        if changes.len() as i64 == version - after {
-            tx.commit().await?;
-            send.send(Ok(Batch {
-                version,
-                snapshot: false,
-                changes,
-            }))
-            .await?;
-            return Ok(());
-        }
-    }
-    sqlx::query("DECLARE auth_rows CURSOR FOR SELECT change::text FROM account_auth_snapshot")
-        .execute(&mut *tx)
-        .await?;
-    loop {
-        let changes: Vec<String> = sqlx::query_scalar("FETCH 512 FROM auth_rows")
-            .fetch_all(&mut *tx)
-            .await?;
-        let done = changes.len() < 512;
-        send.send(Ok(Batch {
-            version,
-            snapshot: true,
-            changes,
-        }))
-        .await?;
-        if done {
-            break;
-        }
-    }
-    tx.commit().await?;
-    Ok(())
-}
+type Targets = HashMap<String, String>;
+struct Source(PgPool, Check, tokio::sync::watch::Receiver<(i64, u64)>);
 
 pub async fn serve(db: PgPool, check: Check) -> Result<()> {
     let Some(c) = Config::load()? else {
         return Ok(());
     };
+    ensure!(!c.topic.is_empty() && !c.brokers.is_empty());
     let addr = c.grpc;
     let key = c.key()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -149,7 +76,8 @@ pub async fn serve(db: PgPool, check: Check) -> Result<()> {
         .set("message.timeout.ms", "2000")
         .set("linger.ms", "1")
         .create()?;
-    let source = Source(db.clone(), check);
+    let heads = follow(&c, db.clone())?;
+    let source = Source(db.clone(), check, heads);
     tokio::spawn(async move {
         if tonic::transport::Server::builder()
             .add_service(AuthorizationServer::new(source))
@@ -203,7 +131,11 @@ async fn publish(
     let stamp = now();
     // Cap the batch at the sampled head so concurrent commits cannot starve heartbeats.
     let head = if beat.elapsed() >= Duration::from_millis(500) {
-        Some(sqlx::query_scalar::<_, i64>(HEAD).fetch_one(&mut *tx).await?)
+        Some(
+            sqlx::query_scalar::<_, i64>(HEAD)
+                .fetch_one(&mut *tx)
+                .await?,
+        )
     } else {
         None
     };
@@ -246,184 +178,6 @@ async fn send_batch(
     Ok(())
 }
 
-pub struct View {
-    pub wake: tokio::sync::Notify,
-    pub state: ArcSwap<Snapshot>,
-    pub gaps: AtomicU64,
-    pub received: AtomicU64,
-}
-type Client = AuthorizationClient<tonic::transport::Channel>;
-async fn refresh(
-    client: &mut Client,
-    id: u16,
-    view: &View,
-    token: &(impl Fn() -> Result<String> + Sync),
-) -> Result<()> {
-    let mut s = (**view.state.load()).clone();
-    loop {
-        let started = Instant::now();
-        let mut req = Request::new(Cursor { after: s.version });
-        req.metadata_mut()
-            .insert("x-lx-gateway", id.to_string().parse()?);
-        let mut secret = token()?.parse::<tonic::metadata::AsciiMetadataValue>()?;
-        secret.set_sensitive(true);
-        req.metadata_mut().insert("x-lx-credential", secret);
-        let mut stream = client.read(req).await?.into_inner();
-        let first = stream
-            .message()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing batch"))?;
-        let full = first.snapshot;
-        s.apply(first.version, full, &first.changes)?;
-        while let Some(next) = stream.message().await? {
-            ensure!(full && next.snapshot && next.version == s.version);
-            for change in next.changes {
-                s.insert(&change)?;
-            }
-        }
-        if !full {
-            s.loaded = Some(started);
-            ensure!(s.fresh());
-            // The broker may have overtaken this request while the RPC awaited I/O.
-            // Both writers run on the SDK's single thread. Do not yield before store.
-            let current = view.state.load();
-            if s.version >= current.version {
-                s.loaded = s.loaded.max(current.loaded);
-                view.state.store(Arc::new(s));
-            }
-            return Ok(());
-        }
-    }
-}
-fn bus(view: &View, topic: &str, key: &hmac::Key, data: &[u8]) -> Result<()> {
-    ensure!(data.len() > 32);
-    hmac::verify(key, &data[32..], &data[..32]).map_err(|_| anyhow::anyhow!("signature"))?;
-    let (name, stamp, version, rows): (String, u64, i64, Vec<String>) =
-        serde_json::from_slice(&data[32..])?;
-    ensure!(name == topic);
-    let mut s = (**view.state.load()).clone();
-    if version < s.version || version == s.version && !rows.is_empty() {
-        return Ok(());
-    }
-    s.apply(version, false, &rows)?;
-    // Only an empty signed watermark attests to the publisher's current head.
-    if let Some(age) = now()
-        .checked_sub(stamp)
-        .filter(|age| rows.is_empty() && *age < 5000)
-    {
-        s.loaded = s
-            .loaded
-            .max(Instant::now().checked_sub(Duration::from_millis(age)));
-    }
-    view.state.store(Arc::new(s));
-    view.received.fetch_add(1, Relaxed);
-    Ok(())
-}
-pub async fn connect(
-    id: u16,
-    token: impl Fn() -> Result<String> + Send + Sync + 'static,
-) -> Result<Option<Arc<View>>> {
-    let Some(c) = Config::load()? else {
-        return Ok(None);
-    };
-    // Keep broker, RPC and shard rebuilds off the socket runtime.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("account-sync".into())
-        .spawn(move || {
-            runtime.block_on(async move {
-                let result = start(c, id, token).await;
-                match result {
-                    Ok((view, task)) => {
-                        if tx.send(Ok(Some(view))).is_ok() {
-                            let _ = task.await;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                    }
-                }
-            });
-        })?;
-    rx.await?
-}
-async fn start(
-    c: Config,
-    id: u16,
-    token: impl Fn() -> Result<String> + Send + Sync + 'static,
-) -> Result<(Arc<View>, tokio::task::JoinHandle<()>)> {
-    let key = c.key()?;
-    let mut client = Client::new(
-        tonic::transport::Endpoint::from_shared(format!("http://{}", c.grpc))?
-            .connect_timeout(Duration::from_secs(1))
-            .connect_lazy(),
-    );
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", &c.brokers)
-        .set("group.id", format!("{}.gateway.{id}", c.topic))
-        .set("auto.offset.reset", "latest")
-        .set("enable.auto.commit", "false")
-        .create()?;
-    consumer.subscribe(&[&c.topic])?;
-    let view = Arc::new(View {
-        wake: tokio::sync::Notify::new(),
-        state: ArcSwap::from_pointee(Snapshot::default()),
-        gaps: 0.into(),
-        received: 0.into(),
-    });
-    let end = Instant::now() + Duration::from_secs(65);
-    loop {
-        if matches!(
-            tokio::time::timeout(
-                Duration::from_secs(62),
-                refresh(&mut client, id, &view, &token)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            break;
-        }
-        ensure!(Instant::now() < end, "authorization startup unavailable");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    let worker = view.clone();
-    let task = tokio::spawn(async move {
-        let broker = async {
-            loop {
-                match consumer.recv().await {
-                    Ok(m) => {
-                        if bus(&worker, &c.topic, &key, m.payload().unwrap_or_default()).is_err() {
-                            worker.gaps.fetch_add(1, Relaxed);
-                            worker.wake.notify_one();
-                        }
-                    }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                }
-            }
-        };
-        let rpc = async {
-            let mut tick = tokio::time::interval(Duration::from_millis(250));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _=tick.tick()=>{},
-                    _=worker.wake.notified()=>{},
-                }
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(62),
-                    refresh(&mut client, id, &worker, &token),
-                )
-                .await;
-            }
-        };
-        tokio::join!(broker, rpc);
-    });
-    Ok((view, task))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,38 +189,246 @@ mod tests {
         assert!(!should_attest(Some(11), Some(10)));
         assert!(!should_attest(None, Some(11)));
     }
+}
 
-    #[test]
-    fn signed_bus_requires_contiguous_data_and_a_current_watermark() {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, b"test");
-        let view = View {
-            state: ArcSwap::from_pointee(Snapshot {
-                version: 0,
-                ..Snapshot::default()
-            }),
-            wake: tokio::sync::Notify::new(),
-            gaps: 0.into(),
-            received: 0.into(),
-        };
-        let send = |stamp: u64, n: i64, rows: &[&str]| {
-            let payload = serde_json::to_vec(&("events", stamp, n, rows)).unwrap();
-            let tag = hmac::sign(&key, &payload);
-            bus(&view, "events", &key, &[tag.as_ref(), &payload].concat())
-        };
-        assert!(bus(&view, "events", &key, &[0; 64]).is_err());
-        assert!(send(now(), 2, &[]).is_err());
-        send(now(), 1, &[r#"{"kind":"session","id":"sid"}"#]).unwrap();
-        assert!(view.state.load().ended("sid"));
-        send(now() - 6000, 1, &[]).unwrap();
-        assert!(!view.state.load().fresh());
-        send(now(), 1, &[]).unwrap();
-        assert!(view.state.load().fresh());
-        send(
-            now(),
-            1,
-            &[r#"{"kind":"session","id":"sid","removed":true}"#],
+// A notification wakes one database reader per Account replica. Only the committed
+// database head can refresh gateway authorization, even after a broker reconnect.
+fn follow(c: &Config, db: PgPool) -> Result<tokio::sync::watch::Receiver<(i64, u64)>> {
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &c.brokers)
+        .set(
+            "group.id",
+            format!("{}.account.{}.{}", c.topic, std::process::id(), now()),
         )
-        .unwrap();
-        assert!(view.state.load().ended("sid"));
+        .set("auto.offset.reset", "latest")
+        .set("enable.auto.commit", "false")
+        .create()?;
+    consumer.subscribe(&[&c.topic])?;
+    let key = c.key()?;
+    let topic = c.topic.clone();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let notify = wake.clone();
+    tokio::spawn(async move {
+        loop {
+            match consumer.recv().await {
+                Ok(msg) => {
+                    let bytes = msg.payload().unwrap_or_default();
+                    if bytes.len() > 32
+                        && hmac::verify(&key, &bytes[32..], &bytes[..32]).is_ok()
+                        && serde_json::from_slice::<(String, u64, i64, Vec<String>)>(&bytes[32..])
+                            .is_ok_and(|(name, _, _, rows)| name == topic && !rows.is_empty())
+                    {
+                        notify.notify_one();
+                    }
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    });
+    let (tx, rx) = tokio::sync::watch::channel((-1, 0));
+    tokio::spawn(async move {
+        loop {
+            let stamp = now();
+            if let Ok(version) = sqlx::query_scalar::<_, i64>(HEAD).fetch_one(&db).await {
+                if tx.send((version, stamp)).is_err() {
+                    break;
+                }
+            }
+            tokio::select! {
+                _=wake.notified()=>{},
+                _=tokio::time::sleep(Duration::from_millis(250))=>{},
+            }
+        }
+    });
+    Ok(rx)
+}
+
+#[tonic::async_trait]
+impl Authorization for Source {
+    type WatchStream = ReceiverStream<Result<Batch, Status>>;
+    async fn watch(
+        &self,
+        req: Request<tonic::Streaming<Interests>>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let get = |name: &'static str| {
+            req.metadata()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        };
+        let id = get("x-lx-gateway")
+            .parse()
+            .map_err(|_| Status::permission_denied("gateway"))?;
+        let token = get("x-lx-credential").to_owned();
+        if !(self.1)(id, &token) {
+            return Err(Status::permission_denied("gateway"));
+        }
+        let check = self.1.clone();
+        let mut progress = self.2.clone();
+        let db = self.0.clone();
+        let mut stream = req.into_inner();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            let mut targets = Targets::new();
+            let mut cursor = -1;
+            let mut generation = 0;
+            let mut request = Interests::default();
+            loop {
+                if !check(id, &token) {
+                    break;
+                }
+                let batch = tokio::select! {
+                    _=tx.closed()=>break,
+                    incoming=stream.message()=>{
+                        let Ok(Some(part))=incoming else {break};
+                        request.add.extend(part.add);
+                        request.remove.extend(part.remove);
+                        if part.more {continue}
+                        generation=part.generation;
+                        read(&db,&mut targets,cursor,std::mem::take(&mut request)).await
+                    }
+                    changed=progress.changed(), if cursor>=0 && request.add.is_empty() && request.remove.is_empty()=>{
+                        if changed.is_err(){break}
+                        let (head,sampled_ms)=*progress.borrow_and_update();
+                        if head<cursor {continue}
+                        if head==cursor || targets.is_empty() {
+                            Ok(Batch{version:head,previous:cursor,sampled_ms,..Default::default()})
+                        } else {
+                            read(&db,&mut targets,cursor,Interests::default()).await
+                        }
+                    }
+                };
+                let Ok(mut batch) = batch else { break };
+                batch.generation = generation;
+                cursor = batch.version;
+                let mut rows = std::mem::take(&mut batch.changes).into_iter();
+                loop {
+                    let mut part = batch.clone();
+                    part.changes = rows.by_ref().take(256).collect();
+                    part.more = rows.len() > 0;
+                    if tx.send(Ok(part)).await.is_err() {
+                        return;
+                    }
+                    if rows.len() == 0 {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
+}
+
+// The owner suffix lets key baselines use account_public_keys_owner, while a
+// deletion in the outbox carries only the fingerprint.
+fn name(target: &str) -> &str {
+    if target.starts_with("key:") || target.starts_with("session:") {
+        target.rsplit_once(':').unwrap().0
+    } else {
+        target
+    }
+}
+
+pub(super) fn select_rows(active: &Targets, rows: Vec<String>) -> Result<Vec<String>> {
+    let mut selected = Vec::new();
+    for raw in rows {
+        let row: Row = serde_json::from_str(&raw)?;
+        if active.contains_key(&format!("{}:{}", row.kind, row.id)) {
+            selected.push(raw)
+        }
+    }
+    Ok(selected)
+}
+
+async fn read(
+    db: &PgPool,
+    active: &mut Targets,
+    previous: i64,
+    request: Interests,
+) -> Result<Batch> {
+    let mut changes = Vec::new();
+    for target in request.remove {
+        let key = name(&target);
+        active.remove(key);
+        let (kind, id) = key
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("target"))?;
+        changes.push(serde_json::json!({"kind":kind,"id":id,"removed":true}).to_string());
+    }
+    for target in &request.add {
+        active.insert(name(target).to_string(), target.clone());
+    }
+    let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let sampled_ms = now();
+    let version: i64 = sqlx::query_scalar(HEAD).fetch_one(&mut *tx).await?;
+    ensure!(version >= previous);
+    let mut snapshot = previous < 0 || version - previous > 2048;
+    if !snapshot && previous < version && !active.is_empty() {
+        let rows:Vec<String>=sqlx::query_scalar("SELECT (change||jsonb_build_object('emitted',floor(extract(epoch FROM created_at)*1000)::bigint))::text FROM account_auth_outbox WHERE revision>$1 ORDER BY revision")
+            .bind(previous).fetch_all(&mut *tx).await?;
+        snapshot = rows.len() as i64 != version - previous;
+        if !snapshot {
+            changes.extend(select_rows(active, rows)?)
+        }
+    }
+    let add = if snapshot {
+        changes.clear();
+        active.values().cloned().collect()
+    } else {
+        request.add
+    };
+    for chunk in add.chunks(512) {
+        let mut principals = Vec::new();
+        let (mut users, mut sessions, mut revoked, mut owners, mut keys) =
+            (vec![], vec![], vec![], vec![], vec![]);
+        for target in chunk {
+            let (kind, id) = target
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("target"))?;
+            match kind {
+                "user" => users.push(id.parse::<i64>()?),
+                "session" => {
+                    let (sid, owner) = id
+                        .rsplit_once(':')
+                        .ok_or_else(|| anyhow::anyhow!("owner"))?;
+                    sessions.push(sid);
+                    principals.push(owner.parse::<i64>()?);
+                }
+                "revoked" => revoked.push(id),
+                "key" => {
+                    let (fp, owner) = id.split_once(':').ok_or_else(|| anyhow::anyhow!("owner"))?;
+                    keys.push(fp);
+                    owners.push(owner.parse::<i64>()?);
+                }
+                _ => anyhow::bail!("unknown target"),
+            }
+        }
+        let rows:Vec<String>=sqlx::query_scalar(
+            "SELECT auth_user_row(u)::text FROM users u WHERE id=ANY($1)
+             UNION ALL SELECT jsonb_build_object('kind','session','id',t.sid)::text
+                FROM unnest($2::text[],$6::bigint[]) t(sid,owner)
+                WHERE NOT EXISTS (SELECT 1 FROM account_sessions s JOIN users u ON u.id=s.user_id
+                   WHERE s.sid=t.sid AND s.user_id=t.owner AND s.security_version=u.security_version
+                   AND s.revoked_at IS NULL AND s.expires_at>now() AND s.last_seen>now()-interval '30 minutes')
+             UNION ALL SELECT jsonb_build_object('kind','revoked','id',fingerprint)::text FROM account_revoked_keys
+                WHERE fingerprint=ANY($3)
+             UNION ALL SELECT auth_key_row(k)::text FROM account_public_keys k
+                WHERE user_id=ANY($4) AND encode(sha256(convert_to(key_id,'UTF8')),'hex')=ANY($5)
+                AND revoked_at IS NULL AND expires_at>now()")
+            .bind(users).bind(sessions).bind(revoked).bind(owners).bind(keys).bind(principals)
+            .fetch_all(&mut *tx).await?;
+        changes.extend(rows);
+    }
+    tx.commit().await?;
+    Ok(Batch {
+        version,
+        previous,
+        snapshot,
+        sampled_ms,
+        changes,
+        ..Default::default()
+    })
 }

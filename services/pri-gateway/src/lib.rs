@@ -257,7 +257,7 @@ mod tests {
             gateway.connections.insert(
                 id,
                 Connection {
-                    expires: u64::MAX, credential:Credential::Legacy,
+                    expires: u64::MAX, credential:Credential::Legacy, _authorization:None,
                     user_id: 7,
                     outgoing: tx,
                     _lifetime: watch::channel(()).0,
@@ -317,7 +317,7 @@ mod tests {
         gateway.connections.insert(
             9,
             Connection {
-                expires: u64::MAX, credential:Credential::Legacy,
+                expires: u64::MAX, credential:Credential::Legacy, _authorization:None,
                 user_id: 5,
                 outgoing: tx,
                 _lifetime: lifetime,

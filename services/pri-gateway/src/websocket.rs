@@ -90,7 +90,7 @@ pub(super) async fn authenticate_ws(gateway: &Gateway, ip:Option<std::net::IpAdd
         }
         _ => return None,
     };
-    (user > 0 && !user_service::is_revoked(user) && session_policy::allowed(user,&credential)).then_some((user, expires, fingerprint,credential,read_only))
+    (user > 0 && !user_service::is_revoked(user)).then_some((user, expires, fingerprint,credential,read_only))
 }
 
 /// The user an API key belongs to: signed when both timestamp and signature
@@ -237,6 +237,13 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             if access.as_ref().is_some_and(|g| !g.permits(lightning_domain::counter_shard::account_owner(uid), fingerprint.as_deref())) {
                                 return finish_websocket(&control, "forbidden").await;
                             }
+                            let Ok(authorization)=session_policy::subscribe(uid,&credential).await else {
+                                return finish_websocket(&control,"authorization unavailable").await;
+                            };
+                            if !session_policy::allowed(uid,&credential) {
+                                tx.send(ws_sbe::encode_auth_error("invalid credentials").into()).await?;
+                                continue;
+                            }
                             identity.set((lightning_domain::counter_shard::account_owner(uid), fingerprint)).expect("authenticate once");
                             let route = RequestRoute::new(
                                 gateway.id,
@@ -254,7 +261,7 @@ pub(super) async fn websocket(State(gateway): State<Arc<Gateway>>, mut req: Requ
                             gateway.connections.insert(
                                 connection,
                                 Connection {
-                                    expires, credential, user_id: uid,
+                                    expires, credential, user_id: uid, _authorization:authorization,
                                     outgoing: tx.clone(),
                                     _lifetime: lifetime.take().unwrap(),
                                 },

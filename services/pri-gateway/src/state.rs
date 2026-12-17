@@ -32,6 +32,7 @@ pub(super) enum WsControl {
 }
 
 pub(super) struct Connection {
+    pub(super) _authorization: Option<lightning_authorization::Subscription>,
     pub(super) expires: u64,
     pub(super) credential: Credential,
     pub(super) user_id: i64,

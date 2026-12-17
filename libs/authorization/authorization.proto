@@ -1,5 +1,18 @@
 syntax = "proto3";
 package authorization;
-service Authorization { rpc Read(Cursor) returns (stream Batch); }
-message Cursor { int64 after = 1; }
-message Batch { int64 version = 1; bool snapshot = 2; repeated string changes = 3; }
+service Authorization { rpc Watch(stream Interests) returns (stream Batch); }
+message Interests {
+  uint64 generation = 1;
+  repeated string add = 2;
+  repeated string remove = 3;
+  bool more = 4;
+}
+message Batch {
+  int64 version = 1;
+  bool snapshot = 2;
+  repeated string changes = 3;
+  uint64 generation = 4;
+  int64 previous = 5;
+  uint64 sampled_ms = 6;
+  bool more = 7;
+}

@@ -62,6 +62,13 @@ def exercise(root, env, sql, provider, messages, private):
     feed_config.write_text(json.dumps(dict(grpc=f'127.0.0.1:{free_ports(1)[0]}', brokers=broker,
                                            topic='auth.changes', secret_env='TEST_AUTH_SECRET')))
     common.update(ACCOUNT_PROJECTION_CONFIG=str(feed_config), TEST_AUTH_SECRET=secrets.token_hex(32))
+    alternate = root / 'alternate.json'
+    alternate.write_text(json.dumps(dict(json.loads(feed_config.read_text()),grpc=f'127.0.0.1:{free_ports(1)[0]}')))
+    client = root / 'client.json'
+    client.write_text(json.dumps(dict(grpc=json.loads(feed_config.read_text())["grpc"],
+                                      alternates=[json.loads(alternate.read_text())["grpc"]])))
+    gateway_config = dict(common, ACCOUNT_PROJECTION_CONFIG=str(client))
+    del gateway_config["TEST_AUTH_SECRET"]
     maintenance = root / 'maintenance.json'
     maintenance.write_text(json.dumps(dict(instance_id='test-account')))
     peers.update(ACCOUNT_MAINTENANCE_CONFIG=str(maintenance))
@@ -71,13 +78,13 @@ def exercise(root, env, sql, provider, messages, private):
         return env.launch('account-service', ACCOUNT_TIER_RULES=rules, **common, **control, **provider, ACCOUNT_TOTP_KEY=totp_key, **peers, ACCOUNT_HOST='127.0.0.1',
                          ACCOUNT_PORT=env.internal.split(':')[1], ACCOUNT_DEMO_FUNDS='1')
     account = start_primary()
-    first_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=env.public, GATEWAY_ID='7', GATEWAY_ACCOUNT_TOKEN_FILE=str(active),
+    first_gateway = env.launch('gateway', **gateway_config, **control, GATEWAY_ADDR=env.public, GATEWAY_ID='7', GATEWAY_ACCOUNT_TOKEN_FILE=str(active),
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
                GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
     wait(lambda: http.open('http://' + env.public + '/health', timeout=1).status == 200)
     second = f'127.0.0.1:{free_ports(1)[0]}'
     assert second != env.public
-    second_gateway = env.launch('gateway', **common, **control, GATEWAY_ADDR=second, GATEWAY_ID='8', GATEWAY_ACCOUNT_TOKEN=peers['TEST_GW8'],
+    second_gateway = env.launch('gateway', **gateway_config, **control, GATEWAY_ADDR=second, GATEWAY_ID='8', GATEWAY_ACCOUNT_TOKEN=peers['TEST_GW8'],
                GATEWAY_ACCOUNT_URL='http://' + env.internal, GATEWAY_AERON_SPIN='false',
                GATEWAY_OMS_MGMT_TARGETS=f'127.0.0.1:{management}')
     base = 'http://' + env.public
@@ -149,6 +156,16 @@ def exercise(root, env, sql, provider, messages, private):
     uid = user['user']['id']
     assert user['user']['registration_ip'] == '127.0.0.1'
     assert 'password_hash' not in user['user']
+    sql(f"UPDATE account_sessions SET last_seen=now()-interval '31 minutes' WHERE user_id={uid}")
+    call('GET','orders',token=token,expected=401)
+    stale = Ws('127.0.0.1',int(second.split(':')[1]))
+    with closing(stale.sock):
+        stale.send_text(json.dumps(dict(type='auth',token=token)))
+        assert stale.wait_for({1,2})[0]==2
+    sql(f"UPDATE account_sessions SET last_seen=now(),security_version=security_version+1 WHERE user_id={uid}")
+    call('GET','orders',token=token,expected=401)
+    sql(f"UPDATE account_sessions SET security_version=security_version-1 WHERE user_id={uid}")
+    print("Idle and stale-version sessions denied before admission",flush=True)
     assert sql(f'SELECT balance_atoms FROM accounts WHERE user_id={uid}') == '1000000000000'
     call('POST', 'auth/register', credentials, expected=409)
     call('GET', 'user/profile', expected=401)
@@ -230,8 +247,9 @@ def exercise(root, env, sql, provider, messages, private):
     wait(lambda: sql("SELECT count(*) FROM account_auth_outbox WHERE published_at IS NULL")=='0')
     import account_operations
     account_operations.archive(root,env,sql)
-    account_operations.observe(env,control["ACCOUNT_ADMIN_TOKEN"],second,active,sql)
-    account=account_operations.replicas(root,env,common,peers,control,totp_key,newer,account,start_primary)
+    test_login=call('POST','auth/login',new)
+    account_operations.observe(env,control["ACCOUNT_ADMIN_TOKEN"],second,active,sql,test_login['token'],uid)
+    account=account_operations.replicas(root,env,common,peers,control,totp_key,newer,account,start_primary,sql,uid,test_login["token"])
     final=call('POST','auth/login',new)
     ws=Ws('127.0.0.1',int(second.split(':')[1]))
     with closing(ws.sock):
@@ -243,7 +261,7 @@ def exercise(root, env, sql, provider, messages, private):
         assert ws.sock.recv(1)==b''
         elapsed=time.monotonic()-started
         assert 3<elapsed<6.5,elapsed
-        print("Dual feed failure closed the active socket after",round(elapsed,3),"s",flush=True)
+        print("Loss of both gRPC endpoints closed the active socket after",round(elapsed,3),"s",flush=True)
     call('POST', 'auth/login', new, expected=502)
     print('Password, login and no OMS fallback passed', flush=True)
     no_mail = env.launch('account-service', **common, **dict(provider, ACCOUNT_MAIL_FROM=''),

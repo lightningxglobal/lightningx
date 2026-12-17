@@ -86,9 +86,9 @@ pub(super) fn allowed(uid: i64, credential: &Credential) -> bool {
         let owner = lightning_domain::counter_shard::account_owner(uid);
         return s.fresh()
             && !s.frozen(uid)
-            && (owner == uid || !s.frozen(owner))
+            && (owner == uid || (!s.frozen(owner) && s.belongs_to(uid, owner)))
             && match credential {
-                Credential::Legacy => !s.managed(uid),
+                Credential::Legacy => !s.managed(uid) && !s.managed(owner),
                 Credential::Session(id) => !s.ended(id),
                 Credential::Key(id) => !s.revoked(id),
                 Credential::Signed(id, scope, ips) => {
@@ -109,6 +109,59 @@ pub(super) fn allowed(uid: i64, credential: &Credential) -> bool {
             .as_ref()
             .is_some_and(|p| p.allows(uid, credential)),
     }
+}
+
+fn targets(uid: i64, credential: &Credential) -> Vec<String> {
+    let owner = lightning_domain::counter_shard::account_owner(uid);
+    let mut ids = vec![format!("user:{uid}")];
+    if owner != uid {
+        ids.push(format!("user:{owner}"));
+    }
+    match credential {
+        Credential::Legacy => {}
+        Credential::Session(id) => ids.push(format!("session:{id}:{owner}")),
+        Credential::Key(id) => ids.push(format!("revoked:{id}")),
+        Credential::Signed(id, ..) => {
+            ids.push(format!("revoked:{id}"));
+            ids.push(format!("key:{id}:{owner}"));
+        }
+    }
+    ids
+}
+
+// HTTP clients need not own a WebSocket. Their admission must not depend on
+// another socket's lifetime or a possibly disconnected projection stream.
+pub(super) async fn request_allowed(
+    gateway: &super::Gateway, uid: i64, credential: &Credential,
+) -> Result<bool, axum::http::StatusCode> {
+    if LIVE.get().is_none() {
+        return Ok(allowed(uid, credential));
+    }
+    let unavailable = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+    let db = gateway.api_keys.as_ref().ok_or(unavailable)?;
+    let owner = lightning_domain::counter_shard::account_owner(uid);
+    let (sid, key) = match credential {
+        Credential::Session(id) => (Some(id.as_str()), None),
+        Credential::Key(id) | Credential::Signed(id, ..) => (None, Some(id.as_str())),
+        Credential::Legacy => (None, None),
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users u JOIN users parent ON parent.id=$2
+         WHERE u.id=$1 AND (u.id=parent.id OR u.owner_id=parent.id)
+         AND NOT (u.admin_frozen OR u.self_frozen OR parent.admin_frozen OR parent.self_frozen)
+         AND (NOT $3 OR (u.security_version=0 AND parent.security_version=0))
+         AND ($4::text IS NULL OR EXISTS (SELECT 1 FROM account_sessions s WHERE s.sid=$4
+             AND s.user_id=parent.id AND s.security_version=parent.security_version
+             AND s.revoked_at IS NULL AND s.expires_at>now() AND s.last_seen>now()-interval '30 minutes')))
+         AND NOT EXISTS (SELECT 1 FROM account_revoked_keys WHERE fingerprint=$5)"
+    ).bind(uid).bind(owner).bind(matches!(credential, Credential::Legacy))
+     .bind(sid).bind(key).fetch_one(db).await.map_err(|_| unavailable)
+}
+
+pub(super) async fn subscribe(uid:i64,credential:&Credential)
+    -> anyhow::Result<Option<lightning_authorization::Subscription>> {
+    let Some(view)=LIVE.get() else {return Ok(None)};
+    Ok(Some(view.subscribe(targets(uid,credential)).await?))
 }
 
 pub(super) async fn start(

@@ -171,9 +171,12 @@ async fn forward_request(router: RestRouter, mut request: Request) -> Result<Res
         return Ok(format!("gateway_auth_revision {}
 gateway_auth_age_seconds {}
 gateway_auth_gaps_total {}
-gateway_auth_bus_total {}
+gateway_auth_batches_total {}
+gateway_auth_targets {}
+gateway_auth_changes_total {}
+gateway_auth_connected {}
 gateway_auth_last_change_ms {}
-",s.version,s.age(),live.gaps.load(Relaxed),live.received.load(Relaxed),s.lag_ms).into_response())
+",s.version,s.age(),live.gaps.load(Relaxed),live.received.load(Relaxed),live.target_count(),live.changes.load(Relaxed),u8::from(live.connected()),s.lag_ms).into_response())
     }
     super::signed::authenticate(&router.gateway,&mut request,MAX_BODY).await?;
     if let Some(path)=request.uri().path().strip_prefix("/internal/v1/account/") {
@@ -204,7 +207,7 @@ gateway_auth_last_change_ms {}
     let path = request.uri().path().to_owned();
     if let Some(protected) = account_client::requires_token(&path, request.method()) {
         if protected? {
-            let claims = authenticated_user(bearer(request.headers()),false)?;
+            let claims = authenticated_user(&router.gateway,bearer(request.headers()),false).await?;
             if !lightning_limits::customer(request.extensions(), request.headers(), lightning_domain::counter_shard::account_owner(claims.sub)) {
                 return Err(StatusCode::FORBIDDEN);
             }
@@ -323,7 +326,7 @@ gateway_auth_last_change_ms {}
         | "/api/robot-funds" => {
             let claims = match parts.extensions.get::<super::signed::Verified>() {
                 Some(id)=>user_service::Claims{sub:id.0,email:String::new(),exp:0},
-                None=>authenticated_user(service_token,parts.method!=axum::http::Method::GET)?,
+                None=>authenticated_user(&router.gateway,service_token,parts.method!=axum::http::Method::GET).await?,
             };
             (
                 router.owner(claims.sub)?,
@@ -377,28 +380,32 @@ fn require_service_token(token: Option<&str>, var: &str) -> Result<(), StatusCod
 /// `X-API-SIGNATURE` when both are sent), as the OMS REST API does.
 pub(super) async fn customer(gateway: &Gateway, headers: &HeaderMap,write:bool) -> Result<i64, StatusCode> {
     if headers.contains_key(header::AUTHORIZATION) {
-        return authenticated_user(bearer(headers),write).map(|claims| claims.sub);
+        return authenticated_user(gateway,bearer(headers),write).await.map(|claims| claims.sub);
     }
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
     let key = header("X-API-KEY").ok_or(StatusCode::UNAUTHORIZED)?;
-    super::api_key_user(
+    let user = super::api_key_user(
         gateway,
         key,
         header("X-API-TIMESTAMP"),
         header("X-API-SIGNATURE"),
     )
     .await
-    .filter(|&user| user > 0 && !user_service::is_revoked(user) && super::session_policy::allowed(user,&super::Credential::Key(lightning_limits::key_id(key))))
-    .ok_or(StatusCode::UNAUTHORIZED)
+    .filter(|&user| user > 0 && !user_service::is_revoked(user))
+    .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !super::session_policy::request_allowed(gateway,user,&super::Credential::Key(lightning_limits::key_id(key))).await? {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(user)
 }
 
-fn authenticated_user(token: Option<&str>,write:bool) -> Result<user_service::Claims, StatusCode> {
+async fn authenticated_user(gateway:&Gateway,token: Option<&str>,write:bool) -> Result<user_service::Claims, StatusCode> {
     let session = user_service::verify_session(token.ok_or(StatusCode::UNAUTHORIZED)?)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
     if write && session.read_only{return Err(StatusCode::FORBIDDEN)}
     let claims=session.claims;
     let credential=session.sid.map_or(super::Credential::Legacy,super::Credential::Session);
-    if user_service::is_revoked(claims.sub) || !super::session_policy::allowed(claims.sub,&credential) {
+    if user_service::is_revoked(claims.sub) || !super::session_policy::request_allowed(gateway,claims.sub,&credential).await? {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(claims)

@@ -164,7 +164,6 @@ impl AccountClient {
         // immediately after issuing a credential. Never retry a committed write.
         if let (Some(live),Some(target))=(super::session_policy::LIVE.get(),response.headers().get("x-lx-auth-version").and_then(|v|v.to_str().ok()?.parse::<i64>().ok())){
             if live.state.load().version<target{
-                live.wake.notify_one();
                 let _=tokio::time::timeout(Duration::from_millis(300),async{
                     while live.state.load().version<target{tokio::time::sleep(Duration::from_millis(2)).await;}
                 }).await;

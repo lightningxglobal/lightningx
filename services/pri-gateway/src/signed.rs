@@ -77,7 +77,7 @@ pub(super) async fn verify(
  AND NOT admin_frozen AND NOT self_frozen AND (NOT verification_required OR email_verified_at IS NOT NULL)")
  .bind(p.key).fetch_optional(db).await.map_err(|_|busy)?.ok_or(denied)?;
     let fingerprint = lightning_limits::key_id(p.key);
-    if user_service::is_revoked(uid) || !session_policy::allowed(uid, &Credential::Key(fingerprint))
+    if user_service::is_revoked(uid) || !session_policy::request_allowed(g, uid, &Credential::Key(fingerprint)).await?
     {
         return Err(denied);
     }

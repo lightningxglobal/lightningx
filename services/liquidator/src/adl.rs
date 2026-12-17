@@ -173,7 +173,8 @@ pub struct Pair {
 pub fn adl_settlement_price_ticks(account: &AccountFrame, target: &Position) -> Option<i64> {
     target.mark_ticks.filter(|price| *price > 0)?;
     match target.mode {
-        MarginMode::Isolated { .. } => target.bankruptcy_ticks.filter(|price| *price > 0),
+        MarginMode::Isolated { collateral_atoms } => cross_bankruptcy_ticks(
+            target.side, target.cost_atoms?, target.qty_lots, target.notional_scale, collateral_atoms.into()),
         MarginMode::Portfolio => None,
         MarginMode::Cross => {
             account.used_margin_atoms?;

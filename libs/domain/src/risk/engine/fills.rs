@@ -23,6 +23,14 @@ fn consume_remaining_isolated_margin(
 }
 
 impl RiskEngine {
+    pub fn begin_insured_ioc(&self, user: i64, order: u64) {
+        self.insured.insert(user, (order, 0));
+    }
+
+    pub fn finish_insured_ioc(&self, user: i64, order: u64) -> Option<i64> {
+        self.insured.remove_if(&user, |_, (id, _)| *id == order).map(|(_, (_, delta))| delta)
+    }
+
     // Read the local quote before taking a position guard. Executions determine
     // cost and realized PnL only. They must not reprice the remaining position.
     pub(super) fn fill_mark(&self, symbol: u16) -> Option<i64> {
@@ -228,7 +236,7 @@ impl RiskEngine {
         // When liq_price_ticks is set: exchange revenue = |fill - liq| × qty / scale.
         // When the account is Liquidating without liq_price: fund absorbs the full realized_pnl
         // (legacy path, should not occur in normal operation).
-        let insurance_delta: i64 = if closing {
+        let mut insurance_delta: i64 = if closing {
             if liq_price_ticks != 0 {
                 // Exchange pockets the spread between actual fill and liquidation price.
                 // sell close (long liq): fill > liq → (fill - liq) * qty / scale > 0
@@ -259,10 +267,6 @@ impl RiskEngine {
         } else {
             0
         };
-        if insurance_delta != 0 {
-            self.insurance_fund_atoms
-                .fetch_add(insurance_delta, Ordering::Relaxed);
-        }
 
         // Apply account update: move fill_margin from order_margin → used_margin (opening),
         // or release used_margin and credit realized PnL (closing).
@@ -320,7 +324,7 @@ impl RiskEngine {
                 let deficit = (i128::from(released_used_margin) + i128::from(realized_pnl_cents)).min(0) as i64;
                 if deficit < 0 {
                     acct.available_margin.fetch_sub(deficit, Relaxed);
-                    self.insurance_fund_atoms.fetch_add(deficit, Relaxed);
+                    insurance_delta += deficit;
                 }
             }
             acct.unrealized_pnl += unrealized_pnl_delta;
@@ -338,8 +342,16 @@ impl RiskEngine {
                     let deficit = (acct.cash() - protected).min(0);
                     acct.equity -= deficit;
                     acct.available_margin.fetch_sub(deficit, Relaxed);
-                    self.insurance_fund_atoms.fetch_add(deficit, Relaxed);
+                    insurance_delta += deficit;
                 }
+            }
+        }
+
+        if insurance_delta != 0 {
+            if liq_price_ticks != 0 && let Some(mut held) = self.insured.get_mut(&user_id) {
+                held.1 += insurance_delta;
+            } else {
+                self.insurance_fund_atoms.fetch_add(insurance_delta, Ordering::Relaxed);
             }
         }
 

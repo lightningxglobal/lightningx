@@ -60,9 +60,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // as they are issued, starting above anything an earlier run could have sent.
     let next_command_sequence = Cell::new(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).map_or(1, |elapsed| elapsed.as_micros() as u64).max(1));
-    lightning_domain::risk::adl_guard::require_from_env(&["LIQUIDATOR_RECORD_ADL", liquidator::adl::ADL_PLAN_ENV])?;
-    let record_adl = std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
-    let plan_adl = std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
+    let fund = lightning_storage::pg::insurance::Policy::load()?;
+    let insured = fund.is_some();
+    if insured {
+        if output.is_none() { return Err("insurance requires liquidation output".into()); }
+        let url = lightning_infra::db::database_url_from_env().ok_or("insurance needs DATABASE_URL")?;
+        db_runtime.block_on(async {
+            let pool = sqlx::PgPool::connect(&url).await?;
+            lightning_storage::pg::insurance::configure(&pool, fund).await
+        })?;
+    } else {
+        lightning_domain::risk::adl_guard::require_from_env(&["LIQUIDATOR_RECORD_ADL", liquidator::adl::ADL_PLAN_ENV])?;
+    }
+    let record_adl = insured || std::env::var("LIQUIDATOR_RECORD_ADL").as_deref() == Ok("1") && output.is_some();
+    let plan_adl = insured || std::env::var(liquidator::adl::ADL_PLAN_ENV).as_deref() == Ok("1");
     let quote_ttl_ms = lightning_domain::risk::mark_policy::mark_stale_ms();
     let owner_count = match std::env::var("OMS_SHARD_COUNT") {
         Ok(value) => {
@@ -83,8 +94,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => None,
     };
-    let recorder = match (std::env::var("LIQUIDATOR_RECORD_ADL").as_deref(), &output) {
-        (Ok("1"), Some(output)) => {
+    let recorder = match (record_adl, &output) {
+        (true, Some(output)) => {
             if roster.is_none() { return Err("ADL requires OMS_SHARD_COUNT".into()); }
             Some(cases::start(output.epoch)?)
         }
@@ -183,6 +194,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pairs.retain(|pair| [pair.bankrupt.user_id, pair.counterparty.user_id].into_iter().all(|id|
                 book.get(id).is_some_and(|a| policy.borrow().current().allows(&a.positions, &pair.symbol, true))));
             if let Some(recorder) = &recorder {
+                if insured {
+                    pairs.retain(|pair| pair.settlement.is_some_and(|plan| plan.bankrupt.insurance_delta_atoms == 0));
+                }
                 {
                     let paired: HashSet<_> = pairs.iter().map(|pair| (pair.bankrupt.owner,
                         pair.bankrupt.user_id, pair.symbol, pair.ioc_order_id)).collect();

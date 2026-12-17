@@ -217,7 +217,11 @@ impl PgWriteBatch {
                 let Some(delta) = frame.as_insurance_fund_delta() else {
                     return false;
                 };
-                self.insurance_fund_delta_atoms += i128::from(delta);
+                if frame.insurance_order() == 0 {
+                    self.insurance_fund_delta_atoms += i128::from(delta);
+                } else {
+                    self.insurance_settlements.push((frame.insurance_order(), delta));
+                }
                 true
             }
             // Unknown kinds, among them the retired order kinds 1, 2 and 5

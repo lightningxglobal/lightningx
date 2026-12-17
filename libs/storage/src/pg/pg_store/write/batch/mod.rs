@@ -25,6 +25,7 @@ pub struct PgWriteBatch {
     /// only when its row moves.
     pub(crate) transfers: Vec<TransferAppliedRow>,
     pub(crate) adl_preparations: Vec<lightning_transport::wire::persist_event::AdlPreparePayload>,
+    pub(crate) insurance_settlements: Vec<(u64, i64)>,
     pub(crate) insurance_fund_delta_atoms: i128,
     pub(crate) skipped: u64,
     pub(crate) skip_counts: SkipCounts,
@@ -122,6 +123,7 @@ impl PgWriteBatch {
             + self.risk_accounts.len()
             + self.transfers.len()
             + self.adl_preparations.len()
+            + self.insurance_settlements.len()
             + usize::from(self.insurance_fund_delta_atoms != 0)
             + usize::from(self.pending_funding.is_some())
     }
@@ -202,6 +204,10 @@ impl PgWriteBatch {
         if !risk_accounts.is_empty() {
             total += flush_risk_accounts(&mut *tx, &risk_accounts).await?;
         }
+        for &(order, delta) in &self.insurance_settlements {
+            crate::pg::insurance::settle(&mut tx, order, delta).await?;
+            total += 1;
+        }
         if self.insurance_fund_delta_atoms != 0 {
             let delta = i64::try_from(self.insurance_fund_delta_atoms)?;
             sqlx::query(
@@ -258,6 +264,7 @@ impl PgWriteBatch {
         self.risk_accounts.clear();
         self.transfers.clear();
         self.adl_preparations.clear();
+        self.insurance_settlements.clear();
         self.insurance_fund_delta_atoms = 0;
         self.pending_funding = None;
 

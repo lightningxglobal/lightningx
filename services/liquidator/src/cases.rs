@@ -62,9 +62,20 @@ fn start_with_database(decision_epoch: u64, url: String) -> anyhow::Result<Recor
         let mut connection = None;
         let mut reported = false;
         let mut expiry_warned = false;
+        let automatic = std::env::var_os("INSURANCE_FUND_CONFIG").is_some();
+        let mut next_commit = Instant::now();
         let mut next_expiry = Instant::now();
         while !pending.closed.load(Ordering::Acquire) {
             let now = Instant::now();
+            if automatic && now >= next_commit {
+                next_commit = now + Duration::from_millis(100);
+                if let Err(error) = runtime.block_on(async {
+                    settle_ready(connect(&mut connection, &url).await?, decision_epoch).await
+                }) {
+                    connection = None;
+                    tracing::error!(%error, "ADL settlement retry pending");
+                }
+            }
             if now >= next_expiry {
                 next_expiry = now + EXPIRY_INTERVAL;
                 let result = runtime.block_on(async {
@@ -88,7 +99,7 @@ fn start_with_database(decision_epoch: u64, url: String) -> anyhow::Result<Recor
                 }
             }
             let Some(pairs) = pending.take() else {
-                thread::park_timeout(next_expiry.saturating_duration_since(Instant::now()));
+                thread::park_timeout((if automatic { next_commit.min(next_expiry) } else { next_expiry }).saturating_duration_since(Instant::now()));
                 continue;
             };
             if pairs.is_empty() { continue; }
@@ -120,6 +131,26 @@ async fn connect<'a>(connection: &'a mut Option<PgConnection>, url: &str) -> sql
 fn recorder_failed(error: &anyhow::Error) -> ! {
     tracing::error!(%error, "Liquidator ADL recorder stopped");
     std::process::exit(1);
+}
+
+async fn settle_ready(conn: &mut PgConnection, decision: u64) -> anyhow::Result<()> {
+    use lightning_storage::pg::adl::{AdlCaseKey, AdlCommitEpochs, settle_prepared_adl};
+    let ready: Vec<(String,i64,String,String,String)> = sqlx::query_as(
+        "SELECT symbol,bankrupt_user_id,bankrupt_epoch::text,counterparty_epoch::text,ioc_order_id::text
+         FROM adl_cases_readable WHERE status='pending' AND decision_epoch=$1::text::numeric
+         AND bankrupt_commit_safe AND counterparty_commit_safe
+         AND settlement_plan->'bankrupt'->>'insurance_delta_atoms'='0' ORDER BY created_at")
+        .bind(decision.to_string()).fetch_all(&mut *conn).await?;
+    for (symbol, bankrupt_user_id, left, right, ioc) in ready {
+        let epochs = AdlCommitEpochs { bankrupt: left.parse()?, counterparty: right.parse()?, decision };
+        let key = AdlCaseKey { symbol: &symbol, bankrupt_user_id, bankrupt_epoch: epochs.bankrupt,
+            ioc_order_id: ioc.parse()? };
+        if let Err(error) = settle_prepared_adl(conn, key, epochs).await {
+            if retryable(&error) { return Err(error); }
+            tracing::error!(%error, bankrupt_user_id, %ioc, "ADL case requires reconciliation");
+        }
+    }
+    Ok(())
 }
 
 async fn expire_unprepared(connection: &mut PgConnection, decision_epoch: &str) -> anyhow::Result<u64> {

@@ -1070,6 +1070,12 @@ pub(crate) fn run_return_recv(
                 });
 
                 if status.is_terminal() {
+                    if let Some(meta) = audit_meta.filter(|m| m.liq_price_ticks != 0) {
+                        let id = if order_id != 0 { order_id } else { client_order_id };
+                        if let Some(delta) = risk_engine.finish_insured_ioc(meta.user_id, id) {
+                            publish_frame(&persist_pub, &PersistFrame::insurance_settlement(id, delta));
+                        }
+                    }
                     if reason == Some(OrderReason::IocRemainder) {
                         if let Some(meta) = audit_meta.filter(|m| m.liq_price_ticks != 0) {
                             let side = match meta.side {

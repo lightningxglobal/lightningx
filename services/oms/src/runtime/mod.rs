@@ -38,6 +38,7 @@ use tower_http::cors::{Any, CorsLayer};
 mod hot_maps;
 mod live_market;
 mod liquidator_link;
+mod insurance;
 mod orders;
 mod os;
 mod persistence;
@@ -4274,11 +4275,13 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         .unwrap_or_else(|| "postgres://user:password@localhost:5432/mydb".to_string());
     let port = std::env::var("DESK_PORT").unwrap_or_else(|_| "4003".to_owned());
     let oms_mode = oms.is_some();
-    if oms_mode {
+    let fund = lightning_storage::pg::insurance::Policy::load()?;
+    if oms_mode && fund.is_none() {
         lightning_domain::risk::adl_guard::require_from_env(&["LIQUIDATOR_VALIDATE_ADL", "LIQUIDATOR_PREPARE_ADL"])
             .map_err(|message| anyhow::anyhow!(message))?;
     }
-    let external_adl = oms_mode
+    anyhow::ensure!(fund.is_none() || oms_mode, "insurance control requires OMS");
+    let external_adl = fund.is_some() || oms_mode
         && std::env::var("LIQUIDATOR_VALIDATE_ADL").as_deref() == Ok("1")
         && std::env::var("LIQUIDATOR_PREPARE_ADL").as_deref() == Ok("1");
     anyhow::ensure!(!external_adl || (
@@ -4320,6 +4323,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
     if let Some((shard, _)) = oms_shard {
         liquidator_link::invalidate_old_adl_preparations(&pool, shard).await?;
     }
+    lightning_storage::pg::insurance::configure(&pool, fund).await?;
     tracing::info!("Migrations applied");
 
     // Ensure the market-maker robot account and its API key exist.
@@ -5624,6 +5628,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             ).await?),
             _ => None,
         };
+        anyhow::ensure!(fund.is_none() || external.is_some(), "insurance requires external liquidation");
+        let fund_pool = (*state.db).clone();
         let open_orders_tick = open_order_meta.clone();
         let next_order_id_tick = state.next_order_id.clone();
         let pending_meta_tick = state.pending_meta.clone();
@@ -5652,6 +5658,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             );
             let mut stale_logged = std::collections::HashMap::<[u8; 16], std::time::Instant>::new();
             let mut canceling = HashMap::<i64, (liquidator::command::LiquidationCommand, tokio::time::Instant)>::new();
+            let mut permits = HashMap::<i64, tokio::sync::oneshot::Receiver<insurance::Permit>>::new();
             let mut forced = HashMap::<i64, u64>::new();
             let mut resume_cancels = VecDeque::new();
             // A partial close is re-evaluated before submitting the next tranche.
@@ -5743,6 +5750,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 if maintenance {
                     maintain();
                     if let Some(ext) = &external {
+                        permits.retain(|user, _| canceling.contains_key(user));
                         forced.retain(|&user, id| {
                             if pending_meta_tick.contains_key(id) || open_orders_tick.contains_key(id) {
                                 return true;
@@ -5785,7 +5793,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     };
                     let Some(input) = next else { break };
                     let mut refused_frames = None;
-                    {
+                    'admit: {
                     let _owner_guard;
                     let (evt, submission) = match input {
                         Input::Local(evt) => {
@@ -5799,39 +5807,39 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             {
                                 use lightning_domain::risk::RiskStatus;
                                 risk_engine_tick.set_account_status_if(user, RiskStatus::LiquidationPending, RiskStatus::MarginCall);
-                                continue;
+                                break 'admit;
                             }
                             (evt, None)
                         }
                         Input::External(cmd, resuming) => {
                             let user = cmd.user_id;
                             if !resuming && (!liquidation_sequences.accept(cmd)
-                                || canceling.contains_key(&user) || forced.contains_key(&user)) { continue; }
+                                || canceling.contains_key(&user) || forced.contains_key(&user)) { break 'admit; }
                             _owner_guard = crate::gateway_link::user_state_lock(&user_locks_tick, cmd.user_id)
                                 .state.lock().unwrap_or_else(|poison| poison.into_inner());
                             let ext = external.as_ref().expect("external liquidation input");
                             let now = tokio::time::Instant::now();
                             if !resuming {
                                 if risk_engine_tick.accounts.get(&user).is_some_and(|a| a.liquidation_blocked)
-                                    || ext.recheck(&risk_engine_tick, &cmd).is_none() { continue; }
+                                    || ext.recheck(&risk_engine_tick, &cmd).is_none() { break 'admit; }
                                 risk_engine_tick.set_liquidation_blocked(user, true);
                                 canceling.insert(user, (cmd, now));
                             }
-                            let Some((_, retry_at)) = canceling.get_mut(&user) else { continue };
+                            let Some((_, retry_at)) = canceling.get_mut(&user) else { break 'admit };
                             let send_cancels = now >= *retry_at;
                             if !liquidation_orders_drained(
                                 user, &risk_engine_tick, &pending_meta_tick, &open_orders_tick,
                                 &order_cmd_tick, response_stream_id, send_cancels,
                             ) {
                                 if send_cancels { *retry_at = now + std::time::Duration::from_millis(50); }
-                                continue;
+                                break 'admit;
                             }
                             let Some(evt) = ext.recheck_after_cancel(&risk_engine_tick, &cmd) else {
                                 canceling.remove(&user);
                                 ext.release_liquidation(&risk_engine_tick, user);
-                                continue;
+                                break 'admit;
                             };
-                            let Some(slot) = liq_cmd_tick.try_reserve() else { continue };
+                            let Some(slot) = liq_cmd_tick.try_reserve() else { break 'admit };
                             (evt, Some((cmd, slot)))
                         }
                     };
@@ -5849,7 +5857,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             user_id = evt.user_id,
                             "liquidation skipped: zero liq_price_ticks"
                         );
-                        continue;
+                        break 'admit;
                     }
 
                     // B4 / B5, for depth-fed marks only (see liquidation_gate).
@@ -5871,7 +5879,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                                 external.as_ref().unwrap().release_liquidation(&risk_engine_tick, evt.user_id);
                             }
                             tracing::warn!(user_id = evt.user_id, symbol = sym_str_b5, "{reason}");
-                            continue;
+                            break 'admit;
                         }
                     }
 
@@ -5884,9 +5892,63 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         persist_admits(Some(&persist_pub_tick))
                     };
                     if !persist_ready {
-                        continue;
+                        break 'admit;
                     }
-                    let Some(order_id) = next_order_id_tick.take() else { continue };
+                    let order_id;
+                    if let Some(policy) = fund {
+                        let uid = evt.user_id;
+                        let symbol = lightning_transport::wire::instruments::symbol_bytes(evt.instrument_id);
+                        let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(
+                            lightning_transport::unpack_str16(&symbol).unwrap());
+                        let Some(projection) = risk_engine_tick.preview_adl_close(uid, evt.instrument_id,
+                            evt.side, evt.qty_lots, evt.liq_price_ticks, true,
+                            rules.notional_scale, rules.maintenance_rate_bps) else { break 'admit };
+                        let (cost, previous) = {
+                            let Some(pos) = risk_engine_tick.positions.get(&(uid, evt.instrument_id)) else { break 'admit };
+                            (pos.cost_atoms, pos.liquidation_remainder)
+                        };
+                        let worst = projection.insurance_delta_atoms.saturating_neg().saturating_add(
+                            insurance::rounding_buffer(evt.side == PositionSide::Long, evt.liq_price_ticks,
+                                evt.qty_lots, rules.notional_scale, cost));
+                        let Some(rx) = permits.get_mut(&uid) else {
+                            let Some(id) = next_order_id_tick.take() else { break 'admit };
+                            permits.insert(uid, insurance::Permit::request(fund_pool.clone(), policy,
+                                id, uid, evt.instrument_id, worst));
+                            break 'admit;
+                        };
+                        let permit = match rx.try_recv() {
+                            Ok(p) => p,
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => break 'admit,
+                            Err(_) => {
+                                permits.remove(&uid);
+                                canceling.remove(&uid);
+                                external.as_ref().unwrap().release_liquidation(&risk_engine_tick, uid);
+                                break 'admit;
+                            }
+                        };
+                        permits.remove(&uid);
+                        if permit.worst != worst { break 'admit; }
+                        order_id = permit.order;
+                        if !permit.approved {
+                            // Keep the active ADL source stable across repeated budget checks.
+                            let order_id = previous.map_or(order_id, |p| p.order_id);
+                            risk_engine_tick.record_liquidation_remainder(uid, evt.instrument_id, evt.side,
+                                lightning_domain::risk::LiquidationRemainder { order_id, qty_lots: evt.qty_lots });
+                            liquidation_sequences.record_submitted(canceling.remove(&uid).unwrap().0);
+                            external.as_ref().unwrap().release_liquidation(&risk_engine_tick, uid);
+                            let staged = StagedPersistFrames::default();
+                            for frame in crate::risk::risk_persist::margin_state_frames(&risk_engine_tick, uid, &symbol) {
+                                publish_frame(&staged, &frame);
+                            }
+                            refused_frames = Some(staged);
+                            break 'admit;
+                        }
+                        risk_engine_tick.begin_insured_ioc(uid, order_id);
+                        permit.issued();
+                    } else {
+                        let Some(id) = next_order_id_tick.take() else { break 'admit };
+                        order_id = id;
+                    }
                     if let Some(ref t) = tracer_liq {
                         t.record_sym(MS_LIQ_TICK_EMIT, evt.user_id as u64, &lightning_transport::wire::instruments::symbol_bytes(evt.instrument_id));
                     }

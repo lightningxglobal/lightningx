@@ -2581,3 +2581,24 @@ fn reserved_close_lots_survive_partial_fills_and_block_conflicting_trades_and_ad
     assert!(engine.try_reserve_adl_account(uid, adl));
     assert_eq!(close(13, 1), Err(OrderReason::AccountRestricted));
 }
+
+#[test]
+fn insured_ioc_collects_spread_and_deficit_once() {
+    for isolated in [false, true] {
+        let (engine, uid) = make_engine_with_account(if isolated { 1000 } else { 10 });
+        let sym = btc_sym();
+        if isolated { engine.set_isolated_markets([(uid, sym)]).unwrap(); }
+        engine.on_fill(uid, sym, Side::Buy, 100, 2, 10, NOTIONAL_SCALE, 10, 50, 0);
+        let worst = engine.preview_adl_close(uid, sym, PositionSide::Long, 2, 80, true,
+            NOTIONAL_SCALE, 50).unwrap().insurance_delta_atoms;
+        assert!(worst < 0);
+        engine.begin_insured_ioc(uid, 42);
+        for price in [81, 82] {
+            engine.on_fill(uid, sym, Side::Sell, price, 1, 0, NOTIONAL_SCALE, 10, 50, 80);
+        }
+        assert_eq!(engine.insurance_fund(), 0);
+        assert_eq!(engine.finish_insured_ioc(uid, 43), None);
+        assert_eq!(engine.finish_insured_ioc(uid, 42), Some(worst + 3));
+        assert_eq!(engine.finish_insured_ioc(uid, 42), None);
+    }
+}

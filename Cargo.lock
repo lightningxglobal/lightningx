@@ -2203,6 +2203,7 @@ dependencies = [
  "lightning-catalog",
  "lightning-domain",
  "lightning-infra",
+ "lightning-storage",
  "lightning-transport",
  "risk-feed",
  "serde",

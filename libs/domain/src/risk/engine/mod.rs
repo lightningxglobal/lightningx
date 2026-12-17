@@ -27,6 +27,8 @@ pub struct RiskEngine {
     /// runtime keeps only the changes not yet published here and posts them
     /// to PostgreSQL as deltas, where the balance lives.
     pub insurance_fund_atoms: AtomicI64,
+    // A forced IOC owns its spread and deficits until the terminal report.
+    insured: DashMap<i64, (u64, i64)>,
     /// Symbols that have had a mark-price update in this process, with
     /// when and from where the last one came. A fill seeds `mark_prices`
     /// with its own price, so presence there proves nothing; transfers out
@@ -97,6 +99,7 @@ impl RiskEngine {
             mark_prices: DashMap::new(),
             symbol_position_index: DashMap::new(),
             symbol_oi_lots: DashMap::new(),
+            insured: DashMap::new(),
             insurance_fund_atoms: AtomicI64::new(0),
             mark_updated_symbols: DashMap::new(),
             mark_stale_after_ms: AtomicU64::new(DEFAULT_MARK_STALE_MS),

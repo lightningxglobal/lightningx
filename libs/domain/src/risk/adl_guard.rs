@@ -1,11 +1,5 @@
-//! Start-up guard for the external ADL switches.
-//!
-//! The liquidator can record and plan ADL cases and the OMS can validate and reserve for
-//! them, but no production code yet commits a prepared case and applies it to the accounts
-//! (`settle_prepared_adl`, `commit_ready_adl` and `apply_adl_leg` are called only by tests).
-//! With the switches on, every case would be prepared, expire after its lease and freeze
-//! both accounts again and again, so the processes refuse to start. `ACK_ENV` lets tests and
-//! smoke scripts, which commit by hand, run anyway; production never sets it.
+//! Legacy individual switches only prepare cases. INSURANCE_FUND_CONFIG enables
+//! the complete flow, including automatic settlement, in both services.
 
 pub const ACK_ENV: &str = "LIQUIDATOR_ADL_INCOMPLETE_OK";
 
@@ -16,7 +10,7 @@ pub fn check(switches: &[(&str, bool)], acknowledged: bool) -> Result<(), String
         return Ok(());
     }
     Err(format!(
-        "{} is on, but nothing commits a prepared ADL case in production yet: every case would expire \
+        "{} is on, but no insurance policy enables automatic ADL settlement: every case would expire \
          and freeze both accounts again and again. Turn the switch off; set {ACK_ENV}=1 only for tests that commit by hand",
         on.join(", ")
     ))

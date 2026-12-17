@@ -527,14 +527,15 @@ pub(super) fn start_adl_revalidation(
     open_orders: Arc<dashmap::DashMap<u64, super::OrderRuntimeMeta>>,
     persist: Arc<crossbeam_queue::ArrayQueue<PersistFrame>>,
 ) -> anyhow::Result<()> {
-    if std::env::var("LIQUIDATOR_VALIDATE_ADL").as_deref() != Ok("1") {
+    let insured = std::env::var_os("INSURANCE_FUND_CONFIG").is_some();
+    if !insured && std::env::var("LIQUIDATOR_VALIDATE_ADL").as_deref() != Ok("1") {
         return Ok(());
     }
     let epoch: u64 = std::env::var("LIQUIDATOR_OWNER_EPOCH")?.parse()?;
     let decision_epoch: u64 = std::env::var("LIQUIDATOR_EPOCH")?.parse()?;
     anyhow::ensure!(epoch > 0 && decision_epoch > 0, "invalid ADL epochs");
     let symbols = configured_symbols(configured);
-    let prepare = std::env::var("LIQUIDATOR_PREPARE_ADL").as_deref() == Ok("1");
+    let prepare = insured || std::env::var("LIQUIDATOR_PREPARE_ADL").as_deref() == Ok("1");
     tokio::spawn(async move {
         use crate::risk::adl_reservation::{self, HeldAdl};
         let mut held: HashMap<i64, HeldAdl> = HashMap::new();

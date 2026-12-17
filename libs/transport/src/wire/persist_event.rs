@@ -787,6 +787,16 @@ impl PersistFrame {
         frame
     }
 
+    pub fn insurance_settlement(order: u64, atoms: i64) -> Self {
+        let mut frame = Self::insurance_fund_delta(atoms);
+        frame.payload[8..16].copy_from_slice(&order.to_le_bytes());
+        frame
+    }
+
+    pub fn insurance_order(&self) -> u64 {
+        u64::from_le_bytes(self.payload[8..16].try_into().unwrap())
+    }
+
     pub fn as_insurance_fund_delta(&self) -> Option<i64> {
         if self.kind() != Some(PersistKind::InsuranceFundDelta) {
             return None;

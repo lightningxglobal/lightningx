@@ -19,6 +19,9 @@ pub(crate) fn release_rejected_reservation(
         risk_engine.release_close(meta.user_id, order_id, None);
     }
     if meta.liq_price_ticks != 0 {
+        if let Some(delta) = risk_engine.finish_insured_ioc(meta.user_id, order_id) {
+            publish_frame(persist, &PersistFrame::insurance_settlement(order_id, delta));
+        }
         risk_engine.rearm_liquidation(meta.user_id);
     }
     publish_frame(

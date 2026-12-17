@@ -449,6 +449,7 @@ impl PgWriteBatch {
             return false;
         }
         self.trade_fills.push(TradeFillRow {
+            margin_mode: p.margin_mode,
             instrument_id,
             trade_id,
             liquidity: i16::from(p.liquidity),

@@ -218,13 +218,15 @@ pub struct FillInsertPayload {
     pub fee_atoms: i64,
     pub realized_pnl_atoms: i64,
     pub ts_ms: i64,
+    /// Byte 70 was zero in legacy frames. Zero means unknown.
+    pub margin_mode: u8,
 }
 
 static_assertions::const_assert_eq!(size_of::<OrderUpsertV2Payload>(), 100);
 static_assertions::const_assert_eq!(size_of::<OrderFillV2Payload>(), 24);
 static_assertions::const_assert_eq!(size_of::<OrderFillV3Payload>(), 32);
 static_assertions::const_assert_eq!(size_of::<TradeInsertV2Payload>(), 51);
-static_assertions::const_assert_eq!(size_of::<FillInsertPayload>(), 70);
+static_assertions::const_assert_eq!(size_of::<FillInsertPayload>(), 71);
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -1309,7 +1311,7 @@ mod tests {
     fn trade_payload_sizes() {
         use std::mem::offset_of;
         assert_eq!(size_of::<TradeInsertV2Payload>(), 51);
-        assert_eq!(size_of::<FillInsertPayload>(), 70);
+        assert_eq!(size_of::<FillInsertPayload>(), 71);
         assert_eq!(size_of::<MatchingEventPayload>(), 79);
         assert_eq!(size_of::<FundingSettledPayload>(), 42);
         assert_eq!(
@@ -1394,6 +1396,7 @@ mod tests {
         assert!(back.as_fill_insert().is_none());
 
         let fill = FillInsertPayload {
+            margin_mode: 2,
             instrument_id: 2,
             trade_id: 3,
             order_id: 11,
@@ -1411,6 +1414,8 @@ mod tests {
             PersistFrame::from_bytes(PersistFrame::fill_insert(fill).as_bytes()).expect("parse");
         assert_eq!(back.kind(), Some(PersistKind::FillInsert));
         let q = back.as_fill_insert().expect("fill");
+        assert_eq!(q.margin_mode, 2);
+        assert_eq!(std::mem::offset_of!(FillInsertPayload, margin_mode), 70);
         let ids = (
             q.trade_id,
             q.order_id,

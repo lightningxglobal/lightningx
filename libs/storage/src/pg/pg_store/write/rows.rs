@@ -66,6 +66,7 @@ pub(crate) struct TradeRow {
 /// Decoded `FillInsert` row: one side of one trade. `side` and
 /// `liquidity` are model codes.
 pub(crate) struct TradeFillRow {
+    pub(crate) margin_mode: u8,
     pub(crate) instrument_id: i32,
     pub(crate) trade_id: i64,
     pub(crate) liquidity: i16,

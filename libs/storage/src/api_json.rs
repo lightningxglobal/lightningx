@@ -54,6 +54,7 @@ pub fn order_json(o: &DbOrder) -> Value {
 pub fn fill_json(f: &DbFill, client_order_id: Option<&str>) -> Value {
     json!({
         "trade_id": f.trade_id.to_string(),
+        "margin_mode": f.margin_mode.and_then(|v| u8::try_from(v).ok()).and_then(lightning_model::MarginKind::from_code),
         "symbol": f.symbol,
         "order_id": f.order_id.to_string(),
         "client_order_id": client_order_id,
@@ -144,6 +145,7 @@ mod tests {
     #[test]
     fn fill_json_has_exactly_the_customer_keys() {
         let f = DbFill {
+            margin_mode: None,
             symbol: "BTC_USDT".into(),
             trade_id: 9_007_199_254_740_993,
             liquidity: 1,
@@ -171,6 +173,7 @@ mod tests {
                 "quantity": "0.0025",
                 "fee": "-0.0001625",
                 "fee_asset": "USDT",
+                "margin_mode": null,
                 "realized_pnl": "1.5",
                 "time": 1_700_000_000_123i64,
             })

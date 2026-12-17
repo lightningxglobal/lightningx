@@ -43,6 +43,7 @@ fn count_unconvertible_amount(value: f64) {
 /// (negative = rebate), `realized_pnl_atoms` what its settlement realized.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_payload(
+    mode: lightning_model::MarginKind,
     symbol: [u8; 16],
     trade_id: u64,
     order_id: i64,
@@ -56,6 +57,7 @@ pub(crate) fn fill_payload(
     ts_ms: i64,
 ) -> FillInsertPayload {
     FillInsertPayload {
+        margin_mode: mode as u8,
         instrument_id: lightning_transport::wire::instruments::id_of(&symbol),
         trade_id,
         order_id,
@@ -125,13 +127,15 @@ mod tests {
     use super::*;
 
     fn btc() -> [u8; 16] {
-        pack_str("BTC_USDT")
+        let symbol = pack_str("BTC_USDT");
+        lightning_transport::wire::instruments::ensure(&symbol);
+        symbol
     }
 
     #[test]
     fn taker_fill_payload_fields() {
         let p = fill_payload(
-            btc(),
+            lightning_model::MarginKind::Isolated, btc(),
             42,
             900,
             7,
@@ -154,7 +158,7 @@ mod tests {
             (symbol, trade_id, order_id, user_id, account),
             (btc(), 42, 900, 7, 0)
         );
-        assert_eq!((p.side, p.liquidity), (2, 2));
+        assert_eq!((p.side, p.liquidity, p.margin_mode), (2, 2, 2));
         let (price, qty, fee, pnl, ts) = (
             p.price_atoms,
             p.quantity_atoms,
@@ -208,7 +212,7 @@ mod tests {
     fn unconvertible_amount_is_counted_as_zero() {
         let before = unconvertible_amounts().get();
         let p = fill_payload(
-            btc(),
+            lightning_model::MarginKind::Cross, btc(),
             1,
             1,
             1,

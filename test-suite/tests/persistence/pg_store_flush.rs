@@ -1043,6 +1043,7 @@ fn fill_frame(
     liquidity: Liquidity,
 ) -> PersistFrame {
     PersistFrame::fill_insert(FillInsertPayload {
+        margin_mode: if liquidity == Liquidity::Maker { 1 } else { 2 },
         instrument_id: lightning_transport::wire::instruments::ensure(&pack_str(symbol)),
         trade_id,
         order_id,
@@ -1170,6 +1171,16 @@ async fn self_trade_keeps_both_fills() {
     assert_eq!(rows.len(), 2);
     let sides: Vec<(i16, i64, i64, i16)> = rows.iter().map(|r| (r.1, r.2, r.3, r.5)).collect();
     assert_eq!(sides, vec![(1, 201, 7, 1), (2, 202, 7, 2)]);
+    let modes: Vec<i16> = sqlx::query_scalar(
+        "SELECT margin_mode FROM fills_readable WHERE symbol=$1 ORDER BY liquidity")
+        .bind(SYMBOL).fetch_all(&pg).await.unwrap();
+    assert_eq!(modes, [1, 2]);
+    let mut bad = fill_frame(SYMBOL, 10, 203, 7, Side::Buy, Liquidity::Maker).as_fill_insert().unwrap();
+    bad.margin_mode = 3;
+    let mut batch = PgWriteBatch::new();
+    assert!(batch.push(&PersistFrame::fill_insert(bad)));
+    assert!(batch.flush(&pg).await.is_err());
+    assert_eq!(fill_rows(&pg, SYMBOL).await.len(), 2);
     let trades: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades_readable WHERE symbol = $1")
         .bind(SYMBOL)
         .fetch_one(&pg)

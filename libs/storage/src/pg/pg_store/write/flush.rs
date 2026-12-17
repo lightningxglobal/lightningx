@@ -1007,6 +1007,7 @@ pub(crate) async fn flush_trade_fills(
     conn: &mut PgConnection,
     rows: &[TradeFillRow],
 ) -> anyhow::Result<usize> {
+    let mut modes = Vec::with_capacity(rows.len());
     let mut instruments = Vec::with_capacity(rows.len());
     let mut ids = Vec::with_capacity(rows.len());
     let mut liquidity = Vec::with_capacity(rows.len());
@@ -1020,6 +1021,11 @@ pub(crate) async fn flush_trade_fills(
     let mut pnl = Vec::with_capacity(rows.len());
     let mut createds = Vec::with_capacity(rows.len());
     for r in rows {
+        modes.push(match r.margin_mode {
+            0 => None,
+            1 | 2 => Some(i16::from(r.margin_mode)),
+            mode => anyhow::bail!("invalid fill margin mode {mode}"),
+        });
         instruments.push(r.instrument_id);
         ids.push(r.trade_id);
         liquidity.push(r.liquidity);
@@ -1036,10 +1042,10 @@ pub(crate) async fn flush_trade_fills(
     let res = sqlx::query(
         r#"
         INSERT INTO fills_recent (instrument_id, trade_id, liquidity, order_id, user_id, trading_account_no,
-                           side, price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at)
+                           side, price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at, margin_mode)
         SELECT * FROM UNNEST(
             $1::integer[], $2::bigint[], $3::smallint[], $4::bigint[], $5::bigint[], $6::smallint[],
-            $7::smallint[], $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::timestamptz[]
+            $7::smallint[], $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::timestamptz[], $13::smallint[]
         )
         ON CONFLICT (user_id, instrument_id, trade_id, liquidity) DO NOTHING
         "#,
@@ -1056,6 +1062,7 @@ pub(crate) async fn flush_trade_fills(
     .bind(&fees)
     .bind(&pnl)
     .bind(&createds)
+    .bind(&modes)
     .execute(&mut *conn)
     .await?;
     Ok(res.rows_affected() as usize)

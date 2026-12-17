@@ -171,7 +171,7 @@ fn settle_staged(
         // The maker's side of the trade: what this settlement realized and
         // the fee charge_fee takes below.
         let fill = fill_payload(
-            e.symbol,
+            mode, e.symbol,
             e.sequence,
             e.maker_id,
             e.maker_uid,

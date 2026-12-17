@@ -22,7 +22,7 @@ const ORDER_COLUMNS: &str = "id, user_id, trading_account_no, side, order_type, 
 const TRADE_COLUMNS: &str = "trade_id, buy_order_id, sell_order_id, taker_side, price_atoms, \
     quantity_atoms, created_at, instrument_id";
 const FILL_COLUMNS: &str = "trade_id, liquidity, order_id, user_id, trading_account_no, side, \
-    price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at, instrument_id";
+    price_atoms, quantity_atoms, fee_atoms, realized_pnl_atoms, created_at, instrument_id, margin_mode";
 const EVENT_COLUMNS: &str = "sequence, response_stream_id, event_kind, order_id, client_order_id, \
     participant_id, counterparty_order_id, price_ticks, quantity_lots, remaining_lots, ts_ns, \
     payload_version, created_at, instrument_id";

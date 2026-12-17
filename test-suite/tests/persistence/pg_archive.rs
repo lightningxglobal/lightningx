@@ -80,14 +80,15 @@ async fn seed(pg: &PgPool) {
         .expect("trade");
         sqlx::query(
             "INSERT INTO fills_recent (trade_id, liquidity, order_id, user_id, side, price_atoms,
-                    quantity_atoms, fee_atoms, realized_pnl_atoms, created_at, instrument_id)
+                    quantity_atoms, fee_atoms, realized_pnl_atoms, created_at, instrument_id, margin_mode)
              VALUES ($1, 1, $2, $3, 1, 100, 10, 0, 0, now() - make_interval(days => $4),
-                     instrument_id_of('BTC_USDT'))",
+                     instrument_id_of('BTC_USDT'), $5)",
         )
         .bind(990_470_200 + i)
         .bind(BASE_ID + i)
         .bind(USER)
         .bind(days)
+        .bind([None, Some(1i16), Some(2), Some(2), Some(1), Some(2)][i as usize])
         .execute(pg)
         .await
         .expect("fill");
@@ -126,6 +127,10 @@ async fn old_rows_move_to_the_archive_in_batches_and_replays_change_nothing() {
 
     // Batch of 2 forces several rounds for the 5 old rows of each table.
     let stats = archive_once(&pg, 7 * 86_400, 2).await.expect("archive");
+    let modes: Vec<Option<i16>> = sqlx::query_scalar(
+        "SELECT margin_mode FROM fills_readable WHERE user_id=$1 ORDER BY trade_id")
+        .bind(USER).fetch_all(&pg).await.unwrap();
+    assert_eq!(modes, [None, Some(1), Some(2), Some(2), Some(1), Some(2)]);
     assert!(
         stats.orders >= 5 && stats.trades >= 5 && stats.fills >= 5 && stats.events >= 5,
         "{stats:?}"

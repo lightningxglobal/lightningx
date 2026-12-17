@@ -990,7 +990,7 @@ pub(crate) fn run_return_recv(
                             match trade_id {
                                 Some(trade_id) => {
                                     let fill = fill_payload(
-                                        meta.symbol,
+                                        meta.margin_mode, meta.symbol,
                                         trade_id,
                                         order_id as i64,
                                         meta.user_id,

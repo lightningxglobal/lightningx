@@ -55,6 +55,7 @@ pub struct DbOrder {
 /// `lightning_model` codes.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct DbFill {
+    pub margin_mode: Option<i16>,
     pub symbol: String,
     pub trade_id: i64,
     pub liquidity: i16,

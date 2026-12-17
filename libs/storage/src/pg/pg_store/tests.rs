@@ -321,6 +321,7 @@ fn trade_frames_route_by_trade_id() {
     };
     let fill = |trade_id: u64, order_id: i64| {
         PersistFrame::fill_insert(FillInsertPayload {
+            margin_mode: 1,
             instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             trade_id,
             order_id,

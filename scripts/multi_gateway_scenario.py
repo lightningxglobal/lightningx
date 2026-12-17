@@ -238,6 +238,9 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
                   (SELECT sum(realized_pnl_atoms - fee_atoms) FROM fills f WHERE f.user_id=a.user_id)
         """) == "t", "both cash balances after offline fill", children)
         assert before == counts(), (before, counts())
+        assert sql("SELECT count(*), count(*) FILTER (WHERE f.margin_mode=2) FROM fills f "
+                   "JOIN orders o ON o.id=f.order_id AND o.user_id=f.user_id "
+                   "WHERE f.margin_mode=((o.flags >> 1) & 3)") == "20|4"
         print("Verified HTTP to WS with writer stopped, fills for both sides, flat positions and offline settlement")
 
         healthy = await connect(9, 5, ["orders"])

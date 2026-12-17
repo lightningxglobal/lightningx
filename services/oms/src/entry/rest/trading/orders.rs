@@ -1512,7 +1512,7 @@ mod fills_tests {
                 "price": "50000",
                 "quantity": "0.01",
                 "fee": "-0.000025",
-                "fee_asset": "USDT",
+                "margin_mode": null, "fee_asset": "USDT",
                 "realized_pnl": "1.5",
                 "time": 1_700_000_000_000i64,
             })

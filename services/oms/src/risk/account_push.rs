@@ -334,6 +334,7 @@ fn private_fill_does_not_advance_the_account_version() {
     let registry = UserTxRegistry::new();
     let mut rx = tests::connect(&registry, 7, 4);
     let fill = lightning_transport::wire::persist_event::FillInsertPayload {
+        margin_mode: 1,
         instrument_id: 1,
         trade_id: 123,
         order_id: 4,

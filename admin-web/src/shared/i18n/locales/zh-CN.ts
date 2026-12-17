@@ -574,7 +574,7 @@ export const zhCN = {
       },
     },
     actions: {
-      createAdmin: { entry: '创建管理员', title: '创建管理员', intro: '创建一个普通管理员并赋予角色。密码由服务端生成，只在成功回执里显示一次。', submit: '创建管理员' },
+      createAdmin: { entry: '创建管理员', title: '创建管理员', intro: '请先通过 admin enroll 为这个管理员登记验证器。创建成功后仅显示一次密码。', submit: '创建管理员' },
       setAdminRoles: { entry: '改角色', title: '修改管理员角色', intro: '整组替换该管理员的角色；立即生效，对方的权限随之变化。', submit: '保存角色' },
       disableAdmin: { entry: '停用', title: '停用管理员', intro: '停用会结束该管理员的已有会话，并阻止再次登录。已提交的意图继续处理。', submit: '停用该管理员' },
       enableAdmin: { entry: '启用', title: '启用管理员', intro: '恢复该管理员的登录与权限。', submit: '启用该管理员' },
@@ -955,7 +955,7 @@ export const zhCN = {
       status: { enabled: '启用', disabled: '已停用' },
       source: { file: '静态文件', iam: 'IAM' },
       never: '从未',
-      selfNote: '这是你自己：不能停用自己，也不能改自己的角色；来源名单可以改，但必须仍含你当前的来源。',
+      selfNote: '不能停用自己，也不能修改自己的权限或来源限制。',
       fileNote: '静态应急文件里的管理员只读，不能经此修改。',
       changeRoles: '改角色／来源',
       changeSources: '改来源',

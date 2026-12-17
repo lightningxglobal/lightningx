@@ -234,6 +234,7 @@ export const createHttpApi: ApiFactory = (getOperator, base: string = ADMIN_BASE
         roles: b['roles'],
         permissions: b['permissions'],
         features,
+        ...(b['step_up'] === true ? { step_up: true } : {}),
         source_restricted: b['source_restricted'] === true,
         source,
       }

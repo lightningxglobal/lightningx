@@ -9,7 +9,7 @@ export const ANALYTICS_TABLES = [
 
 // whoami 响应直接用 OpenAPI 生成的类型（features 为 {id, tier}[]，source 为枚举）。
 // source 只用于展示，故放宽为 string：后端新增来源（如第②片的 iam）不应打断登录。
-export type Whoami = Omit<WhoamiResponse, 'source'> & { source: string }
+export type Whoami = Omit<WhoamiResponse, 'source'> & { source: string; step_up?: boolean }
 
 export interface HaltState {
   platform: boolean

@@ -195,7 +195,7 @@ function onSaved(): void {
         <template #cell-actions="{ row }">
           <template v-if="tier.canWrite.value">
             <div
-              v-if="isSelf(asAdmin(row)) && asAdmin(row).source === 'iam'"
+              v-if="isSelf(asAdmin(row)) && asAdmin(row).source === 'iam' && !session.whoami?.step_up"
               class="btns"
             >
               <p

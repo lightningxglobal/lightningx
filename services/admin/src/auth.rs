@@ -13,12 +13,7 @@ pub async fn bootstrap(db: &PgPool, key: &[u8]) -> anyhow::Result<()> {
     let input: Login = serde_json::from_reader(std::io::stdin().lock())?;
     let seed = data_encoding::BASE32_NOPAD.decode(input.code.as_bytes())?;
     anyhow::ensure!(
-        !input.name.is_empty()
-            && input.name.len() <= 64
-            && input
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        iam::name_ok(&input.name)
             && seed.len() >= 20
             && input.password.len() >= 12
             && input.password.len() <= 256,
@@ -50,7 +45,7 @@ pub async fn bootstrap(db: &PgPool, key: &[u8]) -> anyhow::Result<()> {
         .execute(&mut *tx)
         .await?;
     sqlx::query("INSERT INTO admin_memberships(operator,role) VALUES($1,'super-admin')")
-        .bind(input.name)
+        .bind(&input.name)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -75,6 +70,15 @@ pub async fn login(
     if input.name.len() > 64 || input.password.len() > 256 || input.code.len() != 6 {
         return Err(Error::Auth);
     }
+    let name = input.name.clone();
+    let result = authenticate(&app, &headers, input).await;
+    if matches!(result, Err(Error::Auth)) {
+        let mut conn = app.db.acquire().await?;
+        iam::event(&mut conn, &name, "login", source_ip(&headers)?, "failed").await?;
+    }
+    result
+}
+async fn authenticate(app: &App, headers: &HeaderMap, input: Login) -> Result<Response> {
     let permit = app
         .hashing
         .clone()
@@ -87,6 +91,7 @@ pub async fn login(
          WHERE name=$1 AND enabled AND (attempts<5 OR window_start<=now()-interval '1 minute')
          RETURNING password_hash,factor,last_step")
         .bind(&input.name).fetch_optional(&app.db).await?.ok_or(Error::Auth)?;
+    let checked_hash = hash.clone();
     let valid = tokio::task::spawn_blocking(move || {
         let _guard = permit;
         credentials::verify(&input.password, &hash)
@@ -106,13 +111,22 @@ pub async fn login(
     .ok_or(Error::Auth)?;
     let token = credentials::token()?;
     let mut tx = app.db.begin().await?;
-    if sqlx::query("UPDATE admin_operators SET last_step=$2,last_active_at=now(),attempts=0 WHERE name=$1 AND enabled AND last_step<$2 AND factor=$3")
-        .bind(&input.name).bind(step).bind(factor).execute(&mut *tx).await?.rows_affected()!=1{return Err(Error::Auth)}
+    if sqlx::query("UPDATE admin_operators SET last_step=$2,last_active_at=now(),attempts=0 WHERE name=$1 AND enabled AND last_step<$2 AND factor=$3 AND password_hash=$4
+        AND (cardinality(allowed_sources)=0 OR $5::text::inet <<= ANY(allowed_sources::cidr[]))")
+        .bind(&input.name).bind(step).bind(factor).bind(checked_hash).bind(source_ip(headers)?).execute(&mut *tx).await?.rows_affected()!=1{return Err(Error::Auth)}
     sqlx::query("DELETE FROM admin_sessions WHERE expires_at<=now()")
         .execute(&mut *tx)
         .await?;
     sqlx::query("INSERT INTO admin_sessions(token_hash,operator,expires_at) VALUES($1,$2,now()+interval '15 minutes')")
-        .bind(digest(&token)).bind(input.name).execute(&mut *tx).await?;
+        .bind(digest(&token)).bind(&input.name).execute(&mut *tx).await?;
+    iam::event(
+        &mut tx,
+        &input.name,
+        "login",
+        source_ip(headers)?,
+        "applied",
+    )
+    .await?;
     tx.commit().await?;
     Ok(cookies(&token, 900))
 }
@@ -141,6 +155,7 @@ fn cookies(token: &str, seconds: u32) -> Response {
 pub struct Actor {
     pub name: String,
     roles: Vec<String>,
+    restricted: bool,
     grants: roles::Grants,
     token_hash: Vec<u8>,
 }
@@ -173,16 +188,19 @@ pub async fn session(app: &App, headers: &HeaderMap, write: bool) -> Result<Acto
             return Err(Error::Denied);
         }
     }
-    let rows=sqlx::query_as::<_,(String,String,Value)>(
-        "SELECT o.name,r.name,r.grants FROM admin_sessions s JOIN admin_operators o ON o.name=s.operator
+    let rows=sqlx::query_as::<_,(String,String,Value,bool)>(
+        "SELECT o.name,r.name,r.grants,cardinality(o.allowed_sources)>0 FROM admin_sessions s JOIN admin_operators o ON o.name=s.operator
          JOIN admin_memberships m ON m.operator=o.name JOIN admin_roles r ON r.name=m.role
-         WHERE s.token_hash=$1 AND s.expires_at>now() AND o.enabled ORDER BY r.name")
-        .bind(&token_hash).fetch_all(&app.db).await?;
+         WHERE s.token_hash=$1 AND s.expires_at>now() AND o.enabled AND (cardinality(o.allowed_sources)=0 OR $2::text::inet <<= ANY(o.allowed_sources::cidr[])) ORDER BY r.name")
+        .bind(&token_hash).bind(source_ip(headers)?).fetch_all(&app.db).await?;
     let name = rows.first().ok_or(Error::Auth)?.0.clone();
-    let (roles, grants): (Vec<_>, Vec<_>) = rows.into_iter().map(|(_, role, g)| (role, g)).unzip();
+    let restricted = rows[0].3;
+    let (roles, grants): (Vec<_>, Vec<_>) =
+        rows.into_iter().map(|(_, role, g, _)| (role, g)).unzip();
     Ok(Actor {
         name,
         roles,
+        restricted,
         grants: roles::effective(&grants)?,
         token_hash,
     })
@@ -191,16 +209,26 @@ pub async fn session(app: &App, headers: &HeaderMap, write: bool) -> Result<Acto
 pub async fn whoami(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
     let actor = session(&app, &headers, false).await?;
     Ok(Json(
-        json!({"operator":actor.name,"roles":actor.roles,"permissions":actor.grants.permissions,"features":actor.grants.features,"source":"iam","source_restricted":false}),
+        json!({"operator":actor.name,"roles":actor.roles,"permissions":actor.grants.permissions,"features":actor.grants.features,"source":"iam","source_restricted":actor.restricted,"step_up":true}),
     ))
 }
 
 pub async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
     let actor = session(&app, &headers, true).await?;
+    let mut tx = app.db.begin().await?;
     sqlx::query("DELETE FROM admin_sessions WHERE token_hash=$1")
         .bind(actor.token_hash)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?;
+    iam::event(
+        &mut tx,
+        &actor.name,
+        "logout",
+        source_ip(&headers)?,
+        "applied",
+    )
+    .await?;
+    tx.commit().await?;
     Ok(cookies("", 0))
 }
 
@@ -227,4 +255,39 @@ pub async fn step_up(
         AND EXISTS(SELECT FROM admin_sessions WHERE token_hash=$4 AND expires_at>now())")
         .bind(step).bind(&actor.name).bind(factor).bind(&actor.token_hash).execute(tx).await?.rows_affected()!=1{return Err(Error::Denied)}
     Ok(())
+}
+
+pub async fn source(
+    State(app): State<App>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response> {
+    let ip = if app.trusted_proxy == Some(peer.ip()) {
+        if req.headers().get_all("x-real-ip").iter().count() != 1 {
+            return Err(Error::Denied);
+        }
+        req.headers()
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .ok_or(Error::Denied)?
+    } else {
+        peer.ip()
+    };
+    req.headers_mut().insert(
+        "x-admin-source",
+        ip.to_string().parse().map_err(|_| Error::Denied)?,
+    );
+    let mut response = next.run(req).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+fn source_ip(h: &HeaderMap) -> Result<&str> {
+    h.get("x-admin-source")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(Error::Denied)
 }

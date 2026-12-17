@@ -22,6 +22,8 @@ struct Feature {
     write_only: bool,
     #[serde(rename = "noGrant")]
     no_grant: bool,
+    #[serde(rename = "compiledOnly")]
+    compiled_only: bool,
 }
 
 pub static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
@@ -69,4 +71,11 @@ pub fn effective(roles: &[Value]) -> Result<Grants> {
         }
     }
     Ok(grants)
+}
+
+pub fn customizable(id: &str) -> bool {
+    CATALOG
+        .features
+        .iter()
+        .any(|f| f.id == id && !f.no_grant && !f.compiled_only)
 }

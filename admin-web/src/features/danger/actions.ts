@@ -445,8 +445,8 @@ export interface SentResponse extends WriteResponse {
   iam?: IamWriteResponse
 }
 
-export async function sendRequest(api: AdminApi, req: BuiltRequest, idempotencyKey: string, signal?: AbortSignal): Promise<SentResponse> {
-  const o = { idempotencyKey, ...(signal ? { signal } : {}) }
+export async function sendRequest(api: AdminApi, req: BuiltRequest, idempotencyKey: string, signal?: AbortSignal, proof?: string): Promise<SentResponse> {
+  const o = { idempotencyKey, ...(proof ? { proof } : {}), ...(signal ? { signal } : {}) }
   const b = req.body
   switch (req.operationId) {
     case 'tradingHalt':

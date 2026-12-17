@@ -202,7 +202,7 @@ export function useDangerousAction(opts: DangerousActionOptions = {}) {
     open.value = true
   }
 
-  async function submit(): Promise<void> {
+  async function submit(proof?: string): Promise<void> {
     // 单飞：同步置位，提交中的重复点击一律忽略。
     if (!canSubmit.value || submitting.value) return
     const req = request.value
@@ -221,7 +221,7 @@ export function useDangerousAction(opts: DangerousActionOptions = {}) {
       // 先同步写入「已发出」记录再发：此时刷新页面、或请求挂住，记录都在，同一目标不能换新键重提。
       const s = spec.value
       if (s) unresolved.add(makeRecord(s.id, s.target(form), a.request, a.key, session.whoami?.operator ?? '', now()))
-      conclude(await execute(useApi(), a.request, a.key, isReplay, now, opts.timeoutMs), a)
+      conclude(await execute(useApi(), a.request, a.key, isReplay, now, opts.timeoutMs, proof), a)
     } finally {
       submitting.value = false
     }

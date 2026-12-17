@@ -28,6 +28,14 @@ const { t, te, locale } = useI18n()
 const session = useSessionStore()
 
 const a = props.action
+const proof = ref('')
+const stepUp = computed(() => session.whoami?.step_up && a.spec.value?.iam === true)
+watch(a.open, () => { proof.value = '' })
+function submitWithFactor() {
+  const value = proof.value
+  proof.value = ''
+  void a.submit(value || undefined)
+}
 const stack = ref<HTMLElement | null>(null)
 
 // 提交按钮在结果出来后会消失（或提交中被禁用），焦点随之丢到 body，Esc 与 Tab 陷阱都失效：
@@ -364,6 +372,13 @@ const replayText = computed(() => (a.pendingRecord.value?.check === 'readback' ?
           data-testid="danger-confirm-input"
         />
         <small>{{ !a.typedOk.value ? t('danger.confirm.pending') : formReady ? t('danger.confirm.ok') : t('danger.confirm.blocked') }}</small>
+        <Input
+          v-if="stepUp"
+          v-model="proof"
+          :label="t('login.totp')"
+          autocomplete="one-time-code"
+          data-testid="step-up-code"
+        />
         <small class="front">{{ t(id === 'addMatcherInstrument' ? 'danger.confirm.matcherAdd' : 'danger.confirm.frontOnly') }}</small>
       </div>
 
@@ -596,10 +611,10 @@ const replayText = computed(() => (a.pendingRecord.value?.check === 'readback' ?
       <Button
         v-else-if="!a.locked.value && !a.finished.value"
         variant="danger"
-        :disabled="!a.canSubmit.value"
+        :disabled="!a.canSubmit.value || (stepUp && !/^\d{6}$/.test(proof))"
         :loading="a.submitting.value"
         data-testid="danger-submit"
-        @click="a.submit()"
+        @click="submitWithFactor"
       >
         {{ a.submitting.value ? t('danger.buttons.submitting') : t(`danger.actions.${id}.submit`) }}
       </Button>

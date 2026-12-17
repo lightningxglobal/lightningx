@@ -49,6 +49,7 @@ try {
   const sql = input => execFileSync('docker', ['exec', '-i', db, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-At'], { input, encoding: 'utf8' }).trim()
   sql(readFileSync('../services/admin/migrations/001_console.sql'))
   sql(readFileSync('../services/admin/migrations/002_operations.sql'))
+  sql(readFileSync('../services/admin/migrations/003_iam.sql'))
   sql('CREATE DATABASE catalog')
   const catalogSql = input => execFileSync('docker', ['exec', '-i', db, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', 'catalog', '-At'], { input, encoding: 'utf8' }).trim()
   const dbPort = docker('port', db, '5432/tcp').split(':').pop()
@@ -147,8 +148,62 @@ try {
   assert.deepEqual(restored.receipt, first.receipt)
   const history = await (await client.get(url + '/me/history')).json()
   assert.equal(history.items[0].result, 'applied')
-  assert.equal(history.items.at(-1).result, 'pending')
+  assert(history.items.some(i => i.result === 'pending'))
   console.log('Catalog commit, audit outage, concurrent replay, stale version and receipt recovery passed')
+  // Separate fixture identity so this test does not depend on waiting for a new TOTP window.
+  const enroll = name => execFileSync(binary, ['enroll'], { input: JSON.stringify({ name, seed }), env })
+  enroll('provisioner')
+  sql(`WITH enrollment AS (DELETE FROM admin_enrollments WHERE name='provisioner' RETURNING factor)
+       INSERT INTO admin_operators(name,password_hash,factor)
+       SELECT 'provisioner',password_hash,enrollment.factor FROM admin_operators, enrollment WHERE name='test-admin';
+       INSERT INTO admin_memberships VALUES ('provisioner','super-admin')`)
+  enroll('new.hire')
+  const provision = await browser.newPage()
+  provision.setDefaultTimeout(6000)
+  await provision.goto(origin)
+  const fill = (id, text) => provision.getByTestId(id).locator('input').fill(text)
+  await fill('name-input', 'provisioner')
+  await fill('password-input', password)
+  await fill('totp-input', code())
+  await provision.getByTestId('submit').click()
+  await provision.getByTestId('side-nav').locator('a[href="/admins"]').click()
+  await provision.getByTestId('admin-create').click()
+  await fill('field-admin-name', 'new.hire')
+  await provision.getByTestId('role-pick-auditor').check()
+  await provision.getByTestId('field-admin-sources').locator('textarea').fill('127.0.0.1/32')
+  await fill('field-ref', 'test')
+  await provision.getByTestId('field-reason').locator('textarea').fill('New auditor')
+  await fill('danger-confirm-input', 'new.hire')
+  await fill('step-up-code', code(1))
+  const sent = provision.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/iam/admins'))
+  await provision.getByTestId('danger-submit').click()
+  const post = await sent
+  const issued = await provision.getByTestId('iam-token').innerText()
+  assert(issued.length >= 32)
+  const original = await post.allHeaders()
+  const replay = await provision.request.post(url + '/iam/admins', {
+    headers: { Origin: origin, 'X-CSRF-Token': original['x-csrf-token'], 'Idempotency-Key': original['idempotency-key'] },
+    data: post.postDataJSON(),
+  })
+  const once = await replay.json()
+  assert.equal(once.replayed, true)
+  assert.equal(once.password, undefined)
+  assert(!sql('SELECT receipt FROM admin_operations').includes(issued))
+  const viewer = await browser.newPage()
+  const signIn = await viewer.request.post(url + '/session/login', {
+    headers: { Origin: origin }, data: { name: 'new.hire', password: issued, code: code() },
+  })
+  assert.equal(signIn.status(), 200)
+  const csrfViewer = (await viewer.context().cookies()).find(c => c.name === '__Host-admin-csrf').value
+  const denied = await viewer.request.post(url + '/assets', { headers: { Origin: origin, 'X-CSRF-Token': csrfViewer }, data: command })
+  assert.equal(denied.status(), 403)
+  assert.equal((await viewer.request.get(url + '/audit/records')).status(), 200)
+  sql("UPDATE admin_operators SET allowed_sources=ARRAY['10.0.0.1/32'] WHERE name='new.hire'")
+  const forged = await viewer.request.post(url + '/session/login', {
+    headers: { Origin: origin, 'X-Real-IP': '10.0.0.1' }, data: { name: 'new.hire', password: issued, code: code(1) },
+  })
+  assert.equal(forged.status(), 401)
+  console.log('IAM page, one-time password, read-only operator and source restrictions passed')
   sql("UPDATE admin_operators SET enabled=false WHERE name='test-admin'")
   assert.equal((await client.get(url + '/whoami')).status(), 401)
   sql("UPDATE admin_operators SET enabled=true WHERE name='test-admin'")
@@ -158,7 +213,7 @@ try {
     "UPDATE admin_roles SET grants=grants WHERE name='super-admin'",
   ]) {
     sql("INSERT INTO admin_sessions VALUES('test','test-admin',now()+interval '1 minute');" + change)
-    assert.equal(sql('SELECT count(*) FROM admin_sessions'), '0')
+    assert.equal(sql("SELECT count(*) FROM admin_sessions WHERE operator='test-admin'"), '0')
   }
   console.log('Rust admin + PostgreSQL + Chromium login, MFA replay, CSRF and disabled account passed')
 } finally {

@@ -151,6 +151,7 @@ export interface AuditResponse {
 }
 
 export interface IamWriteOpts {
+  proof?: string
   idempotencyKey: string
   signal?: AbortSignal
 }
@@ -262,7 +263,7 @@ export function createHttpIamApi(getOperator: () => string | null = () => null):
   // 写请求绝不重试；Idempotency-Key 必填（同危险操作骨架）。
   const write = (id: IamOperationId, args: Record<string, string>, body: unknown, o: IamWriteOpts): Promise<unknown> => {
     if (o.idempotencyKey.length === 0) throw new RangeError('idempotencyKey is required')
-    return requestJson(IAM_OPERATIONS[id].method, path(id, args), headers({ 'Idempotency-Key': o.idempotencyKey }), body, o.signal)
+    return requestJson(IAM_OPERATIONS[id].method, path(id, args), headers({ 'Idempotency-Key': o.idempotencyKey, ...(o.proof ? { 'X-Admin-TOTP': o.proof } : {}) }), body, o.signal)
   }
   const audit = async (p: string, q: AuditQuery, signal?: AbortSignal): Promise<AuditResponse> => {
     const qs = new URLSearchParams()

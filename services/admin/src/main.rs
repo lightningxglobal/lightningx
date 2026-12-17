@@ -2,6 +2,7 @@
 mod auth;
 mod catalog;
 mod credentials;
+mod iam;
 mod operations;
 mod roles;
 #[cfg(test)]
@@ -20,6 +21,7 @@ use sqlx::PgPool;
 use std::{env, sync::Arc};
 
 struct Backend {
+    trusted_proxy: Option<std::net::IpAddr>,
     catalog_grpc: Option<std::net::SocketAddr>,
     catalog: Option<operations::Destination>,
     db: PgPool,
@@ -94,7 +96,12 @@ fn router(app: App) -> Router {
         .route("/operations/:id", get(operations::read))
         .route("/me/history", get(operations::history))
         .route("/audit/records", get(operations::history))
+        .route("/iam/*path", axum::routing::any(iam::handle))
         .route("/*path", axum::routing::any(operations::write))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            auth::source,
+        ))
         .with_state(app);
     Router::new().nest("/api/pri/v1/admin", api)
 }
@@ -109,6 +116,9 @@ async fn main() -> anyhow::Result<()> {
         .decode(env::var("ADMIN_FACTOR_KEY")?.as_bytes())?
         .try_into()
         .map_err(|_| anyhow::anyhow!("expected 32-byte admin factor key"))?;
+    if env::args().nth(1).as_deref() == Some("enroll") {
+        return iam::enroll(&db, &key).await;
+    }
     if env::args().nth(1).as_deref() == Some("bootstrap") {
         return auth::bootstrap(&db, &key).await;
     }
@@ -124,6 +134,10 @@ async fn main() -> anyhow::Result<()> {
         "invalid admin origin"
     );
     let app = Arc::new(Backend {
+        trusted_proxy: env::var("ADMIN_TRUSTED_PROXY")
+            .ok()
+            .map(|s| s.parse())
+            .transpose()?,
         catalog_grpc: env::var("DATA_CATALOG_GRPC_ADDR")
             .ok()
             .map(|a| lightning_catalog::internal_addr(&a))
@@ -137,6 +151,10 @@ async fn main() -> anyhow::Result<()> {
     if app.catalog.is_some() {
         tokio::spawn(operations::recover(app.clone()));
     }
-    axum::serve(tokio::net::TcpListener::bind(addr).await?, router(app)).await?;
+    axum::serve(
+        tokio::net::TcpListener::bind(addr).await?,
+        router(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

@@ -12,11 +12,11 @@ export type ActionResult =
   | { ok: false; info: AdminErrorInfo; error: unknown; rows: OutcomeRow[]; auditDegraded: boolean; at: number }
 
 // 客户端超时（毫秒）见 env.ts 的 writeTimeoutMs：超时按结果未知处理，不自动重发。
-export async function execute(api: AdminApi, req: BuiltRequest, key: string, isReplay: boolean, now: () => number = Date.now, timeoutMs: number = writeTimeoutMs()): Promise<ActionResult> {
+export async function execute(api: AdminApi, req: BuiltRequest, key: string, isReplay: boolean, now: () => number = Date.now, timeoutMs: number = writeTimeoutMs(), proof?: string): Promise<ActionResult> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   try {
-    const response = await sendRequest(api, req, key, ctrl.signal)
+    const response = await sendRequest(api, req, key, ctrl.signal, proof)
     return {
       ok: true,
       response,

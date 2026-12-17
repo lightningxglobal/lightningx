@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sqlx::Row;
 
-fn fingerprint(method: &str, target: &str, request: &Value) -> Vec<u8> {
+pub fn fingerprint(method: &str, target: &str, request: &Value) -> Vec<u8> {
     credentials::digest(&json!([method, target, request]).to_string())
 }
 
@@ -94,9 +94,9 @@ async fn finish(
     Ok(())
 }
 
-async fn audit(tx: &mut sqlx::PgConnection, id: &str) -> Result<()> {
+pub async fn audit(tx: &mut sqlx::PgConnection, id: &str) -> Result<()> {
     sqlx::query("INSERT INTO admin_audit_events(operation_id,operator,business,action,target,result,ticket)
-     SELECT operation_id,operator,'instrument',action,target,state,ticket FROM admin_operations WHERE operation_id=$1")
+     SELECT operation_id,operator,CASE WHEN target LIKE 'iam/%' THEN 'iam' ELSE 'instrument' END,action,target,state,ticket FROM admin_operations WHERE operation_id=$1")
         .bind(id).execute(tx).await?;
     Ok(())
 }

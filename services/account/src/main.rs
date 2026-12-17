@@ -39,6 +39,7 @@ mod mail;
 mod metrics;
 mod google;
 mod identity;
+mod hashing;
 mod profile;
 mod revocation;
 mod state;
@@ -118,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let host = std::env::var("ACCOUNT_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let trust = Arc::new(gateway_auth::Trust::load(&host)?);
+    hashing::initialize()?;
     mail::initialize()?;
     passkeys::initialize()?;
     tracing_subscriber::fmt::init();

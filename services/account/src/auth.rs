@@ -128,7 +128,7 @@ pub async fn handle_login(
     .await?;
     let (uid, hash) = stored.unwrap_or_default();
     let valid = identity::verify(req.password.clone(), hash.clone()).await?;
-    let upgrade = if valid && (hash.starts_with("pbkdf2-") || (hash.starts_with("$2") && req.password.len() < 72)) {
+    let upgrade = if valid && (hashing::upgrade(&hash) || hash.starts_with("pbkdf2-") || (hash.starts_with("$2") && req.password.len() < 72)) {
         Some(identity::derive(req.password).await?)
     } else { None };
     if uid == 0 || user_service::is_revoked(uid) {

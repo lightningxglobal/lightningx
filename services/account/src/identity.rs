@@ -81,8 +81,10 @@ pub fn acceptable(value: &str) -> bool {
 async fn bounded<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    static HASH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let permit = tokio::time::timeout(Duration::from_secs(2), HASH.acquire())
+    static HASH: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let policy = crate::hashing::policy();
+    let gate = HASH.get_or_init(|| tokio::sync::Semaphore::new(policy.slots));
+    let permit = tokio::time::timeout(Duration::from_millis(policy.wait_ms), gate.acquire())
         .await
         .map_err(|_| Failure::Busy)?
         .map_err(|_| Failure::Busy)?;
@@ -110,9 +112,9 @@ pub async fn derive(value: String) -> Result<String> {
         SystemRandom::new()
             .fill(&mut salt)
             .map_err(|_| Failure::Busy)?;
-        use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+        use argon2::{PasswordHasher, password_hash::SaltString};
         let salt = SaltString::encode_b64(&salt).map_err(|_| Failure::Internal)?;
-        Argon2::default().hash_password(value.as_bytes(), &salt)
+        crate::hashing::hasher().hash_password(value.as_bytes(), &salt)
             .map(|v| v.to_string()).map_err(|_| Failure::Internal)
     })
     .await
@@ -143,7 +145,7 @@ pub async fn verify(value: String, stored: String) -> Result<bool> {
             .filter(|(s, h)| s.len() == 16 && h.len() == 32);
         let Some((salt, expected)) = hash else {
             let mut dummy = [0; 32];
-            argon2::Argon2::default().hash_password_into(value.as_bytes(), &[0; 16], &mut dummy)
+            crate::hashing::hasher().hash_password_into(value.as_bytes(), &[0; 16], &mut dummy)
                 .map_err(|_| Failure::Internal)?;
             return Ok(false);
         };

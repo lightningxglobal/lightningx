@@ -1,0 +1,686 @@
+{
+  "title": "LightningX · Account 授权与运维",
+  "uid": "lx-account-ops",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "prom",
+        "type": "datasource",
+        "query": "prometheus"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "授权版本 · 账户服务提交 → 网关已应用",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "account_auth_revision",
+          "refId": "A",
+          "legendFormat": "account_auth_revision {{instance}}"
+        },
+        {
+          "expr": "gateway_auth_revision",
+          "refId": "B",
+          "legendFormat": "gateway_auth_revision {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "网关上次确认源进度 → 当前 · 秒",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "gateway_auth_age_seconds",
+          "refId": "A",
+          "legendFormat": "gateway_auth_age_seconds {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "最新变更批次 · 记录产生 → 网关应用最大耗时 · 毫秒",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "gateway_auth_last_change_ms",
+          "refId": "A",
+          "legendFormat": "gateway_auth_last_change_ms {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "授权待投递条数",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 9,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "account_auth_pending",
+          "refId": "A",
+          "legendFormat": "account_auth_pending {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "网关同步缺口与消息 · 5 分钟",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 18,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "increase(gateway_auth_gaps_total[5m])",
+          "refId": "A",
+          "legendFormat": "gateway_auth_gaps_total {{instance}}"
+        },
+        {
+          "expr": "increase(gateway_auth_bus_total[5m])",
+          "refId": "B",
+          "legendFormat": "gateway_auth_bus_total {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "凭据上次使用距今 · 秒",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 18,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "time()-account_gateway_last_seen_seconds",
+          "refId": "A",
+          "legendFormat": "account_gateway_last_seen_seconds {{instance}} {{gateway}} v{{version}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "内部认证拒绝与重载错误 · 5 分钟",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 27,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "increase(account_gateway_rejected_total[5m])",
+          "refId": "A",
+          "legendFormat": "account_gateway_rejected_total {{instance}}"
+        },
+        {
+          "expr": "increase(account_trust_reload_errors_total[5m])",
+          "refId": "B",
+          "legendFormat": "account_trust_reload_errors_total {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "登录成功与失败 · 5 分钟",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 27,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "account_login_ok_5m",
+          "refId": "A",
+          "legendFormat": "account_login_ok_ {{instance}}"
+        },
+        {
+          "expr": "account_login_failed_5m",
+          "refId": "B",
+          "legendFormat": "account_login_failed_ {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "密码哈希等待和计算均值 · 微秒",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "rate(account_password_wait_us_total[5m])/rate(account_password_count_total[5m])",
+          "refId": "A",
+          "legendFormat": "account_password_wait_us_total {{instance}}"
+        },
+        {
+          "expr": "rate(account_password_run_us_total[5m])/rate(account_password_count_total[5m])",
+          "refId": "B",
+          "legendFormat": "account_password_run_us_total {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "密码哈希槽超时 · 5 分钟",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 36,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "increase(account_password_busy_total[5m])",
+          "refId": "A",
+          "legendFormat": "account_password_busy_total {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "邮件待发送与重试",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 45,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "account_notice_pending",
+          "refId": "A",
+          "legendFormat": "account_notice_pending {{instance}}"
+        },
+        {
+          "expr": "account_notice_retrying",
+          "refId": "B",
+          "legendFormat": "account_notice_retrying {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "邮件最早积压 · 秒",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 45,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "account_notice_oldest_seconds",
+          "refId": "A",
+          "legendFormat": "account_notice_oldest_seconds {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "暂停普通写入 (1) 与在途请求数",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 54,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "account_maintenance",
+          "refId": "A",
+          "legendFormat": "account_maintenance {{instance}}"
+        },
+        {
+          "expr": "account_in_flight",
+          "refId": "B",
+          "legendFormat": "account_in_flight {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "清理条数 · 5 分钟",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 54,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "increase(account_cleanup_rows_total[5m])",
+          "refId": "A",
+          "legendFormat": "account_cleanup_rows_total {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "上次清理成功距今 · 秒",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 63,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "time()-account_cleanup_last_seconds",
+          "refId": "A",
+          "legendFormat": "account_cleanup_last_seconds {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "默认分区行数",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 63,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "account_events_default",
+          "refId": "A",
+          "legendFormat": "account_events_default {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "上次归档校验距今 · 秒",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 72,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "time()-(account_archive_verified_seconds > 0)",
+          "refId": "A",
+          "legendFormat": "account_archive_verified_seconds {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "title": "发信失败 · 5 分钟",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prom}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 72,
+        "w": 12,
+        "h": 9
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max",
+            "mean"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "expr": "increase(account_mail_failed_total[5m])",
+          "refId": "A",
+          "legendFormat": "account_mail_failed_total {{instance}}"
+        }
+      ]
+    }
+  ]
+}

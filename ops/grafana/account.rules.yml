@@ -1,0 +1,30 @@
+groups:
+  - name: account
+    rules:
+      - alert: GatewayAuthorizationStale
+        expr: gateway_auth_age_seconds >= 5
+        labels: {severity: critical}
+        annotations: {summary: "网关授权状态已过期"}
+      - alert: AccountProjectionBacklog
+        expr: (account_auth_pending > 0) and (account_auth_enabled == 1)
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "授权事件持续积压"}
+      - alert: AccountCleanupLate
+        expr: time() - account_cleanup_last_seconds > 3600
+        for: 10m
+        annotations: {summary: "请检查清理任务和配置周期"}
+      - alert: AccountDefaultPartition
+        expr: account_events_default > 0
+        annotations: {summary: "安全事件进入默认分区，请检查分区创建任务"}
+      - alert: AccountMailLate
+        expr: account_notice_oldest_seconds > 300
+        for: 1m
+        annotations: {summary: "安全通知积压超过五分钟"}
+      - alert: AccountReloadFailed
+        expr: increase(account_trust_reload_errors_total[5m]) > 0
+        annotations: {summary: "网关凭据配置重载失败，仍在使用上一版"}
+      - alert: AccountArchiveLate
+        expr: time() - (account_archive_verified_seconds > 0) > 172800
+        for: 1h
+        annotations: {summary: "归档超过两天未校验"}

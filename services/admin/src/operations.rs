@@ -85,6 +85,9 @@ impl Destination {
             client,
         }))
     }
+    pub fn local_controller(&self) -> bool {
+        self.address.ip().is_loopback() && self.token.len() >= 32
+    }
     pub fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         self.client
             .request(
@@ -110,6 +113,10 @@ async fn finish(
         record.state = state.into();
         record.receipt = receipt;
     } else {
+        if state == "unknown" && receipt.is_some() {
+            sqlx::query("UPDATE admin_operations SET receipt=$2 WHERE operation_id=$1 AND state='unknown' AND receipt IS DISTINCT FROM $2")
+                .bind(&record.operation_id).bind(&receipt).execute(&mut *tx).await?;
+        }
         *record=sqlx::query_as("SELECT target,operation_id,fingerprint,state,receipt FROM admin_operations WHERE operation_id=$1").bind(&record.operation_id).fetch_one(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -118,7 +125,7 @@ async fn finish(
 
 pub async fn audit(tx: &mut sqlx::PgConnection, id: &str) -> Result<()> {
     sqlx::query("INSERT INTO admin_audit_events(operation_id,operator,business,action,target,result,ticket)
-     SELECT operation_id,operator,CASE WHEN target LIKE 'admission/%' THEN 'admission' WHEN target LIKE 'iam/%' THEN 'iam' WHEN target LIKE 'assets%' OR target LIKE 'instruments%' THEN 'instrument' ELSE 'account' END,action,target,state,ticket FROM admin_operations WHERE operation_id=$1")
+     SELECT operation_id,operator,CASE WHEN target LIKE 'matchers/%' THEN 'matcher' WHEN target LIKE 'admission/%' THEN 'admission' WHEN target LIKE 'iam/%' THEN 'iam' WHEN target LIKE 'assets%' OR target LIKE 'instruments%' THEN 'instrument' ELSE 'account' END,action,target,state,ticket FROM admin_operations WHERE operation_id=$1")
         .bind(id).execute(tx).await?;
     Ok(())
 }
@@ -146,9 +153,27 @@ pub async fn write(
         }
         return account::read(&app, &actor, &path, page).await;
     }
+    let pair_write = method == Method::POST && path.starts_with("matchers/");
     let is_account = method == Method::POST && account::action(&path).is_some();
     let global = method == Method::POST && path == admission::GLOBAL;
-    let (permission, dest, target, cmd) = if global {
+    let (permission, dest, target, cmd) = if pair_write {
+        actor.require("matcher.write")?;
+        let mut input: Value = serde_json::from_slice(&body).map_err(|_| Error::Invalid)?;
+        let epoch = input["version"]
+            .as_str()
+            .and_then(|v| v.parse::<i64>().ok())
+            .ok_or(Error::Invalid)?;
+        input["version"] = json!(epoch);
+        let cmd: Command = serde_json::from_value(input).map_err(|_| Error::Invalid)?;
+        let target = matcher::target(&path, &cmd)?;
+        if !app
+            .pairs
+            .contains_key(path.split('/').nth(1).ok_or(Error::Invalid)?)
+        {
+            return Err(Error::Unavailable);
+        }
+        ("matcher.write", None, target, cmd)
+    } else if global {
         actor.require("admission.write")?;
         app.policy.as_ref().ok_or(Error::Unavailable)?;
         (
@@ -172,7 +197,7 @@ pub async fn write(
             serde_json::from_slice(&body).map_err(|_| Error::Invalid)?,
         )
     };
-    if !global && dest.is_none() {
+    if !pair_write && !global && dest.is_none() {
         return Err(Error::Unavailable);
     }
     let key = headers
@@ -188,6 +213,7 @@ pub async fn write(
     {
         return Err(Error::Invalid);
     }
+    let path = if pair_write { target.clone() } else { path };
     let hash = fingerprint(
         method.as_str(),
         &path,
@@ -212,7 +238,7 @@ pub async fn write(
         Ok(()) => {}
         Err(Error::Denied) => {
             sqlx::query("INSERT INTO admin_audit_events(operator,business,action,target,result) VALUES($1,$4,$2,$3,'failed')")
-                .bind(&actor.name).bind(permission).bind(&path).bind(if path.starts_with("admission/"){"admission"}else if is_account{"account"}else{"instrument"}).execute(&mut *tx).await?;
+                .bind(&actor.name).bind(permission).bind(&path).bind(if pair_write {"matcher"} else if path.starts_with("admission/"){"admission"}else if is_account{"account"}else{"instrument"}).execute(&mut *tx).await?;
             tx.commit().await?;
             return Err(Error::Denied);
         }
@@ -231,6 +257,12 @@ pub async fn write(
         state: "pending".into(),
         receipt: None,
     };
+    if pair_write {
+        let (state, receipt) =
+            matcher::execute(&app, &record.target, &record.operation_id, true).await;
+        finish(&app.db, &mut record, state, receipt).await?;
+        return Ok(record.reply(false));
+    }
     if global {
         let (state, receipt) = admission::apply(
             app.policy.as_ref().ok_or(Error::Unavailable)?,
@@ -295,6 +327,11 @@ pub async fn read(
 }
 
 async fn reconcile(app: &App, record: &mut Record) -> Result<()> {
+    if record.target.starts_with("matchers/") {
+        let (state, receipt) =
+            matcher::execute(app, &record.target, &record.operation_id, false).await;
+        return finish(&app.db, record, state, receipt).await;
+    }
     if record.target == admission::GLOBAL {
         if let Some(pool) = &app.policy
             && let Some(v) = sqlx::query_scalar::<_, i64>(

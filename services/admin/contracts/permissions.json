@@ -41,7 +41,9 @@
     "admission.read",
     "admission.write",
     "admission.account.read",
-    "admission.account.write"
+    "admission.account.write",
+    "matcher.read",
+    "matcher.write"
   ],
   "roles": {
     "emergency-stopper": [
@@ -179,7 +181,9 @@
       "admission.read",
       "admission.write",
       "admission.account.read",
-      "admission.account.write"
+      "admission.account.write",
+      "matcher.read",
+      "matcher.write"
     ]
   }
 }

@@ -1,5 +1,5 @@
 // 由 scripts/gen-features.mjs 从 services/admin/contracts/features.json 生成，不要手改（npm run check 会比对）。
-export const FEATURE_IDS = ['base', 'trade.stop', 'trade.resume', 'settlement', 'mark', 'mark.override', 'account.restrict', 'position.close', 'tier.pin', 'instrument.manage', 'instrument.endpoints', 'user.freeze', 'funds.adjust', 'funds.release', 'funds.close', 'risk.view', 'reconcile.view', 'sysacct', 'pending.cancel', 'audit', 'iam', 'later.read', 'admission', 'admission.account'] as const
+export const FEATURE_IDS = ['base', 'trade.stop', 'trade.resume', 'settlement', 'mark', 'mark.override', 'account.restrict', 'position.close', 'tier.pin', 'instrument.manage', 'instrument.endpoints', 'user.freeze', 'funds.adjust', 'funds.release', 'funds.close', 'risk.view', 'reconcile.view', 'sysacct', 'pending.cancel', 'audit', 'iam', 'later.read', 'admission', 'admission.account', 'matcher'] as const
 
 export type FeatureId = (typeof FEATURE_IDS)[number]
 
@@ -41,6 +41,7 @@ export const FEATURES: Readonly<Record<FeatureId, FeatureDef>> = {
   'later.read': { group: 'reserved', read: ['ledger.read'], write: [], readOnly: true, writeOnly: false, noGrant: true, compiledOnly: false },
   'admission': { group: 'trade-control', read: ['admission.read'], write: ['admission.write'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: false },
   'admission.account': { group: 'trade-control', read: ['admission.account.read'], write: ['admission.account.write'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: false },
+  'matcher': { group: 'trade-control', read: ['matcher.read'], write: ['matcher.write'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: false },
 }
 
 // 编译角色的声明表：功能项 → 档位（缺省＝none）。
@@ -59,7 +60,7 @@ export const ROLE_FEATURES: Readonly<Record<string, Readonly<Partial<Record<Feat
   'resumer': { 'base': 'read', 'trade.resume': 'write', 'pending.cancel': 'write' },
   'risk-reader': { 'base': 'read', 'risk.view': 'read' },
   'settler': { 'base': 'read', 'settlement': 'write', 'pending.cancel': 'write' },
-  'super-admin': { 'base': 'read', 'trade.stop': 'write', 'trade.resume': 'write', 'settlement': 'write', 'mark': 'write', 'mark.override': 'write', 'account.restrict': 'write', 'position.close': 'write', 'tier.pin': 'write', 'instrument.manage': 'write', 'instrument.endpoints': 'write', 'user.freeze': 'write', 'funds.adjust': 'write', 'funds.release': 'write', 'funds.close': 'write', 'risk.view': 'read', 'reconcile.view': 'read', 'sysacct': 'write', 'pending.cancel': 'write', 'audit': 'read', 'iam': 'write', 'admission': 'write', 'admission.account': 'write' },
+  'super-admin': { 'base': 'read', 'trade.stop': 'write', 'trade.resume': 'write', 'settlement': 'write', 'mark': 'write', 'mark.override': 'write', 'account.restrict': 'write', 'position.close': 'write', 'tier.pin': 'write', 'instrument.manage': 'write', 'instrument.endpoints': 'write', 'user.freeze': 'write', 'funds.adjust': 'write', 'funds.release': 'write', 'funds.close': 'write', 'risk.view': 'read', 'reconcile.view': 'read', 'sysacct': 'write', 'pending.cancel': 'write', 'audit': 'read', 'iam': 'write', 'admission': 'write', 'admission.account': 'write', 'matcher': 'write' },
   'system-account-operator': { 'base': 'read', 'sysacct': 'write' },
   'tier-pinner': { 'base': 'read', 'tier.pin': 'write', 'pending.cancel': 'write', 'risk.view': 'read' },
 }

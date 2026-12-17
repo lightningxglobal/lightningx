@@ -84,6 +84,7 @@ export const en: Messages = {
   },
   pages: {
     overview: 'Overview',
+    matchers: 'Matcher handoff & upgrades',
     admission: 'Gateway admission',
     tradingControl: 'Trading control',
     instruments: 'Instruments',
@@ -1007,6 +1008,7 @@ export const en: Messages = {
     features: {
       base: 'Overview (base)',
       admission: 'Gateway admission',
+      matcher: 'Matcher handoff & upgrades',
       admission_account: 'User and key allowlists',
       trade_stop: 'Halt trading',
       trade_resume: 'Resume trading',

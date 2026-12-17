@@ -340,6 +340,20 @@
       "writeOnly": false,
       "noGrant": false,
       "compiledOnly": false
+    },
+    {
+      "id": "matcher",
+      "group": "trade-control",
+      "read": [
+        "matcher.read"
+      ],
+      "write": [
+        "matcher.write"
+      ],
+      "readOnly": false,
+      "writeOnly": false,
+      "noGrant": false,
+      "compiledOnly": false
     }
   ],
   "roles": {
@@ -440,7 +454,8 @@
       "audit": "read",
       "iam": "write",
       "admission": "write",
-      "admission.account": "write"
+      "admission.account": "write",
+      "matcher": "write"
     },
     "iam-reader": {
       "base": "read",

@@ -82,6 +82,7 @@ export const zhCN = {
   },
   pages: {
     overview: '总览',
+    matchers: '撮合主备与升级',
     admission: '网关准入',
     tradingControl: '交易控制',
     instruments: '合约目录',
@@ -1005,6 +1006,7 @@ export const zhCN = {
     features: {
       base: '总览（基础）',
       admission: '网关准入',
+      matcher: '撮合主备与升级',
       admission_account: '用户及密钥白名单',
       trade_stop: '暂停交易',
       trade_resume: '恢复交易',

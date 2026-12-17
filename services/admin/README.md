@@ -78,3 +78,9 @@ ADMIN_INSTANCES 指向仅管理进程可读的 JSON 文件。以下为配置示�
 管理员进入 `/liquidations`，需 `risk.read` 权限。浏览器调用 `GET /api/pri/v1/admin/reports/{adl,insurance,orders,fills,pnl}`，参数 `from`、`to` 为带时区的起止时间，左闭右开。`symbol` 可选，订单、成交、每日已实现盈亏必须指定 `account`。每次读取前记录审计。超过 200 行显示截断提示，可缩短时间范围。
 
 ADL 区分两个分片的落账时间和账本回执，单边完成显示 pending。查询只反映已落库投影，queried_at 是查询时间，watermark 为空表示无法确认写入进度。按 UTC 日汇总的成交盈亏和手续费分列，未计入资金费和未实现盈亏。没有在线风险排名和组合保证金数据。
+
+### 撮合切换与升级
+
+在本机撮合控制器设置 `MATCHER_CONSOLE_TOKEN`，至少 32 个字符，独立生成。启用后旧的控制器接口及运维 CLI 也需要这个令牌。未设置时不开放 /console 接口。Admin 配置 `ADMIN_MATCHERS='{"btc":"MATCHER_BTC"}'`、`MATCHER_BTC_ADDR=127.0.0.1:9061`，并向其注入相同的 `MATCHER_BTC_TOKEN`。地址必须指向本机控制器。升级包由运维预先登记，浏览器只选版本。
+
+部署已有管理库时应用 `migrations/005_matcher.sql`。matcher.read 可查看每五秒采集的状态，matcher.write 还可选择目标槽位、核对当前 epoch 并提交原因和动态码。操作覆盖该控制器管理的所有合约。等待结果时按原操作编号查询。结果未知时核查切换点、在途委托核对结果和两台进程状态，不要换编号重试。

@@ -164,6 +164,8 @@ def main():
         def call(route, body=None):
             request = Request(url + route, data=None if body is None else json.dumps(body).encode(),
                               headers={"Content-Type": "application/json"})
+            if token := os.environ.get("MATCHER_CONSOLE_TOKEN"):
+                request.add_unredirected_header("Authorization", "Bearer " + token)
             try:
                 with opener.open(request, timeout=cfg.get("operation_timeout_seconds", 60) + 30) as response:
                     return json.load(response)

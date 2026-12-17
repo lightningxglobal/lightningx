@@ -52,6 +52,7 @@ try {
   sql(readFileSync('../services/admin/migrations/002_operations.sql'))
   sql(readFileSync('../services/admin/migrations/003_iam.sql'))
   sql(readFileSync('../services/admin/migrations/004_admission.sql'))
+  sql(readFileSync('../services/admin/migrations/005_matcher.sql'))
   sql('CREATE DATABASE catalog')
   const catalogSql = input => execFileSync('docker', ['exec', '-i', db, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', 'catalog', '-At'], { input, encoding: 'utf8' }).trim()
   const dbPort = docker('port', db, '5432/tcp').split(':').pop()

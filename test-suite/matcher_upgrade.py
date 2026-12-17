@@ -337,12 +337,15 @@ def drill(args, root, cleanup):
     if args.phase_timing:
         admin_cmd[1] = Path(__file__).with_name('matcher_phase_timing.py').resolve()
         env['MATCHER_TEST_PHASE_TIMING'] = '1'
-    admin = start('admin', admin_cmd)
+    token = secrets.token_hex(32) if args.admin_console else None
+    admin = start('admin', admin_cmd, dict(MATCHER_CONSOLE_TOKEN=token) if token else {})
 
     def api(route, body=None):
         payload = None if body is None else json.dumps(body).encode()
         req = Request(f'http://127.0.0.1:{admin_port}/{route}', data=payload,
                       headers={'Content-Type':'application/json'})
+        if token:
+            req.add_unredirected_header('Authorization', 'Bearer '+token)
         try:
             with urlopen(req, timeout=90) as reply:
                 return json.load(reply)
@@ -361,6 +364,10 @@ def drill(args, root, cleanup):
     status = wait(booted, 'control plane')
     assert all(not status[s]['primary'] for s in initial)
     assert api('bootstrap', dict(id='init', slot='a', epoch=0))['phase'] == 'done'
+    change_ids = {}
+    if args.admin_console:
+        from matcher_console_drill import setup
+        submit_admin = setup(args.admin_console, env, container, start, wait, free_ports(1)[0], admin_port, token)
     if args.load:
         rate, count = args.load.split(',')
         wait(lambda: api('status')['BTC_USDT']['a']['accepting'], 'primary accepting')
@@ -453,6 +460,10 @@ def drill(args, root, cleanup):
         started = time.monotonic()
         transitions = []
         def submit_change():
+            if args.admin_console:
+                if body['id'] not in change_ids:
+                    change_ids[body['id']] = submit_admin(route, body)
+                return api('operations/'+change_ids[body['id']])
             if not args.operator_cli:
                 return api(route, body)
             cli = Path(__file__).resolve().parents[1]/'scripts/matcher-ops'
@@ -550,6 +561,7 @@ def drill(args, root, cleanup):
     wait(lambda: all(status()[slot]['seq'] == final for slot in ('a','b')), 'both workers caught up')
     wait(lambda: status()['b']['durable'] == final, 'new primary WAL reached final input')
     for change_id in ('promote-b','demote-b','upgrade-both'):
+        change_id = change_ids.get(change_id, change_id)
         def reconciled():
             result = api('operations/'+change_id+'/reconciliation')
             assert result['status'] != 'invalid_evidence', result
@@ -595,8 +607,11 @@ def main():
     parser.add_argument('--continuous-observer', action='store_true', help='read reports throughout the handoff')
     parser.add_argument('--cancel-blocked-drain', action='store_true',
                         help='withhold the trade subscription and cancel a held handoff; then resume the original primary')
+    parser.add_argument('--admin-console', type=lambda s: Path(s).resolve(strict=True), help='exercise the Rust admin API and verified receipts')
     parser.add_argument('--operator-cli', action='store_true', help='perform both switches and the rolling upgrade with matcher-ops, including idempotent verification')
     args = parser.parse_args()
+    if args.admin_console and (args.operator_cli or args.restart_admin or args.phase_timing or not args.continuous_observer):
+        parser.error('console drill needs --continuous-observer and a single controller')
     if args.operator_cli and (args.restart_admin or args.phase_timing):
         parser.error('--operator-cli runs separately from controller restart and phase timing')
     if args.phase_timing and (not args.continuous_observer or args.restart_admin or args.cancel_blocked_drain):

@@ -6,6 +6,7 @@ mod catalog;
 mod credentials;
 mod iam;
 mod intents;
+mod matcher;
 mod monitor;
 mod oms;
 mod operations;
@@ -27,6 +28,7 @@ use sqlx::PgPool;
 use std::{env, sync::Arc};
 
 struct Backend {
+    pairs: std::collections::BTreeMap<String, matcher::Pair>,
     monitor: monitor::Cache,
     trusted_proxy: Option<std::net::IpAddr>,
     catalog_grpc: Option<std::net::SocketAddr>,
@@ -100,6 +102,7 @@ fn router(app: App) -> Router {
         .route("/whoami", get(auth::whoami))
         .route("/reports/:name", get(reports::read))
         .route("/state", get(state))
+        .route("/matchers", get(matcher::list))
         .route("/subsystems", get(monitor::list))
         .route(
             "/instruments",
@@ -148,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
         "invalid admin origin"
     );
     let app = Arc::new(Backend {
+        pairs: matcher::configure()?,
         monitor: monitor::Cache::start().await?,
         expected: serde_json::from_str(
             &env::var("ADMISSION_INSTANCES").unwrap_or_else(|_| "{}".into()),
@@ -172,7 +176,11 @@ async fn main() -> anyhow::Result<()> {
         origin,
         hashing: Arc::new(tokio::sync::Semaphore::new(4)),
     });
-    if app.policy.is_some() || app.catalog.is_some() || app.account.is_some() {
+    if !app.pairs.is_empty()
+        || app.policy.is_some()
+        || app.catalog.is_some()
+        || app.account.is_some()
+    {
         tokio::spawn(operations::recover(app.clone()));
     }
     axum::serve(

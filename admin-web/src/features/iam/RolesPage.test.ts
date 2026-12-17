@@ -51,7 +51,7 @@ describe('角色页', () => {
   it('矩阵：23 行（iam、mark.override、position.close、tier.pin、later.read 只能「不可看」），每格三态；可写自动包含可看；保存走危险操作骨架并出现在列表', async () => {
     const { wrapper: w } = await open()
     await q(w, 'role-create').trigger('click')
-    expect(w.findAll('[data-testid^="matrix-row-"]')).toHaveLength(23)
+    expect(w.findAll('[data-testid^="matrix-row-"]')).toHaveLength(24)
     for (const id of ['iam', 'mark.override', 'position.close', 'tier.pin', 'later.read']) {
       expect(w.get(`[data-testid="tier-${id}-read"]`).attributes('disabled'), id).toBeDefined()
       expect(w.get(`[data-testid="tier-${id}-write"]`).attributes('disabled'), id).toBeDefined()

@@ -658,7 +658,12 @@ def process_birth(pid, include_zombie=False):
 
 
 def serve(pair, port):
+    import hmac
+    import matcher_console
     from matcher_reconciliation import report
+    token = os.environ.pop("MATCHER_CONSOLE_TOKEN", None)
+    require(token is None or (len(token) >= 32 and token.isascii() and not any(c.isspace() for c in token)),
+            "invalid console credential")
     for path in pair.root.glob("op-*.json"):
         state = load(path)
         if state["old"] and (state["phase"] in ("done", "replace_old")
@@ -667,6 +672,13 @@ def serve(pair, port):
 
     class Handler(BaseHTTPRequestHandler):
         def answer(self, action):
+            if token is not None and not hmac.compare_digest(
+                    self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()):
+                self.send_error(401)
+                return
+            if self.path.startswith("/console/") and token is None:
+                self.send_error(404)
+                return
             try:
                 response, status = action(), 200
                 if response is None:
@@ -682,6 +694,8 @@ def serve(pair, port):
 
         def do_GET(self):
             def get():
+                if self.path.startswith("/console/"):
+                    return matcher_console.handle(pair, self.path)
                 if self.path == "/pair":
                     return pair_settings(pair.cfg)
                 if self.path == "/status":
@@ -703,10 +717,12 @@ def serve(pair, port):
 
         def do_POST(self):
             def post():
-                require(self.path in ("/bootstrap", "/role", "/upgrade", "/cancel", "/takeover"), "unknown endpoint")
+                require(self.path in ("/console/role", "/console/upgrade", "/bootstrap", "/role", "/upgrade", "/cancel", "/takeover"), "unknown endpoint")
                 size = int(self.headers.get("Content-Length", "0"))
                 require(0 < size <= 4096, "invalid request size")
                 body = json.loads(self.rfile.read(size))
+                if self.path.startswith("/console/"):
+                    return matcher_console.handle(pair, self.path, body)
                 if self.path == "/cancel":
                     return pair.cancel(body["id"])
                 if self.path == "/takeover":

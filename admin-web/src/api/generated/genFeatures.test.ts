@@ -3,10 +3,10 @@ import { FEATURES, FEATURE_IDS, ROLE_FEATURES } from './features.ts'
 import { ROLES, ROLE_NAMES } from './perms.ts'
 
 describe('生成的功能目录', () => {
-  it('24 项、顺序与后端目录一致', () => {
+  it('25 项、顺序与后端目录一致', () => {
     expect([...FEATURE_IDS]).toEqual([
       'base', 'trade.stop', 'trade.resume', 'settlement', 'mark', 'mark.override', 'account.restrict', 'position.close', 'tier.pin', 'instrument.manage', 'instrument.endpoints', 'user.freeze', 'funds.adjust',
-      'funds.release', 'funds.close', 'risk.view', 'reconcile.view', 'sysacct', 'pending.cancel', 'audit', 'iam', 'later.read', 'admission', 'admission.account',
+      'funds.release', 'funds.close', 'risk.view', 'reconcile.view', 'sysacct', 'pending.cancel', 'audit', 'iam', 'later.read', 'admission', 'admission.account', 'matcher',
     ])
     expect(Object.keys(FEATURES)).toEqual([...FEATURE_IDS])
   })

@@ -35,9 +35,9 @@ async fn baseline_reads_cash_positions_mode_and_checkpoints() {
     }
     for (id, remainder_id, remainder_qty) in [(910_001i64, 99i64, 4i64), (910_002, 0, 0)] {
         sqlx::query("INSERT INTO positions (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage, used_margin_atoms,
-                                            cost_atoms, maintenance_atoms, bankruptcy_price_ticks, remainder_order_id, remainder_qty_lots)
-                     VALUES ($1, instrument_id_of('BTC_USDT'), 'short', 5, 50000, 10, 100, 2500, 30, 55000, $2, $3)")
-            .bind(id).bind(remainder_id).bind(remainder_qty).execute(&pg).await.unwrap();
+                                            cost_atoms, maintenance_atoms, bankruptcy_price_ticks, remainder_order_id, remainder_qty_lots, margin_mode)
+                     VALUES ($1, instrument_id_of('BTC_USDT'), 'short', 5, 50000, 10, 100, 2500, 30, 55000, $2, $3, $4)")
+            .bind(id).bind(remainder_id).bind(remainder_qty).bind(if id == 910_002 { 2i16 } else { 1i16 }).execute(&pg).await.unwrap();
     }
     sqlx::query("INSERT INTO isolated_margin_markets (user_id, instrument_id) VALUES (910002, instrument_id_of('BTC_USDT'))").execute(&pg).await.unwrap();
     // Publisher 7 has writer lanes 0 and 2 (id | lane << 16); the slower lane decides.

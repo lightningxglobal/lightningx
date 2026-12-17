@@ -285,3 +285,99 @@ async fn hydrated_engine_snapshots_still_reach_pg() {
     }
     println!("DONE hydrated_engine_snapshots_still_reach_pg");
 }
+
+#[tokio::test]
+async fn dual_margin_replay_hydrate_and_close_one_leg() {
+    use lightning_model::MarginKind::{Cross, Isolated};
+    use lightning_oms::risk::risk_persist::margin_state_frames_for;
+    use lightning_transport::wire::persist_event::{PersistFrame, PositionDeletePayload};
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let uid = make_user(&pg).await;
+    let instrument = lightning_transport::wire::instruments::ensure(&SYM);
+    let cross = (uid, instrument, Cross);
+    let iso = (uid, instrument, Isolated);
+    let a = RiskEngine::new();
+    a.initialize_account(uid, 200_000_000_000);
+    let mut batch = PgWriteBatch::new();
+    let mut seq = 0;
+    let publisher = PUBLISHER + 1;
+    let mut replay = Vec::new();
+    for (key, side, qty) in [(cross, Side::Sell, 100_000), (iso, Side::Buy, 50_000)] {
+        a.on_fill_for(key, side, 5_000_000, qty, qty * 500_000, 0, 1_000_000, 10, 50, 0);
+        for mut f in margin_state_frames_for(&a, key).into_iter().take(2) {
+            seq += 1;
+            f.publisher_id = publisher;
+            f.seq = seq;
+            assert!(batch.push(&f));
+            replay.push(f);
+        }
+    }
+    batch.flush(&pg).await.unwrap();
+    let b = RiskEngine::new();
+    hydrate_from_pg(&b, &pg).await.unwrap();
+    for key in [cross, iso] {
+        let old = a.positions.get(&key).unwrap();
+        let new = b.positions.get(&key).unwrap();
+        assert_eq!((old.side, old.qty_lots, old.cost_atoms, old.initial_margin),
+                   (new.side, new.qty_lots, new.cost_atoms, new.initial_margin));
+    }
+    let view = b.account_view(uid).unwrap();
+    assert_eq!((view.equity, view.used_margin, view.available),
+               (200_000_000_000, 75_000_000_000, 125_000_000_000));
+    let before = b.symbol_open_interest_lots(instrument);
+    b.on_fill_for(iso, Side::Sell, 5_000_000, 50_000, 0, 0, 1_000_000, 10, 50, 0);
+    for mut f in margin_state_frames_for(&b, iso).into_iter().take(2) {
+        seq += 1;
+        f.publisher_id = publisher;
+        f.seq = seq;
+        assert!(batch.push(&f));
+    }
+    for f in replay.iter().rev() { assert!(!batch.push(f)); }
+    batch.flush(&pg).await.unwrap();
+    let mut invalid = PersistFrame::position_delete(PositionDeletePayload {
+        user_id: uid, instrument_id: instrument, trading_account_no: 0, margin_mode: 0,
+    });
+    invalid.publisher_id = publisher;
+    invalid.seq = seq + 1;
+    assert!(batch.push(&invalid));
+    assert!(batch.flush(&pg).await.is_err());
+    let saved: i64 = sqlx::query_scalar("SELECT max(last_seq) FROM persist_checkpoints WHERE publisher_id=$1")
+        .bind(i32::from(publisher)).fetch_one(&pg).await.unwrap();
+    assert_eq!(saved, seq as i64);
+    let c = RiskEngine::new();
+    hydrate_from_pg(&c, &pg).await.unwrap();
+    assert!(!c.positions.contains_key(&iso));
+    assert_eq!(c.positions.get(&cross).unwrap().qty_lots, 100_000);
+    assert_eq!(before - c.symbol_open_interest_lots(instrument), 50_000);
+    assert_eq!(c.account_view(uid).unwrap().used_margin, 50_000_000_000);
+    sqlx::query("DELETE FROM persist_checkpoints WHERE publisher_id=$1").bind(i32::from(publisher)).execute(&pg).await.unwrap();
+    cleanup(&pg, &[uid]).await;
+}
+
+#[tokio::test]
+async fn migrate_existing_position_modes() {
+    let Some(pg) = try_pg().await else {
+        eprintln!("skip: no PG");
+        return;
+    };
+    let mut tx = pg.begin().await.unwrap();
+    let schema = format!("margin_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(&format!("CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema},public;
+        CREATE TABLE positions (LIKE public.positions INCLUDING DEFAULTS);
+        ALTER TABLE positions DROP COLUMN margin_mode, ADD PRIMARY KEY (user_id, instrument_id);
+        CREATE TABLE isolated_margin_markets (user_id bigint, instrument_id integer);
+        INSERT INTO isolated_margin_markets VALUES (2,42), (1,43);
+        INSERT INTO positions(user_id,instrument_id,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
+            VALUES (1,42,'long',1,100,10,10,100),(2,42,'short',2,100,10,20,200);
+        CREATE VIEW positions_readable AS SELECT p.*, s.symbol FROM positions p JOIN public.symbols s USING (instrument_id);"))
+        .execute(&mut *tx).await.unwrap();
+    sqlx::raw_sql(include_str!("../../../migrations/088_position_margin_mode.sql"))
+        .execute(&mut *tx).await.unwrap();
+    let rows: Vec<(i16,i64)> = sqlx::query_as("SELECT margin_mode,cost_atoms FROM positions ORDER BY user_id")
+        .fetch_all(&mut *tx).await.unwrap();
+    assert_eq!(rows, [(1,100),(2,200)]);
+    tx.rollback().await.unwrap();
+}

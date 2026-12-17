@@ -81,6 +81,7 @@ fn account_frame(seq: u64, user_id: i64) -> PersistFrame {
 
 fn position_frame(seq: u64, user_id: i64) -> PersistFrame {
     let mut f = PersistFrame::position_upsert(PositionUpsertPayload {
+        margin_mode: 1,
         user_id,
         instrument_id: lightning_transport::wire::instruments::ensure(&pack_str(POS_SYMBOL)),
         side: 0,

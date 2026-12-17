@@ -33,8 +33,17 @@ pub fn margin_state_frames(
     user_id: i64,
     symbol: &[u8; 16],
 ) -> Vec<PersistFrame> {
+    let key = engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(symbol));
+    margin_state_frames_for(engine, key)
+}
+
+pub fn margin_state_frames_for(
+    engine: &RiskEngine,
+    key: lightning_domain::risk::PositionKey,
+) -> Vec<PersistFrame> {
+    let user_id = key.0;
     let mut frames = Vec::with_capacity(3);
-    frames.push(position_frame(engine, user_id, symbol));
+    frames.push(position_frame(engine, key));
     frames.extend(risk_account_frame(engine, user_id));
 
     frames.push(PersistFrame::insurance_fund_set(InsuranceFundSetPayload {
@@ -44,12 +53,12 @@ pub fn margin_state_frames(
     frames
 }
 
-fn position_frame(engine: &RiskEngine, user_id: i64, symbol: &[u8; 16]) -> PersistFrame {
-    let instrument_id = lightning_transport::wire::instruments::id_of(symbol);
-
-    match engine.positions.get(&engine.legacy_key(user_id, instrument_id)) {
+fn position_frame(engine: &RiskEngine, key: lightning_domain::risk::PositionKey) -> PersistFrame {
+    let (user_id, instrument_id, mode) = key;
+    match engine.positions.get(&key) {
         Some(pos) => {
             PersistFrame::position_upsert(PositionUpsertPayload {
+                margin_mode: mode as u8,
                 user_id,
                 instrument_id,
                 side: pos.side.to_u8(),
@@ -69,6 +78,7 @@ fn position_frame(engine: &RiskEngine, user_id: i64, symbol: &[u8; 16]) -> Persi
             // Flat after a full close (or the event never opened anything):
             // an idempotent DELETE — removing an absent row is a no-op.
             PersistFrame::position_delete(PositionDeletePayload {
+                margin_mode: mode as u8,
                 user_id,
                 instrument_id,
                 trading_account_no: 0,
@@ -91,7 +101,7 @@ pub(crate) async fn refresh_liquidator(
         {
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(sym) = symbol {
-                if queue.push(position_frame(engine, user_id, sym).for_liquidator()).is_ok() {
+                if queue.push(position_frame(engine, engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(sym))).for_liquidator()).is_ok() {
                     symbol = None;
                 }
             }
@@ -367,7 +377,7 @@ async fn hydrate_on(
 
     // ── Positions (+ the indexes on_fill normally maintains) ───────────
     let rows = sqlx::query(
-        "SELECT user_id, symbol, side, qty_lots, entry_price_ticks, leverage,
+        "SELECT user_id, symbol, margin_mode, side, qty_lots, entry_price_ticks, leverage,
                 used_margin_atoms, cost_atoms, remainder_order_id, remainder_qty_lots
            FROM positions_readable",
     )
@@ -415,7 +425,9 @@ async fn hydrate_on(
             calc::calc_liquidation_price_ticks(entry, leverage, rules.maintenance_rate_bps, side);
         let bkrpt = calc::calc_bankruptcy_price_ticks(entry, leverage, side);
 
-        let key = engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(&symbol));
+        let mode = lightning_model::MarginKind::from_code(u8::try_from(row.get::<i16, _>("margin_mode"))?)
+            .ok_or_else(|| anyhow::anyhow!("invalid position margin mode"))?;
+        let key = (user_id, lightning_transport::wire::instruments::id_of(&symbol), mode);
         engine.positions.insert(
             key,
             PositionRiskState {

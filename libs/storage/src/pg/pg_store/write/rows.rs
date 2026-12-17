@@ -179,6 +179,7 @@ pub(crate) enum PositionOp {
     Upsert {
         user_id: i64,
         instrument_id: i32,
+        margin_mode: u8,
         side: &'static str,
         qty_lots: i64,
         entry_price_ticks: i64,
@@ -193,17 +194,18 @@ pub(crate) enum PositionOp {
     Delete {
         user_id: i64,
         instrument_id: i32,
+        margin_mode: u8,
     },
 }
 
 impl PositionOp {
-    pub(crate) fn key(&self) -> (i64, i32) {
-        match self {
-            PositionOp::Upsert {
-                user_id, instrument_id, ..
-            }
-            | PositionOp::Delete { user_id, instrument_id } => (*user_id, *instrument_id),
-        }
+    pub(crate) fn key(&self) -> anyhow::Result<(i64, i32, u8)> {
+        let (uid, instrument, code) = match *self {
+            Self::Upsert { user_id, instrument_id, margin_mode, .. }
+            | Self::Delete { user_id, instrument_id, margin_mode } => (user_id, instrument_id, margin_mode),
+        };
+        anyhow::ensure!(lightning_model::MarginKind::from_code(code).is_some(), "invalid position margin mode {code}");
+        Ok((uid, instrument, code))
     }
 }
 

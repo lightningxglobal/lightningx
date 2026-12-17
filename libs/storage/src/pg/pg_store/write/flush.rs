@@ -543,13 +543,14 @@ pub(crate) async fn flush_positions(
     ops: &[PositionOp],
 ) -> anyhow::Result<usize> {
     use std::collections::HashMap;
-    let mut keep: HashMap<(i64, i32), usize> = HashMap::with_capacity(ops.len());
+    let mut keep: HashMap<_, usize> = HashMap::with_capacity(ops.len());
     for (i, op) in ops.iter().enumerate() {
-        keep.insert(op.key(), i);
+        keep.insert(op.key()?, i);
     }
     let mut keep_idx: Vec<usize> = keep.into_values().collect();
     keep_idx.sort_unstable();
 
+    let mut up_mode = Vec::new();
     let mut up_user = Vec::new();
     let mut up_instrument: Vec<i32> = Vec::new();
     let mut up_side: Vec<String> = Vec::new();
@@ -562,6 +563,7 @@ pub(crate) async fn flush_positions(
     let mut up_bankrupt = Vec::new();
     let mut up_rem_id = Vec::new();
     let mut up_rem_qty = Vec::new();
+    let mut del_mode = Vec::new();
     let mut del_user = Vec::new();
     let mut del_instrument: Vec<i32> = Vec::new();
     for i in keep_idx {
@@ -569,6 +571,7 @@ pub(crate) async fn flush_positions(
             PositionOp::Upsert {
                 user_id,
                 instrument_id,
+                margin_mode,
                 side,
                 qty_lots,
                 entry_price_ticks,
@@ -580,6 +583,7 @@ pub(crate) async fn flush_positions(
                 remainder_order_id,
                 remainder_qty_lots,
             } => {
+                up_mode.push(i16::from(*margin_mode));
                 up_user.push(*user_id);
                 up_instrument.push(*instrument_id);
                 up_side.push((*side).to_string());
@@ -593,7 +597,8 @@ pub(crate) async fn flush_positions(
                 up_rem_id.push(*remainder_order_id);
                 up_rem_qty.push(*remainder_qty_lots);
             }
-            PositionOp::Delete { user_id, instrument_id } => {
+            PositionOp::Delete { user_id, instrument_id, margin_mode } => {
+                del_mode.push(i16::from(*margin_mode));
                 del_user.push(*user_id);
                 del_instrument.push(*instrument_id);
             }
@@ -607,15 +612,15 @@ pub(crate) async fn flush_positions(
             INSERT INTO positions
                 (user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage,
                  used_margin_atoms, cost_atoms, maintenance_atoms, bankruptcy_price_ticks,
-                 remainder_order_id, remainder_qty_lots, updated_at)
+                 remainder_order_id, remainder_qty_lots, margin_mode, updated_at)
             SELECT *, NOW() FROM UNNEST(
                 $1::bigint[], $2::int[], $3::text[], $4::bigint[],
                 $5::bigint[], $6::smallint[], $7::bigint[], $8::bigint[],
-                $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[]
+                $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::smallint[]
             ) AS t(user_id, instrument_id, side, qty_lots, entry_price_ticks, leverage,
                    used_margin_atoms, cost_atoms, maintenance_atoms, bankruptcy_price_ticks,
-                   remainder_order_id, remainder_qty_lots)
-            ON CONFLICT (user_id, instrument_id) DO UPDATE SET
+                   remainder_order_id, remainder_qty_lots, margin_mode)
+            ON CONFLICT (user_id, instrument_id, margin_mode) DO UPDATE SET
                 side = EXCLUDED.side,
                 qty_lots = EXCLUDED.qty_lots,
                 entry_price_ticks = EXCLUDED.entry_price_ticks,
@@ -641,6 +646,7 @@ pub(crate) async fn flush_positions(
         .bind(&up_bankrupt)
         .bind(&up_rem_id)
         .bind(&up_rem_qty)
+        .bind(&up_mode)
         .execute(&mut *conn)
         .await?;
         total += res.rows_affected() as usize;
@@ -651,12 +657,13 @@ pub(crate) async fn flush_positions(
         let res = sqlx::query(
             r#"
             DELETE FROM positions p
-            USING UNNEST($1::bigint[], $2::int[]) AS d(user_id, instrument_id)
-            WHERE p.user_id = d.user_id AND p.instrument_id = d.instrument_id
+            USING UNNEST($1::bigint[], $2::int[], $3::smallint[]) AS d(user_id, instrument_id, margin_mode)
+            WHERE p.user_id = d.user_id AND p.instrument_id = d.instrument_id AND p.margin_mode = d.margin_mode
             "#,
         )
         .bind(&del_user)
         .bind(&del_instrument)
+        .bind(&del_mode)
         .execute(&mut *conn)
         .await?;
         total += res.rows_affected() as usize;

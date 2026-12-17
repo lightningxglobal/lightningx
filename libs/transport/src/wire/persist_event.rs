@@ -257,7 +257,7 @@ pub struct MatchingEventPayload {
 
 /// Absolute swap-position state. Money in ATOMS (schema-022 convention),
 /// prices in ticks, quantities in lots. The instrument is its 2-byte id,
-/// not the symbol text. 78 bytes. Wire change: OMS, pg-writer and the
+/// not the symbol text. 79 bytes. Wire change: OMS, pg-writer and the
 /// liquidator upgrade and roll back together.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -280,10 +280,11 @@ pub struct PositionUpsertPayload {
     /// Unfilled part of the last forced IOC (0/0 = none).
     pub remainder_order_id: u64,
     pub remainder_qty_lots: i64,
+    pub margin_mode: u8,
 }
 
-/// Position fully closed → DELETE (user_id, instrument). Writers ignore
-/// `trading_account_no` for now. 12 bytes.
+/// Position fully closed → DELETE (user_id, instrument, margin_mode). Writers ignore
+/// `trading_account_no` for now. 13 bytes.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct PositionDeletePayload {
@@ -291,6 +292,7 @@ pub struct PositionDeletePayload {
     /// `symbols.instrument_id` (see `wire::instruments`).
     pub instrument_id: u16,
     pub trading_account_no: u16,
+    pub margin_mode: u8,
 }
 
 /// Absolute margin-account state. equity may be NEGATIVE (transient
@@ -390,8 +392,8 @@ const _: () = {
     assert!(size_of::<MatchingEventPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionUpsertPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<PositionDeletePayload>() <= MAX_PAYLOAD);
-    assert!(size_of::<PositionUpsertPayload>() == 78);
-    assert!(size_of::<PositionDeletePayload>() == 12);
+    assert!(size_of::<PositionUpsertPayload>() == 79);
+    assert!(size_of::<PositionDeletePayload>() == 13);
     assert!(size_of::<RiskAccountSetPayload>() <= MAX_PAYLOAD);
     assert!(size_of::<RiskAccountSetPayload>() == 56);
     assert!(size_of::<TransferAppliedPayload>() == 88);
@@ -836,6 +838,7 @@ mod tests {
     #[test]
     fn position_upsert_roundtrips_the_liquidator_inputs() {
         let pos = PositionUpsertPayload {
+            margin_mode: 2,
             user_id: 5,
             instrument_id: 1,
             side: 0,
@@ -852,6 +855,7 @@ mod tests {
         };
         let back = PersistFrame::from_bytes(PersistFrame::position_upsert(pos).as_bytes()).unwrap();
         let p = back.as_position_upsert().unwrap();
+        assert_eq!(p.margin_mode, 2);
         let got = (p.maintenance_atoms, p.bankruptcy_price_ticks, p.remainder_order_id, p.remainder_qty_lots);
         assert_eq!(got, (7, 91, 123_456, 2));
     }
@@ -861,6 +865,7 @@ mod tests {
     #[test]
     fn swap_margin_frames_roundtrip() {
         let pos = PositionUpsertPayload {
+            margin_mode: 1,
             user_id: 42,
             instrument_id: 1,
             side: 1, // short
@@ -903,6 +908,7 @@ mod tests {
         assert!(PersistFrame::from_bytes(&bytes[..bytes.len() - 1]).is_none());
 
         let del = PositionDeletePayload {
+            margin_mode: 1,
             user_id: 42,
             instrument_id: 2,
             trading_account_no: 0,
@@ -997,8 +1003,8 @@ mod tests {
     fn position_payload_layout() {
         use std::mem::{offset_of, size_of};
         assert_eq!(FRAME_SIZE, 152);
-        assert_eq!(size_of::<PositionUpsertPayload>(), 78);
-        assert_eq!(size_of::<PositionDeletePayload>(), 12);
+        assert_eq!(size_of::<PositionUpsertPayload>(), 79);
+        assert_eq!(size_of::<PositionDeletePayload>(), 13);
         assert_eq!(
             [
                 offset_of!(PositionUpsertPayload, user_id),

@@ -451,7 +451,7 @@ def main():
             if isolated_case:
                 sql("""
                     INSERT INTO isolated_margin_markets (user_id, instrument_id) VALUES (5, instrument_id_of('BTC_USDT'));
-                    UPDATE positions SET used_margin_atoms=800000000 WHERE user_id=5;
+                    UPDATE positions SET margin_mode=2, used_margin_atoms=800000000 WHERE user_id=5;
                     UPDATE risk_accounts SET equity_atoms=50000000000, cash_atoms=50000000000,
                         used_margin_atoms=800000000 WHERE user_id=5;
                 """)

@@ -210,6 +210,7 @@ mod tests {
 
     fn upsert(user_id: i64, qty: i64, maintenance: i64) -> PersistFrame {
         PersistFrame::position_upsert(PositionUpsertPayload {
+            margin_mode: 1,
             user_id, instrument_id: lightning_transport::wire::instruments::ensure(&sym()), side: 0, leverage: 10, trading_account_no: 0,
             qty_lots: qty, entry_price_ticks: 100, used_margin_atoms: 50, cost_atoms: qty * 100,
             maintenance_atoms: maintenance, bankruptcy_price_ticks: 90, remainder_order_id: 7, remainder_qty_lots: 1,
@@ -255,6 +256,7 @@ mod tests {
         let updated = book.get(7).unwrap();
         assert_eq!((updated.account_version, updated.positions[0].qty_lots), (5, 2));
         let delete = PersistFrame::position_delete(PositionDeletePayload {
+            margin_mode: 1,
             user_id: 7, instrument_id: lightning_transport::wire::instruments::ensure(&sym()), trading_account_no: 0,
         });
         book.apply(&delete.for_liquidator());
@@ -305,6 +307,7 @@ mod tests {
         let mut book = book();
         book.apply(&upsert(11, 3, 12));
         let delete = |user_id| PersistFrame::position_delete(PositionDeletePayload {
+            margin_mode: 1,
             user_id, instrument_id: lightning_transport::wire::instruments::ensure(&sym()), trading_account_no: 0,
         });
         assert_eq!(book.apply(&delete(11)), None);

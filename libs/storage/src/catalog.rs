@@ -140,6 +140,7 @@ mod tests {
         });
         assert_eq!(instrument_id(&funding), Some(513));
         let delete = PersistFrame::position_delete(PositionDeletePayload {
+            margin_mode: 1,
             instrument_id: 0,
             user_id: 1,
             trading_account_no: 0,

@@ -103,6 +103,7 @@ impl PgWriteBatch {
                         return false;
                     }
                     self.position_ops.push(PositionOp::Upsert {
+                        margin_mode: p.margin_mode,
                         user_id: p.user_id,
                         instrument_id: i32::from(p.instrument_id),
                         side,
@@ -132,6 +133,7 @@ impl PgWriteBatch {
                         return false;
                     }
                     self.position_ops.push(PositionOp::Delete {
+                        margin_mode: p.margin_mode,
                         user_id: p.user_id,
                         instrument_id: i32::from(p.instrument_id),
                     });
@@ -508,6 +510,7 @@ impl PgWriteBatch {
 fn liquidator_refresh_does_not_post_or_advance_a_checkpoint() {
     let mut batch = PgWriteBatch::new();
     let frame = PersistFrame::position_delete(lightning_transport::wire::persist_event::PositionDeletePayload {
+        margin_mode: 1,
         user_id: 7, trading_account_no: 0,
         instrument_id: lightning_transport::wire::instruments::ensure(&lightning_transport::pack_str16("BTC_USDT")),
     });
@@ -520,4 +523,21 @@ fn liquidator_refresh_does_not_post_or_advance_a_checkpoint() {
     durable.seq = 27;
     assert!(batch.push(&durable));
     assert_eq!(batch.len(), 1);
+}
+
+#[test]
+fn position_keys_separate_modes_and_refuse_legacy_deletes() {
+    let mut batch = PgWriteBatch::new();
+    for mode in [1, 2, 0, 3] {
+        let mut f = PersistFrame::position_delete(lightning_transport::wire::persist_event::PositionDeletePayload {
+            user_id: 42, trading_account_no: 0, margin_mode: mode,
+            instrument_id: lightning_transport::wire::instruments::ensure(&lightning_transport::pack_str16("BTC_USDT")),
+        });
+        f.seq = batch.len() as u64 + 1;
+        assert!(batch.push(&f));
+    }
+    let ops = &batch.position_ops;
+    assert_ne!(ops[0].key().unwrap(), ops[1].key().unwrap());
+    assert!(ops[2].key().is_err());
+    assert!(ops[3].key().is_err());
 }

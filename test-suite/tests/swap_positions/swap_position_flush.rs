@@ -54,6 +54,7 @@ fn seq(mut f: PersistFrame, n: u64) -> PersistFrame {
 
 fn pos_frame(user: i64, qty: i64, entry: i64, margin_atoms: i64) -> PersistFrame {
     PersistFrame::position_upsert(PositionUpsertPayload {
+        margin_mode: 1,
         user_id: user,
         instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         side: 0, // long
@@ -173,6 +174,7 @@ async fn margin_frames_flush_exactly_once() {
     batch2.set_applied_floors(load_checkpoints(&pg).await.expect("floors"));
     assert!(batch2.push(&seq(
         PersistFrame::position_delete(PositionDeletePayload {
+            margin_mode: 1,
             user_id: user,
             instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             trading_account_no: 0,
@@ -198,6 +200,7 @@ async fn margin_frames_flush_exactly_once() {
     batch3.set_applied_floors(load_checkpoints(&pg).await.expect("floors"));
     assert!(batch3.push(&seq(
         PersistFrame::position_delete(PositionDeletePayload {
+            margin_mode: 1,
             user_id: user,
             instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
             trading_account_no: 0,
@@ -224,6 +227,7 @@ async fn position_upsert_flush_persists_liquidation_inputs() {
     let user = make_user(&pg).await;
 
     let mut with_inputs = PositionUpsertPayload {
+        margin_mode: 1,
         user_id: user,
         instrument_id: lightning_transport::wire::instruments::ensure(&pack_str("BTC_USDT")),
         side: 0,

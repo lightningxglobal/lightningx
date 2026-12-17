@@ -205,6 +205,7 @@ async fn writer_prepares_both_legs_in_order_and_preserves_the_first_book() {
         settled_at_ms: 1_800_001_000_000, next_settlement_at_ms: 1_800_001_001_000,
     }), 14);
     let close = sequenced(PersistFrame::position_delete(PositionDeletePayload {
+        margin_mode: 1,
         user_id: 3001, instrument_id: lightning_transport::wire::instruments::id_of(&eth), trading_account_no: 0,
     }), 15);
     assert!(writer.push(&funding));

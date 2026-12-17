@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import base64
+from decimal import Decimal
 import hashlib
 import hmac
 import json
@@ -106,13 +107,17 @@ class Admin(Scenario):
         self.start("admin", **config)
         wait_for(lambda: self.ready(api), "admin", children)
         url = origin + "/api/pri/v1/admin"
-        digest = hmac.digest(seed, int(time.time() // 30).to_bytes(8, "big"), hashlib.sha1)
-        i = digest[-1] & 15
-        login["code"] = f"{(int.from_bytes(digest[i:i+4], 'big') & 0x7fffffff) % 1000000:06d}"
+        def totp(offset):
+            digest = hmac.digest(seed, (int(time.time() // 30) + offset).to_bytes(8, "big"), hashlib.sha1)
+            i = digest[-1] & 15
+            return f"{(int.from_bytes(digest[i:i+4], 'big') & 0x7fffffff) % 1000000:06d}"
+
+        login["code"] = totp(-1)
         with urlopen(Request(url + "/session/login", json.dumps(login).encode(),
                              {"Content-Type": "application/json", "Origin": origin}), timeout=5) as r:
-            cookie = next(h.split(";")[0] for h in r.headers.get_all("Set-Cookie")
-                          if h.startswith("__Host-admin="))
+            cookies = [h.split(";")[0] for h in r.headers.get_all("Set-Cookie")]
+            cookie = "; ".join(cookies)
+            csrf = next(c.split("=", 1)[1] for c in cookies if c.startswith("__Host-admin-csrf="))
 
         def read(path):
             with urlopen(Request(url + path, headers={"Cookie": cookie}), timeout=5) as response:
@@ -147,6 +152,48 @@ class Admin(Scenario):
                 assert result["source"] == "query-service" and result["items"] == []
             assert sql("SELECT count(*) FROM admin_audit_events WHERE business='risk' AND action='read'") == "5"
             print("Verified five private Query reports and Admin audit")
+            account = "/accounts/1001/live"
+            def equity():
+                return Decimal(read(account)["trading"]["equity"])
+
+            def wallet():
+                return int(sql("SELECT balance_atoms FROM accounts WHERE user_id=1001 AND asset='USDT'"))
+
+            before = equity(), wallet()
+            for step, direction in enumerate(("to_funding", "to_trading")):
+                payload = dict(version=0, reason="isolated test", body=dict(account="1001", direction=direction, atoms="100000000"))
+                headers = {"Cookie": cookie, "X-CSRF-Token": csrf, "Origin": origin, "Content-Type": "application/json",
+                           "X-Admin-TOTP": totp(step), "Idempotency-Key": secrets.token_hex(16)}
+                req = Request(url + "/funds/transfers", json.dumps(payload).encode(), headers)
+                with urlopen(req, timeout=5) as reply:
+                    ident = json.load(reply)["operation_id"]
+                assert len(ident) == 64
+                wait_for(lambda: read("/operations/"+ident)["result"] == "applied", "transfer receipt", children)
+                with urlopen(req, timeout=5) as reply:
+                    duplicate = json.load(reply)
+                    assert duplicate["operation_id"] == ident and duplicate["replayed"]
+                assert sql(f"SELECT count(*) FROM transfers WHERE client_transfer_id='{ident}'") == "1"
+                assert (equity(), wallet()) == ((before[0]-1, before[1]+100000000) if step == 0 else before)
+            # The previous step consumed the next allowed TOTP. Wait for a fresh window.
+            time.sleep(30 - time.time() % 30 + 0.1)
+            assert wallet() == 0
+            headers.update({"X-Admin-TOTP": totp(1), "Idempotency-Key": secrets.token_hex(16)})
+            denied = Request(url + "/funds/transfers", json.dumps(payload).encode(), headers)
+            for repeated in (False, True):
+                try:
+                    with urlopen(denied, timeout=5):
+                        raise AssertionError("empty wallet transfer accepted")
+                except HTTPError as error:
+                    assert error.code == 409
+                    failed = json.load(error)
+                    assert failed["result"] == "failed" and failed["replayed"] == repeated
+                    if repeated:
+                        assert failed["operation_id"] == refusal
+                    else:
+                        refusal = failed["operation_id"]
+            assert sql(f"SELECT count(*) FROM transfers WHERE client_transfer_id='{refusal}' AND status=3") == "1"
+            assert (equity(), wallet()) == before
+            print("Verified internal transfers, wallet and trading equity, rejection, replay and exact receipts")
             timings = []
             for _ in range(200):
                 start = time.monotonic_ns()

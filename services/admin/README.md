@@ -84,3 +84,9 @@ ADL 区分两个分片的落账时间和账本回执，单边完成显示 pendin
 在本机撮合控制器设置 `MATCHER_CONSOLE_TOKEN`，至少 32 个字符，独立生成。启用后旧的控制器接口及运维 CLI 也需要这个令牌。未设置时不开放 /console 接口。Admin 配置 `ADMIN_MATCHERS='{"btc":"MATCHER_BTC"}'`、`MATCHER_BTC_ADDR=127.0.0.1:9061`，并向其注入相同的 `MATCHER_BTC_TOKEN`。地址必须指向本机控制器。升级包由运维预先登记，浏览器只选版本。
 
 部署已有管理库时应用 `migrations/005_matcher.sql`。matcher.read 可查看每五秒采集的状态，matcher.write 还可选择目标槽位、核对当前 epoch 并提交原因和动态码。操作覆盖该控制器管理的所有合约。等待结果时按原操作编号查询。结果未知时核查切换点、在途委托核对结果和两台进程状态，不要换编号重试。
+
+### 资金与交易账户间划转
+
+资金页需要 `ledger.adjust`，提交前核对交易账户 ID、方向和 USDT 金额，填写原因及新的 TOTP。资金账户按该交易账户的归属确定。仅支持同一所有人，不能指定任意收款人。先更新 OMS 以支持精确回执，再启用后台。
+
+`POST /api/pri/v1/admin/funds/transfers` 使用通用写入请求头。请求体示例为 `{"version":0,"reason":"核对划转","body":{"account":"1001","direction":"to_funding","atoms":"100000000"}}`。一亿原子单位为 1 USDT。反向使用 to_trading。通过 Account 选择 OMS，由 OMS 校验、执行并记账。超时后仅查原操作，流水 pending 或尚未可见时保持结果未知。用待处理页面核对，勿换请求编号再次提交。

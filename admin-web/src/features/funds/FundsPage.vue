@@ -15,6 +15,7 @@ import StatusPanel from '../danger/StatusPanel.vue'
 import UnresolvedBanner from '../danger/UnresolvedBanner.vue'
 import WriteFields from '../danger/WriteFields.vue'
 import CommissionBalancesBlock from './CommissionBalancesBlock.vue'
+import TransferForm from './TransferForm.vue'
 import FundsReads from './FundsReads.vue'
 import type { ActionId } from '../danger/actions.ts'
 import { useDangerousAction } from '../danger/useDangerousAction.ts'
@@ -189,6 +190,7 @@ const closed = computed(() => {
 
     <CommissionBalancesBlock :groups="state.data.value?.groups.map((g) => g.group) ?? []" />
 
+    <TransferForm v-if="adjust.canWrite.value" />
     <FundsReads
       ref="reads"
       :can-close="close.canWrite.value"

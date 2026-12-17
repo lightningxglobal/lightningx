@@ -125,7 +125,7 @@ async fn finish(
 
 pub async fn audit(tx: &mut sqlx::PgConnection, id: &str) -> Result<()> {
     sqlx::query("INSERT INTO admin_audit_events(operation_id,operator,business,action,target,result,ticket)
-     SELECT operation_id,operator,CASE WHEN target LIKE 'matchers/%' THEN 'matcher' WHEN target LIKE 'admission/%' THEN 'admission' WHEN target LIKE 'iam/%' THEN 'iam' WHEN target LIKE 'assets%' OR target LIKE 'instruments%' THEN 'instrument' ELSE 'account' END,action,target,state,ticket FROM admin_operations WHERE operation_id=$1")
+     SELECT operation_id,operator,CASE WHEN target LIKE 'funds/%' THEN 'funds' WHEN target LIKE 'matchers/%' THEN 'matcher' WHEN target LIKE 'admission/%' THEN 'admission' WHEN target LIKE 'iam/%' THEN 'iam' WHEN target LIKE 'assets%' OR target LIKE 'instruments%' THEN 'instrument' ELSE 'account' END,action,target,state,ticket FROM admin_operations WHERE operation_id=$1")
         .bind(id).execute(tx).await?;
     Ok(())
 }
@@ -153,10 +153,15 @@ pub async fn write(
         }
         return account::read(&app, &actor, &path, page).await;
     }
+    let transfer = method == Method::POST && path == "funds/transfers";
     let pair_write = method == Method::POST && path.starts_with("matchers/");
     let is_account = method == Method::POST && account::action(&path).is_some();
     let global = method == Method::POST && path == admission::GLOBAL;
-    let (permission, dest, target, cmd) = if pair_write {
+    let (permission, dest, target, cmd) = if transfer {
+        actor.require("ledger.adjust")?;
+        let cmd: Command = serde_json::from_slice(&body).map_err(|_| Error::Invalid)?;
+        ("ledger.adjust", None, oms::transfer_target(&cmd.body)?, cmd)
+    } else if pair_write {
         actor.require("matcher.write")?;
         let mut input: Value = serde_json::from_slice(&body).map_err(|_| Error::Invalid)?;
         let epoch = input["version"]
@@ -197,7 +202,7 @@ pub async fn write(
             serde_json::from_slice(&body).map_err(|_| Error::Invalid)?,
         )
     };
-    if !pair_write && !global && dest.is_none() {
+    if !transfer && !pair_write && !global && dest.is_none() {
         return Err(Error::Unavailable);
     }
     let key = headers
@@ -213,7 +218,11 @@ pub async fn write(
     {
         return Err(Error::Invalid);
     }
-    let path = if pair_write { target.clone() } else { path };
+    let path = if transfer || pair_write {
+        target.clone()
+    } else {
+        path
+    };
     let hash = fingerprint(
         method.as_str(),
         &path,
@@ -238,7 +247,7 @@ pub async fn write(
         Ok(()) => {}
         Err(Error::Denied) => {
             sqlx::query("INSERT INTO admin_audit_events(operator,business,action,target,result) VALUES($1,$4,$2,$3,'failed')")
-                .bind(&actor.name).bind(permission).bind(&path).bind(if pair_write {"matcher"} else if path.starts_with("admission/"){"admission"}else if is_account{"account"}else{"instrument"}).execute(&mut *tx).await?;
+                .bind(&actor.name).bind(permission).bind(&path).bind(if transfer {"funds"} else if pair_write {"matcher"} else if path.starts_with("admission/"){"admission"}else if is_account{"account"}else{"instrument"}).execute(&mut *tx).await?;
             tx.commit().await?;
             return Err(Error::Denied);
         }
@@ -257,9 +266,8 @@ pub async fn write(
         state: "pending".into(),
         receipt: None,
     };
-    if pair_write {
-        let (state, receipt) =
-            matcher::execute(&app, &record.target, &record.operation_id, true).await;
+    if transfer || pair_write {
+        let (state, receipt) = execute_local(&app, &record, true).await;
         finish(&app.db, &mut record, state, receipt).await?;
         return Ok(record.reply(false));
     }
@@ -327,9 +335,8 @@ pub async fn read(
 }
 
 async fn reconcile(app: &App, record: &mut Record) -> Result<()> {
-    if record.target.starts_with("matchers/") {
-        let (state, receipt) =
-            matcher::execute(app, &record.target, &record.operation_id, false).await;
+    if record.target.starts_with("matchers/") || record.target.starts_with("funds/") {
+        let (state, receipt) = execute_local(app, record, false).await;
         return finish(&app.db, record, state, receipt).await;
     }
     if record.target == admission::GLOBAL {
@@ -457,5 +464,13 @@ fn valid_receipt(target: &str, value: &Value) -> bool {
         Some("system.account.open") => value["account_id"].is_string(),
         Some(_) => false,
         None => value["version"].is_i64(),
+    }
+}
+
+async fn execute_local(app: &App, record: &Record, submit: bool) -> (&'static str, Option<Value>) {
+    if record.target.starts_with("funds/") {
+        oms::transfer(app, &record.target, &record.operation_id, submit).await
+    } else {
+        matcher::execute(app, &record.target, &record.operation_id, submit).await
     }
 }

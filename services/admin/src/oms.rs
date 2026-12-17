@@ -119,3 +119,128 @@ pub async fn read(
     }
     Ok(Json(v).into_response())
 }
+
+#[test]
+fn transfer_is_bound_to_one_exact_receipt() {
+    let body = json!({"account":"123","direction":"to_funding","atoms":"100"});
+    assert_eq!(
+        transfer_target(&body).unwrap(),
+        "funds/transfers/123/to_funding/100"
+    );
+    for (field, value) in [
+        ("account", "0"),
+        ("direction", "mint"),
+        ("atoms", "-1"),
+        ("atoms", "9223372036854775808"),
+    ] {
+        let mut invalid = body.clone();
+        invalid[field] = json!(value);
+        assert!(transfer_target(&invalid).is_err());
+    }
+    let mut v = json!({"account":"123","asset":"USDT","direction":"to_funding","atoms":"100","client_transfer_id":"abc","status":"done"});
+    assert_eq!(outcome(&v, "abc", "123", "to_funding", "100"), "applied");
+    for field in [
+        "account",
+        "direction",
+        "asset",
+        "atoms",
+        "client_transfer_id",
+    ] {
+        let mut wrong = v.clone();
+        wrong[field] = json!("x");
+        assert_eq!(
+            outcome(&wrong, "abc", "123", "to_funding", "100"),
+            "unknown"
+        );
+    }
+    v["status"] = json!("rejected");
+    assert_eq!(outcome(&v, "abc", "123", "to_funding", "100"), "failed");
+    v["status"] = json!("pending");
+    assert_eq!(outcome(&v, "abc", "123", "to_funding", "100"), "unknown");
+}
+
+pub fn transfer_target(body: &Value) -> Result<String> {
+    let positive = |key: &str| {
+        body[key]
+            .as_str()
+            .and_then(|s| {
+                s.parse::<i64>()
+                    .ok()
+                    .filter(|n| *n > 0 && n.to_string() == s)
+            })
+            .ok_or(Error::Invalid)
+    };
+    let direction = body["direction"].as_str().ok_or(Error::Invalid)?;
+    if !matches!(direction, "to_trading" | "to_funding")
+        || body.as_object().map(|o| o.len()) != Some(3)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(format!(
+        "funds/transfers/{}/{direction}/{}",
+        positive("account")?,
+        positive("atoms")?
+    ))
+}
+
+fn outcome(v: &Value, id: &str, account: &str, direction: &str, atoms: &str) -> &'static str {
+    if v["account"] != account
+        || v["asset"] != "USDT"
+        || v["direction"] != direction
+        || v["atoms"] != atoms
+        || v["client_transfer_id"] != id
+    {
+        return "unknown";
+    }
+    match v["status"].as_str() {
+        Some("done") => "applied",
+        Some("rejected") => "failed",
+        _ => "unknown",
+    }
+}
+
+pub async fn transfer(
+    app: &App,
+    target: &str,
+    id: &str,
+    submit: bool,
+) -> (&'static str, Option<Value>) {
+    let parts = target.split('/').collect::<Vec<_>>();
+    let ["funds", "transfers", account, direction, atoms] = parts.as_slice() else {
+        return ("unknown", None);
+    };
+    let lookup = async {
+        let directory = app.account.as_ref()?;
+        let owner = get(directory.request(axum::http::Method::GET, &format!("accounts/{account}")))
+            .await
+            .ok()?;
+        app.monitor.oms(shard(&owner, account, None).ok()?).ok()
+    };
+    let Some(peer) = lookup.await else {
+        return (if submit { "failed" } else { "unknown" }, None);
+    };
+    let endpoint = format!("http://{}/mgmt/v1/transfers", peer.address);
+    if submit {
+        let (Ok(user), Ok(amount)) = (account.parse::<i64>(), atoms.parse::<i64>()) else {
+            return ("failed", None);
+        };
+        let response=peer.client.post(&endpoint).bearer_auth(&peer.token).json(&json!({"user_id":user,"direction":direction,"amount_atoms":amount,"client_transfer_id":id})).send().await;
+        if let Ok(r) = response
+            && matches!(r.status().as_u16(), 400 | 401 | 403 | 421)
+        {
+            return ("failed", Some(json!({"http_status":r.status().as_u16()})));
+        }
+    }
+    let receipt = get(peer
+        .client
+        .get(endpoint)
+        .bearer_auth(&peer.token)
+        .query(&[("user_id", *account), ("client_transfer_id", id)]))
+    .await;
+    match receipt {
+        Ok(v) if v["client_transfer_id"] == id => {
+            (outcome(&v, id, account, direction, atoms), Some(v))
+        }
+        _ => ("unknown", None),
+    }
+}

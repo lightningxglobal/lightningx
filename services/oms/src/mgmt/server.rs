@@ -229,6 +229,7 @@ async fn create_transfer(State(ctx): State<Arc<Ctx>>, Json(body): Json<TransferB
 
 #[derive(Deserialize)]
 struct UserQuery {
+    client_transfer_id: Option<String>,
     user_id: i64,
     limit: Option<i64>,
 }
@@ -236,6 +237,24 @@ struct UserQuery {
 async fn list_transfers(State(ctx): State<Arc<Ctx>>, Query(q): Query<UserQuery>) -> Response {
     if let Err(response) = ctx.owned(q.user_id) {
         return response;
+    }
+    if let Some(key) = q.client_transfer_id {
+        let row = sqlx::query_as::<_, lightning_storage::pg::transfer_repository::TransferRow>(
+            "SELECT id,user_id,trading_account_no,asset,direction,amount_atoms,status,reject_reason,
+             client_transfer_id,created_at,finished_at FROM transfers WHERE user_id=$1 AND client_transfer_id=$2",
+        ).bind(q.user_id).bind(key).fetch_optional(&ctx.db).await;
+        return match row {
+            Ok(Some(row)) => {
+                let mut receipt = transfer_json(&row);
+                receipt["transfer_id"] = json!(row.id.to_string());
+                receipt["account"] = json!(row.user_id.to_string());
+                receipt["asset"] = json!(row.asset);
+                receipt["atoms"] = json!(row.amount_atoms.to_string());
+                Json(receipt).into_response()
+            }
+            Ok(None) => error(StatusCode::NOT_FOUND, "transfer receipt unavailable"),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "receipt lookup failed"),
+        };
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     match TransferRepository::new(&ctx.db)
@@ -532,6 +551,14 @@ mod tests {
             .json()
             .await
             .unwrap();
+        let receipt: Value = get(format!("/mgmt/v1/transfers?user_id={user}&client_transfer_id=in-1"), TOKEN)
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(receipt["atoms"], "600");
+        assert_eq!(receipt["direction"], "to_trading");
+        assert_eq!(receipt["account"], user.to_string());
+        assert_eq!(receipt["status"], "pending");
+        let absent = get(format!("/mgmt/v1/transfers?user_id={user}&client_transfer_id=missing"), TOKEN).await.unwrap();
+        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
         let again: Value = post(transfer("to_trading", 600, "in-1"))
             .await
             .unwrap()

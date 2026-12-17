@@ -40,9 +40,7 @@ pub async fn begin(mut tx: Tx, h: &HeaderMap, user: &User) -> Result<Json<Value>
         return Ok(Json(grant));
     };
     let ticket = email::random_hex()? + &email::random_hex()?;
-    sqlx::query("DELETE FROM account_login_tickets WHERE expires_at<=now()")
-        .execute(&mut *tx)
-        .await?;
+
     sqlx::query(
         "INSERT INTO account_login_tickets(digest,user_id,version,summary,source)
         VALUES($1,$2,$3,$4,$5)",

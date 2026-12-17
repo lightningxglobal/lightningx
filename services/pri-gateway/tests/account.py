@@ -229,6 +229,13 @@ def exercise(root, env, sql, provider, messages, private):
     import account_security
     account_security.verify(root, env, call, sql, dict(common, **peers), totp_key, mfa_uid, seed)
 
+    import subprocess
+    day = sql("SELECT (now() at time zone 'UTC')::date")
+    audit = subprocess.check_output(['docker', 'exec', '-i', env.pg, 'psql', '-X', '-q', '-U', 'postgres',
+                                     '-v', 'ON_ERROR_STOP=1', '-v', 'day='+day],
+                                    input=(Path(__file__).resolve().parents[3]/'scripts/export-account-audit.sql').read_bytes())
+    assert audit.startswith(b'id,actor_user_id,') and b'login_ok' in audit
+
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:

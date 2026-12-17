@@ -37,9 +37,7 @@ async fn challenge(
     options: impl serde::Serialize,
 ) -> Result<Json<Value>> {
     let ticket = Uuid::new_v4();
-    sqlx::query("DELETE FROM account_webauthn WHERE expires_at<=now()")
-        .execute(&mut **tx)
-        .await?;
+
     sqlx::query("INSERT INTO account_webauthn(ticket,registration_sid,security_version,handle,source,summary,state)
                  VALUES($1,$2,$3,$4,$5,$6,$7)")
         .bind(ticket).bind(binding.map(|b| b.0)).bind(binding.map(|b| b.1)).bind(binding.map(|b| b.2))

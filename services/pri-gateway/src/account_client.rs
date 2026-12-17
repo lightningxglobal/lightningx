@@ -183,6 +183,7 @@ pub(super) fn admin_path(path:&str,method:&Method)->bool{
  let id=|s:&str|s.bytes().all(|b|b.is_ascii_digit()) && s.parse::<i64>().is_ok_and(|n|n>0);
  let parts:Vec<_>=path.split('/').collect();
  match parts.as_slice(){
+ ["retention","run"]=>method==Method::POST,
  ["accounts",uid,"tier"]=>id(uid)&&method==Method::GET,
  ["accounts",uid,"tier","pin"|"unpin"]=>id(uid)&&method==Method::POST,
  ["users",uid,"accounts"|"status"] | ["accounts",uid]=> id(uid)&&method==Method::GET,

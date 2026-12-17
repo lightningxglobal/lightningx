@@ -96,8 +96,7 @@ pub(super) async fn verify(
     // One shared insert elects the first gateway to accept this signature.
     let hash = digest::digest(&digest::SHA256, &sig);
     let result = sqlx::query(
-        "WITH cleanup AS (DELETE FROM account_signatures WHERE expires_at<now())
- INSERT INTO account_signatures VALUES($1,now()+interval '65 seconds') ON CONFLICT DO NOTHING",
+        "INSERT INTO account_signatures VALUES($1,now()+interval '65 seconds') ON CONFLICT DO NOTHING",
     )
     .bind(hash.as_ref())
     .execute(db)

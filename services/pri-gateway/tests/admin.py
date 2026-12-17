@@ -18,6 +18,11 @@ def verify(base, secret, token, uid, sql, call, port):
             assert res.status==expected,(path,res.status,expected)
             return json.loads(res.read()) if expected==200 else None
 
+    sql(f"INSERT INTO account_sessions(sid,user_id,device_id,summary,source,security_version,expires_at) SELECT 'old-fixture',id,'old','old','',security_version,now()-interval '90 days' FROM users WHERE id={uid}")
+    api('retention/run',{},403,key=token)
+    assert api('retention/run',{})['account_sessions'] >= 1
+    assert sql("SELECT count(*) FROM account_sessions WHERE sid='old-fixture'") == '0'
+    call('GET','user/profile',token=token)
     user=f'users/{uid}/'
     api(user+'status',key=token,expected=403)
     api(user+'status',key=None,expected=403)

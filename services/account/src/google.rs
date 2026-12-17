@@ -17,9 +17,7 @@ async fn challenge(tx: &mut Tx, sid: Option<&str>) -> Result<Json<Value>> {
     let client = client_id()?;
     let nonce = email::random_hex()?;
     let browser = email::random_hex()?;
-    sqlx::query("DELETE FROM google_challenges WHERE expires_at<=now()")
-        .execute(&mut **tx)
-        .await?;
+
     sqlx::query(
         "INSERT INTO google_challenges(nonce_hash,browser_hash,session_id) VALUES ($1,$2,$3)",
     )

@@ -93,14 +93,12 @@ pub async fn prepare(tx: &mut Tx, uid: i64, purpose: &str) -> Result<(String, St
         .bind(&address)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("DELETE FROM account_email_sends WHERE sent_at<=now()-interval '1 hour'")
-        .execute(&mut **tx)
-        .await?;
+
     let limited: bool = sqlx::query_scalar(
         "SELECT count(*)>=10 OR count(*) FILTER
         (WHERE purpose=$2 AND sent_at>now()-interval '60 seconds')>0 OR EXISTS
         (SELECT 1 FROM account_email_codes WHERE user_id=$3 AND purpose=$2 AND locked_until>now())
-        FROM account_email_sends WHERE address_hash=$1",
+        FROM account_email_sends WHERE address_hash=$1 AND sent_at>now()-interval '1 hour'",
     )
     .bind(&target)
     .bind(purpose)

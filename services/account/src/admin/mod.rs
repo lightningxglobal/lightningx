@@ -11,6 +11,7 @@ mod tiers;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/retention/run",post(retention::run))
         .route("/users/:id/status", get(status))
         .route("/users/:id/accounts", get(accounts))
         .route("/users/:id/kyc", post(kyc))

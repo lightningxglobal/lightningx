@@ -624,6 +624,12 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/077_account_security_upgrade.sql"),
     )
     .await?;
+    apply_migration(
+        conn,
+        "078_account_expiry",
+        include_str!("../../../migrations/078_account_expiry.sql"),
+    )
+    .await?;
     Ok(())
 }
 

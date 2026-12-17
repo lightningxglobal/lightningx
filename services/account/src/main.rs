@@ -22,6 +22,7 @@ mod auth;
 mod gateway_auth;
 mod security;
 mod notice;
+mod retention;
 mod settings;
 mod keys;
 mod directory;
@@ -140,6 +141,7 @@ async fn main() -> anyhow::Result<()> {
         .allow_methods(Any)
         .allow_headers(Any);
     totp_keys::start(db.clone()).await?;
+    retention::start(db.clone())?;
     notice::start(db.clone());
     let app = router(AppState { db })
         .layer(axum::middleware::from_fn_with_state(trust, gateway_auth::require))

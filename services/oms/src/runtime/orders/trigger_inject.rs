@@ -320,8 +320,8 @@ pub(crate) async fn inject_trigger_order(
     pool: &std::sync::Arc<sqlx::PgPool>,
     engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     cmd_tx: &Option<std::sync::Arc<crate::runtime::PriorityOrders>>,
-    pending_meta: &std::sync::Arc<DashMap<u64, lightning_transport::OrderMeta>>,
-    runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
+    pending_meta: &std::sync::Arc<crate::runtime::OrderIndex<lightning_transport::OrderMeta>>,
+    runtime_meta_cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     response_stream_id: i32,
     trigger_id: i64,
     order_id: i64,
@@ -475,7 +475,7 @@ pub(crate) async fn inject_trigger_order(
     // taker_uid through this cache — without this entry an injected
     // order's first fill settles with uid 0 and the trades row is
     // silently dropped (caught live by the S5 drill).
-    remember_runtime_order(
+    remember_runtime_order(false,
         mode,
         runtime_meta_cache,
         order_id as u64,
@@ -777,7 +777,7 @@ mod pg_tests {
         let engine = Arc::new(lightning_domain::risk::RiskEngine::new());
         engine.initialize_account(user, 1_000 * ONE_USDT);
         let rules = btc();
-        let pending = Arc::new(DashMap::new());
+        let pending = Arc::new(OrderIndex::default());
         let back_to_book = inject_trigger_order(
             lightning_model::MarginKind::Cross,
             &crate::catalog::View::Standalone,
@@ -786,7 +786,7 @@ mod pg_tests {
             &engine,
             &Some(Arc::new(crate::runtime::PriorityOrders::new(1))),
             &pending,
-            &DashMap::new(),
+            &OrderIndex::default(),
             0,
             trigger,
             taken,
@@ -847,8 +847,8 @@ mod pg_tests {
             &Arc::new(pg.clone()),
             &engine,
             &None,
-            &Arc::new(DashMap::new()),
-            &DashMap::new(),
+            &Arc::new(OrderIndex::default()),
+            &OrderIndex::default(),
             0,
             trigger,
             order,
@@ -902,7 +902,7 @@ mod pg_tests {
         inject_trigger_order(
             lightning_model::MarginKind::Cross,
             &crate::catalog::View::Standalone, &limits, &Arc::new(pg.clone()),
-            &engine, &None, &Arc::new(DashMap::new()), &DashMap::new(),
+            &engine, &None, &Arc::new(OrderIndex::default()), &OrderIndex::default(),
             0, trigger, order, user, "BTC_USDT", Side::Sell, true, None, 10_000,
         ).await;
         let parent = status_reason(&pg, trigger).await;
@@ -969,7 +969,7 @@ mod pg_tests {
                 t.id
             })
             .collect();
-        let restored = DashMap::new();
+        let restored = OrderIndex::default();
         {
             let mut conn = pg.acquire().await.unwrap();
             super::super::preload_open_orders(&mut conn, None, &restored).await.unwrap();
@@ -1065,7 +1065,7 @@ mod pg_tests {
         let engine = Arc::new(lightning_domain::risk::RiskEngine::new());
         engine.initialize_account(user, 1_000 * ONE_USDT);
         // The boot: preload the open orders, rebuild the order margin.
-        let restored = DashMap::new();
+        let restored = OrderIndex::default();
         // This user's shard only: other tests' rows share the database.
         let shard = Some(((user % 65_519) as u16, 65_519));
         preload_open_orders(&mut *pg.acquire().await.unwrap(), shard, &restored)

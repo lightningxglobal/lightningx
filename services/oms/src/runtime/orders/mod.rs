@@ -2,6 +2,8 @@ use super::*;
 
 mod counter_forward;
 mod order_cache;
+mod index;
+pub(crate) use index::OrderIndex;
 mod reservation;
 mod return_path;
 mod trigger_inject;

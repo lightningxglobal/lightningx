@@ -44,8 +44,9 @@ pub(crate) struct OrderRuntimeMeta {
 /// order id already recorded when `client_order_id` is `None`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn remember_runtime_order(
+    reduce_only: bool,
     margin_mode: lightning_model::MarginKind,
-    cache: &DashMap<u64, OrderRuntimeMeta>,
+    cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     order_id: u64,
     user_id: i64,
     freeze_price: f64,
@@ -69,23 +70,19 @@ pub(crate) fn remember_runtime_order(
         cancel_reason,
         recovered_pending_trigger: false,
         margin_mode,
-        reduce_only: false,
+        reduce_only,
         time_in_force,
         client_order_id,
     };
-    cache
-        .entry(order_id)
-        .and_modify(|meta| {
-            *meta = fresh(meta.cancel_reason, client_order_id.or(meta.client_order_id))
-        })
-        .or_insert_with(|| fresh(None, client_order_id));
+    cache.upsert(order_id, |old| fresh(old.and_then(|m| m.cancel_reason),
+        client_order_id.or_else(|| old.and_then(|m| m.client_order_id))));
 }
 
 /// Records why the OMS is about to send the engine a cancel for `order_id`
 /// that is not the user's: the CANCELED update then closes the order with
 /// this reason. Call it before the cancel goes out.
 pub(crate) fn note_cancel_reason(
-    cache: &DashMap<u64, OrderRuntimeMeta>,
+    cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     order_id: u64,
     reason: OrderReason,
 ) {
@@ -99,17 +96,18 @@ pub(crate) fn note_cancel_reason(
 pub(crate) fn liquidation_orders_drained(
     user: i64,
     engine: &lightning_domain::risk::RiskEngine,
-    pending: &DashMap<u64, lightning_transport::OrderMeta>,
-    orders: &DashMap<u64, OrderRuntimeMeta>,
+    pending: &crate::runtime::OrderIndex<lightning_transport::OrderMeta>,
+    orders: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     cancel_sink: &crossbeam_queue::ArrayQueue<AeronCmd>,
     response_stream_id: i32,
     send_cancels: bool,
 ) -> bool {
-    let mut all_terminal = !pending.iter().any(|order| order.user_id == user);
+    let mut all_terminal = !pending.has_user(user);
     let mut cancel = smallvec::SmallVec::<[lightning_transport::RoutedCancel; 64]>::new();
-    for order in orders.iter().filter(|order| order.user_id == user) {
+    for id in orders.ids(user) {
+        let Some(order) = orders.get(&id) else { continue };
+        if order.user_id != user { continue; }
         all_terminal = false;
-        let id = *order.key();
         if send_cancels && order.liq_price_ticks == 0 && !pending.contains_key(&id) {
             cancel.push(lightning_transport::RoutedCancel {
                 order_id: id,
@@ -132,7 +130,7 @@ pub(crate) fn liquidation_orders_drained(
     })
 }
 
-pub(crate) fn remap_runtime_order_id(cache: &DashMap<u64, OrderRuntimeMeta>, from: u64, to: u64) {
+pub(crate) fn remap_runtime_order_id(cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>, from: u64, to: u64) {
     if from != to {
         if let Some((_, meta)) = cache.remove(&from) {
             cache.insert(to, meta);
@@ -140,13 +138,13 @@ pub(crate) fn remap_runtime_order_id(cache: &DashMap<u64, OrderRuntimeMeta>, fro
     }
 }
 
-pub(crate) fn runtime_user_id(cache: &DashMap<u64, OrderRuntimeMeta>, order_id: u64) -> i64 {
+pub(crate) fn runtime_user_id(cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>, order_id: u64) -> i64 {
     cache.get(&order_id).map(|m| m.user_id).unwrap_or(0)
 }
 
 /// Lookup full meta (used by cancel/fill release paths in PR5b/d).
 pub(crate) fn runtime_meta(
-    cache: &DashMap<u64, OrderRuntimeMeta>,
+    cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     order_id: u64,
 ) -> Option<OrderRuntimeMeta> {
     cache.get(&order_id).map(|r| *r)
@@ -155,7 +153,7 @@ pub(crate) fn runtime_meta(
 /// Update the filled accumulator after a partial-fill event so subsequent
 /// cancel-release uses the right remaining quantity.
 pub(crate) fn runtime_bump_filled(
-    cache: &DashMap<u64, OrderRuntimeMeta>,
+    cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     order_id: u64,
     filled_qty: f64,
 ) {
@@ -165,7 +163,7 @@ pub(crate) fn runtime_bump_filled(
 }
 
 pub(crate) fn runtime_consume_fill_margin(
-    cache: &DashMap<u64, OrderRuntimeMeta>,
+    cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     order_id: u64,
     fill_qty: f64,
     fill_margin_atoms: i64,
@@ -178,7 +176,7 @@ pub(crate) fn runtime_consume_fill_margin(
 }
 
 pub(crate) fn remove_runtime_order(
-    cache: &DashMap<u64, OrderRuntimeMeta>,
+    cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     order_id: u64,
     client_id: u64,
 ) {
@@ -200,7 +198,7 @@ pub(crate) fn remove_runtime_order(
 pub(crate) async fn preload_open_orders(
     conn: &mut sqlx::PgConnection,
     oms_shard: Option<(u16, u16)>,
-    open_order_meta: &DashMap<u64, OrderRuntimeMeta>,
+    open_order_meta: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
 ) -> anyhow::Result<()> {
     let owns_user = move |uid| {
         oms_shard.is_none_or(|(shard, count)| uid > 0 && uid % i64::from(count) == i64::from(shard))
@@ -393,7 +391,7 @@ fn margin_or_full(
 
 /// Σ `remaining_margin_atoms` of the open orders in `cache`, per user: what
 /// each trading account's order margin must be after the boot preload.
-pub(crate) fn order_margin_by_user(cache: &DashMap<u64, OrderRuntimeMeta>) -> HashMap<i64, i64> {
+pub(crate) fn order_margin_by_user(cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>) -> HashMap<i64, i64> {
     let mut by_user = HashMap::new();
     for meta in cache.iter() {
         *by_user.entry(meta.user_id).or_insert(0) += meta.remaining_margin_atoms;

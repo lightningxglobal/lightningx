@@ -27,29 +27,26 @@ fn snapshot(
     let account_version = acct.version.load(Ordering::Relaxed);
     drop(acct);
     let mut positions = Vec::new();
-    for &(symbol, notional_scale) in symbols {
-        let instrument = lightning_transport::wire::instruments::id_of(&symbol);
-        for kind in lightning_model::MarginKind::ALL {
-            let Some(p) = engine.positions.get(&(user_id, instrument, kind)).map(|p| p.clone()) else { continue };
-            let mark_ticks = match max_age {
-                Some(max_age) => engine.liquidation_mark_ticks(instrument, max_age),
-                None => engine.last_posted_mark_ticks(instrument),
-            };
-            let mode = MarginMode::from_kind(kind, p.initial_margin);
-            positions.push(Position { symbol, mode, side: p.side,
-                qty_lots: p.qty_lots, entry_ticks: p.entry_price_ticks, cost_atoms: Some(p.cost_atoms),
-                initial_margin_atoms: Some(p.initial_margin), notional_scale,
-                mark_ticks, maintenance_atoms: p.maintenance_margin,
-                liquidation_remainder: p.liquidation_remainder,
-                bankruptcy_ticks: (adl_inputs && p.bankruptcy_price_ticks > 0).then_some(p.bankruptcy_price_ticks) });
-        }
+    let held = engine.held_positions(user_id);
+    for &(instrument, kind) in &held {
+        let Some(symbol) = lightning_transport::wire::instruments::symbol_of(instrument) else { continue };
+        let Ok(i) = symbols.binary_search_by_key(&symbol, |s| s.0) else { continue };
+        let notional_scale = symbols[i].1;
+        let Some(p) = engine.positions.get(&(user_id, instrument, kind)).map(|p| p.clone()) else { continue };
+        let mark_ticks = match max_age {
+            Some(max_age) => engine.liquidation_mark_ticks(instrument, max_age),
+            None => engine.last_posted_mark_ticks(instrument),
+        };
+        let mode = MarginMode::from_kind(kind, p.initial_margin);
+        positions.push(Position { symbol, mode, side: p.side,
+            qty_lots: p.qty_lots, entry_ticks: p.entry_price_ticks, cost_atoms: Some(p.cost_atoms),
+            initial_margin_atoms: Some(p.initial_margin), notional_scale,
+            mark_ticks, maintenance_atoms: p.maintenance_margin,
+            liquidation_remainder: p.liquidation_remainder,
+            bankruptcy_ticks: (adl_inputs && p.bankruptcy_price_ticks > 0).then_some(p.bankruptcy_price_ticks) });
     }
     // A zero-margin position can be missing without changing the margin total.
-    let complete_for_adl = adl_inputs && engine.symbol_position_index.iter().all(|holders|
-        lightning_model::MarginKind::ALL.into_iter().all(|kind|
-            !holders.contains(&(user_id, kind)) || positions.iter().any(|position|
-                position.mode.kind() == Some(kind) &&
-                lightning_transport::wire::instruments::id_of(&position.symbol) == *holders.key())));
+    let complete_for_adl = adl_inputs && positions.len() == held.len();
     Some(AccountFrame { owner, owner_epoch, sequence, user_id, trading_account_no: 0,
         account_version, cash_atoms, used_margin_atoms: complete_for_adl.then_some(used_margin), positions })
 }
@@ -406,7 +403,7 @@ impl AdlOwnerCase {
             None
         };
         let symbol = pack_str(&self.symbol);
-        if !symbols.iter().any(|(s, _)| *s == symbol) {
+        if symbols.binary_search_by_key(&symbol, |s| s.0).is_err() {
             return AdlCheck::Abort;
         }
         let Some(account) = snapshot(engine, symbols, shard, epoch, 1, self.user_id, Some(max_age),
@@ -536,8 +533,8 @@ pub(super) fn start_adl_revalidation(
     policy: crate::catalog::View,
     pool: Arc<sqlx::PgPool>, engine: Arc<RiskEngine>, locks: Arc<[UserLock]>, user_tx: Arc<UserTxRegistry>,
     shard: u16, count: u16, configured: &str, max_age: Duration,
-    pending_orders: Arc<dashmap::DashMap<u64, lightning_transport::OrderMeta>>,
-    open_orders: Arc<dashmap::DashMap<u64, super::OrderRuntimeMeta>>,
+    pending_orders: Arc<crate::runtime::OrderIndex<lightning_transport::OrderMeta>>,
+    open_orders: Arc<crate::runtime::OrderIndex<super::OrderRuntimeMeta>>,
     persist: Arc<crossbeam_queue::ArrayQueue<PersistFrame>>,
 ) -> anyhow::Result<()> {
     let insured = std::env::var_os("INSURANCE_FUND_CONFIG").is_some();
@@ -664,8 +661,8 @@ pub(super) fn start_adl_revalidation(
                         && let AdlCheck::Eligible(projection) = &result
                         && let Some(reservation) = row.reservation()
                         && engine.accounts.get(&row.user_id).is_some_and(|account| !account.liquidation_blocked)
-                        && !pending_orders.iter().any(|order| order.user_id == row.user_id)
-                        && !open_orders.iter().any(|order| order.user_id == row.user_id)
+                        && !pending_orders.has_user(row.user_id)
+                        && !open_orders.has_user(row.user_id)
                     {
                         let frame = if row.settlement_plan.is_some() {
                             let Some(frame) = row.ledger_preparation(&engine, reservation, shard, epoch, decision_epoch)

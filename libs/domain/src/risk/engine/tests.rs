@@ -1799,7 +1799,7 @@ fn restart_with_mark(mark_ticks: i64) -> Arc<RiskEngine> {
     pos.mark_price_ticks = pos.entry_price_ticks;
     pos.unrealized_pnl = 0;
     b.positions.insert(b.legacy_key(uid, sym), pos);
-    b.symbol_position_index.entry(sym).or_default().insert((uid, MarginKind::Cross));
+    b.index_position((uid, sym, MarginKind::Cross));
     // The EWMA mark is not persisted; pin it to the pre-restart value.
     b.force_mark_price_for_test(sym, mark_ticks);
     b
@@ -2613,6 +2613,8 @@ fn dual_margin_marks_limits_and_close_reservations_are_independent() {
     for (key, side, qty) in [(iso, Side::Buy, 3), (cross, Side::Sell, 2)] {
         engine.on_fill_for(key, side, 100, qty, 10 * qty, 0, NOTIONAL_SCALE, 10, 50, 0);
     }
+    assert_eq!(engine.held_positions(uid).as_slice(), &[(btc_sym(), Cross), (btc_sym(), Isolated)]);
+    assert!(engine.held_positions(uid + 1).is_empty());
     engine.set_mark_price(btc_sym(), 105, NOTIONAL_SCALE);
     let view = engine.account_view(uid).unwrap();
     assert_eq!((view.equity, view.available, view.transferable), (1005, 950, 940));

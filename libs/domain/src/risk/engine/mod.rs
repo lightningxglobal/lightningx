@@ -20,6 +20,7 @@ pub struct RiskEngine {
     pub mark_prices: DashMap<u16, i64>,
     // symbol → (user, margin mode) pairs with open positions (for mark-price scan in Phase 3).
     // HashSet for O(1) insert/remove in on_fill (hot recv-spin path).
+    user_positions: DashMap<i64, smallvec::SmallVec<[(u16, MarginKind); 8]>>,
     pub symbol_position_index: DashMap<u16, std::collections::HashSet<(i64, MarginKind)>>,
     /// Gross open interest per symbol in lots: Σ qty_lots over every open
     /// position. Maintained incrementally by on_fill (O(1)); read by the
@@ -55,7 +56,7 @@ pub struct RiskEngine {
     mark_generation: AtomicU64,
     /// The symbols a lazy-mode account can hold with their notional scale, so admission probes
     /// them instead of walking the holder index, and reads their prices from the feed's atomics.
-    lazy_symbols: std::sync::OnceLock<Vec<(u16, i64)>>,
+    lazy_symbols: std::sync::OnceLock<std::collections::HashMap<u16, i64>>,
     /// Origin of the 16 ms buckets in the admission cache key.
     started: Instant,
 }
@@ -105,6 +106,7 @@ impl RiskEngine {
             accounts: DashMap::new(),
             positions: DashMap::new(),
             mark_prices: DashMap::new(),
+            user_positions: DashMap::new(),
             symbol_position_index: DashMap::new(),
             symbol_oi_lots: DashMap::new(),
             insured: DashMap::new(),
@@ -127,7 +129,7 @@ impl RiskEngine {
     /// any mark arrives; the stored per-position and per-account uPnL then stay as the last
     /// fill left them (consistent with each other, not current).
     pub fn enable_lazy_valuation(&self, symbols: Vec<(u16, i64)>) {
-        let _ = self.lazy_symbols.set(symbols);
+        let _ = self.lazy_symbols.set(symbols.into_iter().collect());
         self.lazy_valuation.store(true, Ordering::Relaxed);
     }
 

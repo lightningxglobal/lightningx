@@ -10,7 +10,7 @@ use std::collections::HashMap;
 /// Account hydration and the unapplied-leg read must share one snapshot.
 pub(super) async fn restore_committed(
     conn: &mut PgConnection, engine: &RiskEngine, shard: Option<(u16, u16)>, external_adl: bool,
-    open_orders: &dashmap::DashMap<u64, crate::runtime::OrderRuntimeMeta>,
+    open_orders: &crate::runtime::OrderIndex<crate::runtime::OrderRuntimeMeta>,
 ) -> anyhow::Result<()> {
     let owner = shard.map(|(owner, _)| i16::try_from(owner)).transpose()?;
     let legs: Vec<(i64, String, i64, String, String, bool, i16)> = sqlx::query_as(

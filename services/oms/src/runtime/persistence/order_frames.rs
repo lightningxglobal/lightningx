@@ -424,9 +424,9 @@ mod tests {
     /// update; re-remembering without one keeps it, and the cancel reason.
     #[test]
     fn remember_records_and_keeps_the_client_order_id() {
-        let cache = DashMap::new();
+        let cache = OrderIndex::default();
         let coid = lightning_model::ClientOrderId::parse("k-1").ok();
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -440,7 +440,7 @@ mod tests {
             coid,
         );
         note_cancel_reason(&cache, 5, OrderReason::LiquidationCanceled);
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -484,8 +484,8 @@ mod tests {
     /// A cancel the OMS sent for its own reason closes the order with it.
     #[test]
     fn cancel_uses_requested_reason() {
-        let cache = DashMap::new();
-        remember_runtime_order(
+        let cache = OrderIndex::default();
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -501,7 +501,7 @@ mod tests {
         runtime_bump_filled(&cache, 5, 0.25);
         note_cancel_reason(&cache, 5, OrderReason::LiquidationCanceled);
         // The engine's ACCEPTED re-records the order: the reason survives.
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -538,8 +538,8 @@ mod tests {
         assert!(queue.pop().is_none());
 
         // Without a recorded reason, a cancel is the user's.
-        let plain = DashMap::new();
-        remember_runtime_order(
+        let plain = OrderIndex::default();
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &plain,
             6,

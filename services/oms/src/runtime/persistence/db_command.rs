@@ -32,7 +32,7 @@ pub(crate) struct CancelReleaseEntry {
 /// The cancel entry of `order_id`: its fill so far and the reason the OMS
 /// recorded when it sent the cancel itself (else the user's).
 pub(crate) fn cancel_release_entry(
-    cache: &DashMap<u64, OrderRuntimeMeta>,
+    cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     order_id: u64,
 ) -> CancelReleaseEntry {
     let meta = runtime_meta(cache, order_id);
@@ -110,7 +110,7 @@ pub(crate) fn process_db_cmd(
     persist_pub: &impl PersistSink,
     risk_engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     exchange_config_pdc: &std::sync::Arc<crate::exchange_config::ExchangeConfig>,
-    runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
+    runtime_meta_cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
 ) {
     match cmd {
         DbCmd::BatchUpsertOrder { entries, count } => {

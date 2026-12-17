@@ -49,7 +49,7 @@ pub use priority_orders::PriorityOrders;
 use live_market::*;
 use orders::*;
 pub(crate) use orders::{
-    OrderRuntimeMeta, liquidation_orders_drained, cancel_trigger, order_margin_by_user, order_meta_from_forward,
+    OrderIndex, OrderRuntimeMeta, liquidation_orders_drained, cancel_trigger, order_margin_by_user, order_meta_from_forward,
     preload_open_orders, release_rejected_reservation, remember_runtime_order,
 };
 use os::*;
@@ -326,10 +326,10 @@ mod tests {
         let (uid, risk) = (7, lightning_domain::risk::RiskEngine::new());
         risk.transfer_in(uid, 100, |_| {}).unwrap();
         risk.check_and_reserve_margin(uid, 30).unwrap();
-        let (pending, cache) = (DashMap::new(), DashMap::new());
+        let (pending, cache) = (OrderIndex::default(), OrderIndex::default());
         let persist = Arc::new(crossbeam_queue::ArrayQueue::new(4));
         pending.insert(42, fired_trigger_meta(uid, 30));
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             42,
@@ -383,10 +383,59 @@ mod tests {
         assert!(persist.pop().is_none());
     }
 
+    #[tokio::test]
+    async fn user_orders_cancel_routes_merge_pending_and_live_without_pg() {
+        use lightning_model::MarginKind::Cross;
+        let state = margin_state(7, 100);
+        let btc = sym("BTC_USDT");
+        lightning_transport::wire::instruments::ensure(&btc);
+        lightning_transport::wire::instruments::ensure(&sym("ETH_USDT"));
+        state.pending_meta.insert(1, fired_trigger_meta(7, 10));
+        state.pending_meta.insert(2, fired_trigger_meta(7, 10));
+        state.pending_meta.insert(3, fired_trigger_meta(8, 10));
+        remember_runtime_order(false, Cross, &state.live_orders, 1, 7, 100., 1., Side::Sell,
+            btc, 10, TimeInForce::GTC, None);
+        remember_runtime_order(true, Cross, &state.live_orders, 4, 7, 100., 1., Side::Buy,
+            sym("ETH_USDT"), 0, TimeInForce::GTC, None);
+        let ids = |symbol| state.cancel_routes(7, symbol).iter().map(|c| c.order_id).collect::<Vec<_>>();
+        assert_eq!(ids(None), [1,2,4]);
+        assert_eq!(ids(Some("BTC_USDT")), [1,2]);
+        assert!(ids(Some("BTC_USDT\0")).is_empty());
+        assert!(ids(Some("BTC_USDT\0\0\0\0\0\0\0\0x")).is_empty());
+        assert!(!state.live_orders.conflicts(7, sym("ETH_USDT"), Cross, Side::Buy));
+        state.pending_meta.remove(&1);
+        state.pending_meta.remove(&2);
+        assert_eq!(ids(None), [1,4]);
+        state.live_orders.remove(&1);
+        assert!(ids(Some("BTC_USDT")).is_empty());
+    }
+
+    #[test]
+    fn user_orders_track_modes_replacements_and_remaps() {
+        use lightning_model::MarginKind::{Cross, Isolated};
+        let cache = OrderIndex::default();
+        let btc = sym("BTC_USDT");
+        for (id, user, mode) in [(1,7,Cross), (2,7,Isolated), (3,8,Cross), (1,7,Cross)] {
+            remember_runtime_order(false, mode, &cache, id, user, 100., 1., Side::Buy, btc, 10, TimeInForce::GTC, None);
+        }
+        assert!(cache.conflicts(7, btc, Cross, Side::Buy));
+        assert!(!cache.conflicts(7, btc, Cross, Side::Sell));
+        remap_runtime_order_id(&cache, 1, 11);
+        let mut ids = cache.ids(7);
+        ids.sort_unstable();
+        assert_eq!(ids.as_slice(), &[2,11]);
+        remove_runtime_order(&cache, 11, 1);
+        assert!(!cache.has_leg(7, btc, Cross));
+        assert!(cache.has_leg(7, btc, Isolated));
+        cache.remove(&2);
+        assert!(!cache.has_user(7));
+        assert_eq!(cache.ids(8).as_slice(), &[3]);
+    }
+
     #[test]
     fn oms_cancel_waits_for_maker_fill_before_releasing_remainder() {
-        let cache = DashMap::new();
-        remember_runtime_order(
+        let cache = OrderIndex::default();
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             10,
@@ -423,15 +472,15 @@ mod tests {
         engine.initialize_account(user, 100);
         engine.check_and_reserve_margin(user, 20).unwrap();
         engine.set_liquidation_blocked(user, true);
-        let pending = DashMap::new();
-        let live = DashMap::new();
+        let pending = OrderIndex::default();
+        let live = OrderIndex::default();
         let commands = crossbeam_queue::ArrayQueue::new(2);
         let drained = || liquidation_orders_drained(user, &engine, &pending, &live, &commands, 7, true);
         assert!(!drained(), "reservation may be held before the order is registered");
         assert!(commands.is_empty());
 
         let eth = lightning_transport::wire::instruments::ensure(&sym("ETH_USDT"));
-        remember_runtime_order(lightning_model::MarginKind::Cross, &live, 40, user, 100.0, 1.0, Side::Sell, sym("ETH_USDT"), 20, TimeInForce::GTC, None);
+        remember_runtime_order(false, lightning_model::MarginKind::Cross, &live, 40, user, 100.0, 1.0, Side::Sell, sym("ETH_USDT"), 20, TimeInForce::GTC, None);
         pending.insert(40, lightning_transport::OrderMeta {
             liq_price_ticks: 0,
             ..liquidation_order_meta(user, sym("ETH_USDT"), Side::Sell, 100, 1.0)
@@ -459,8 +508,8 @@ mod tests {
 
     #[test]
     fn runtime_meta_survives_until_terminal_remove() {
-        let cache = DashMap::new();
-        remember_runtime_order(
+        let cache = OrderIndex::default();
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             10,
@@ -488,8 +537,8 @@ mod tests {
 
     #[test]
     fn runtime_meta_remaps_client_id_to_engine_order_id() {
-        let cache = DashMap::new();
-        remember_runtime_order(
+        let cache = OrderIndex::default();
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             10,
@@ -517,8 +566,8 @@ mod tests {
 
     #[test]
     fn runtime_bump_filled_updates_accumulator() {
-        let cache = DashMap::new();
-        remember_runtime_order(
+        let cache = OrderIndex::default();
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -543,9 +592,9 @@ mod tests {
         use crate::exchange_config::ExchangeConfig;
         use lightning_domain::risk::RiskEngine;
 
-        let cache = DashMap::new();
+        let cache = OrderIndex::default();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -624,9 +673,9 @@ mod tests {
         use crate::exchange_config::ExchangeConfig;
         use lightning_domain::risk::{PositionSide, RiskEngine};
 
-        let cache = DashMap::new();
+        let cache = OrderIndex::default();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Isolated,
             &cache,
             5,
@@ -680,9 +729,9 @@ mod tests {
         use crate::exchange_config::ExchangeConfig;
         use lightning_domain::risk::RiskEngine;
 
-        let cache = DashMap::new();
+        let cache = OrderIndex::default();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -1192,7 +1241,7 @@ mod tests {
         assert_eq!(reply, None, "the first reply comes from the engine");
         let order_id = *state.pending_meta.iter().next().unwrap().key();
 
-        let events = spawn_return(&state, Arc::new(DashMap::new()));
+        let events = spawn_return(&state, Arc::new(OrderIndex::default()));
         events
             .send(OmsReturnEvent::order(OrderUpdateMsg {
                 kind: OrderUpdateKind::Rejected.code(),
@@ -1356,7 +1405,7 @@ mod tests {
                     s.user_tx.clone(),
                     s.risk_engine.clone(),
                     s.exchange_config.clone(),
-                    Arc::new(DashMap::new()),
+                    Arc::new(OrderIndex::default()),
                     HashMap::new(),
                     None,
                     None,
@@ -1489,7 +1538,7 @@ mod tests {
     /// The return worker of the OMS binary, fed by the returned sender.
     fn spawn_return(
         state: &AppState,
-        cache: Arc<DashMap<u64, OrderRuntimeMeta>>,
+        cache: Arc<crate::runtime::OrderIndex<OrderRuntimeMeta>>,
     ) -> crossbeam_channel::Sender<OmsReturnEvent> {
         let (events, rx) = crossbeam_channel::unbounded();
         let s = state.clone();
@@ -1534,9 +1583,9 @@ mod tests {
         let user = 7;
         let state = margin_state(user, 1_000);
         let child = 9_001_u64;
-        let cache = Arc::new(DashMap::new());
+        let cache = Arc::new(OrderIndex::default());
         // As preload_open_orders restores a pending GTC child.
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             child,
@@ -1622,9 +1671,9 @@ mod tests {
         let user = 7;
         let state = margin_state(user, 1_000);
         let (gtc, ioc) = (9_101_u64, 9_102_u64);
-        let cache = Arc::new(DashMap::new());
+        let cache = Arc::new(OrderIndex::default());
         // As preload_open_orders restores them (an IOC holds no margin).
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             gtc,
@@ -1637,7 +1686,7 @@ mod tests {
             TimeInForce::GTC,
             None,
         );
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             ioc,
@@ -1703,7 +1752,7 @@ mod tests {
         oms_command(&state, &locks, uid, BUY).await;
         let order_id = *state.pending_meta.iter().next().unwrap().key();
         assert_eq!(order_margin(&state, uid), BUY_MARGIN);
-        let cache = Arc::new(DashMap::new());
+        let cache = Arc::new(OrderIndex::default());
         let events = spawn_return(&state, cache.clone());
         let engine_order_id = 1_002;
         events
@@ -1760,9 +1809,9 @@ mod tests {
                 .risk_engine
                 .check_and_reserve_margin(user, BUY_MARGIN)
                 .unwrap();
-            let cache = Arc::new(DashMap::new());
+            let cache = Arc::new(OrderIndex::default());
             // As the desk boot preload restores it (every desk, every user).
-            remember_runtime_order(
+            remember_runtime_order(false,
                 lightning_model::MarginKind::Cross,
                 &cache,
                 order,
@@ -1890,8 +1939,8 @@ mod tests {
     async fn meta_less_reject_uses_the_runtime_time_in_force() {
         let user = 7;
         let state = margin_state(user, 1_000);
-        let cache = Arc::new(DashMap::new());
-        remember_runtime_order(
+        let cache = Arc::new(OrderIndex::default());
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             77,
@@ -1964,8 +2013,8 @@ mod tests {
         use lightning_domain::risk::RiskStatus;
         let user = 7;
         let state = margin_state(user, 1_000);
-        let cache = Arc::new(DashMap::new());
-        remember_runtime_order(
+        let cache = Arc::new(OrderIndex::default());
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             500,
@@ -2035,8 +2084,8 @@ mod tests {
             rules.maintenance_rate_bps,
             0,
         );
-        let cache = Arc::new(DashMap::new());
-        remember_runtime_order(
+        let cache = Arc::new(OrderIndex::default());
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             500,
@@ -2112,8 +2161,8 @@ mod tests {
     }
 
     /// Resting sell of the maker, as the entry path would have left it.
-    fn rest_maker_order(state: &AppState, cache: &DashMap<u64, OrderRuntimeMeta>) {
-        remember_runtime_order(
+    fn rest_maker_order(state: &AppState, cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>) {
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             cache,
             MAKER_ORDER,
@@ -2134,7 +2183,7 @@ mod tests {
 
     fn spawn_market_recv(
         state: &AppState,
-        cache: Arc<DashMap<u64, OrderRuntimeMeta>>,
+        cache: Arc<crate::runtime::OrderIndex<OrderRuntimeMeta>>,
         oms_mode: bool,
         public_market_data: bool,
         trades: crossbeam_channel::Receiver<lightning_transport::wire::sbe::TradeNotification>,
@@ -2240,7 +2289,7 @@ mod tests {
             let locks = crate::gateway_link::new_user_locks();
             oms_command(&state, &locks, TAKER, BUY).await;
             let order_id = *state.pending_meta.iter().next().unwrap().key();
-            let meta_cache = Arc::new(DashMap::new());
+            let meta_cache = Arc::new(OrderIndex::default());
             rest_maker_order(&state, &meta_cache);
 
             let (events, rx) = crossbeam_channel::unbounded();
@@ -2351,7 +2400,7 @@ mod tests {
         let locks = crate::gateway_link::new_user_locks();
         let (_, mut replies) = oms_command_with_replies(&state, &locks, TAKER, BUY).await;
         let order_id = *state.pending_meta.iter().next().unwrap().key();
-        let meta_cache = Arc::new(DashMap::new());
+        let meta_cache = Arc::new(OrderIndex::default());
         rest_maker_order(&state, &meta_cache);
         let fund_before = state
             .risk_engine
@@ -2556,7 +2605,7 @@ mod tests {
         let locks = crate::gateway_link::new_user_locks();
         oms_command(&state, &locks, TAKER, BUY).await;
         let order_id = *state.pending_meta.iter().next().unwrap().key();
-        let events = spawn_return(&state, Arc::new(DashMap::new()));
+        let events = spawn_return(&state, Arc::new(OrderIndex::default()));
         // (maker order, price, qty, trade id); quantities add up to 0.01.
         let sweep = [
             (501u64, 49_990.0, 0.003, 1u64),
@@ -2665,7 +2714,7 @@ mod tests {
             .insurance_fund_atoms
             .load(Ordering::Relaxed);
         let missing_before = fill_missing_trade_id_count();
-        let events = spawn_return(&state, Arc::new(DashMap::new()));
+        let events = spawn_return(&state, Arc::new(OrderIndex::default()));
         events
             .send(OmsReturnEvent::order(OrderUpdateMsg::taker_execution(
                 order_id,
@@ -2731,9 +2780,9 @@ mod tests {
         use lightning_domain::risk::RiskEngine;
         use lightning_transport::wire::ws_sbe;
 
-        let cache = DashMap::new();
+        let cache = OrderIndex::default();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -2823,9 +2872,9 @@ mod tests {
         use crate::exchange_config::ExchangeConfig;
         use lightning_domain::risk::RiskEngine;
 
-        let cache = DashMap::new();
+        let cache = OrderIndex::default();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -2838,7 +2887,7 @@ mod tests {
             TimeInForce::GTC,
             None,
         );
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             6,
@@ -2898,9 +2947,9 @@ mod tests {
         use crate::risk::account_push::tests::{connect, pushed};
         use lightning_domain::risk::RiskEngine;
 
-        let cache = DashMap::new();
+        let cache = OrderIndex::default();
         let symbol = sym("BTC_USDT");
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -2946,9 +2995,9 @@ mod tests {
     async fn desk_fills_leave_both_wallets_alone() {
         for public_market_data in [false, true] {
             let state = fill_state();
-            let meta_cache = Arc::new(DashMap::new());
+            let meta_cache = Arc::new(OrderIndex::default());
             rest_maker_order(&state, &meta_cache);
-            remember_runtime_order(
+            remember_runtime_order(false,
                 lightning_model::MarginKind::Cross,
                 &meta_cache,
                 600,
@@ -3018,8 +3067,8 @@ mod tests {
     async fn taker_fill_above_its_reservation_conserves_equity() {
         let user = 7;
         let state = margin_state(user, 1_000);
-        let cache = Arc::new(DashMap::new());
-        remember_runtime_order(
+        let cache = Arc::new(OrderIndex::default());
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             500,
@@ -3105,10 +3154,10 @@ mod tests {
     async fn fired_sell_trigger_filled_above_its_reservation_creates_no_equity() {
         let user = 7;
         let state = margin_state(user, 1_000);
-        let cache = Arc::new(DashMap::new());
+        let cache = Arc::new(OrderIndex::default());
         let order_id = 901;
         // As inject_trigger_order leaves it: reserved at mark − 5 %.
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             order_id,
@@ -3184,8 +3233,8 @@ mod tests {
     #[tokio::test]
     async fn maker_fill_above_its_reservation_conserves_equity() {
         let state = fill_state();
-        let cache = DashMap::new();
-        remember_runtime_order(
+        let cache = OrderIndex::default();
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             501,
@@ -3202,7 +3251,7 @@ mod tests {
             .risk_engine
             .check_and_reserve_margin(MAKER, BUY_MARGIN)
             .unwrap();
-        remember_runtime_order(
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             MAKER_ORDER,
@@ -3254,8 +3303,8 @@ mod tests {
 
     #[test]
     fn runtime_fill_consumes_only_remaining_order_margin() {
-        let cache = DashMap::new();
-        remember_runtime_order(
+        let cache = OrderIndex::default();
+        remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &cache,
             5,
@@ -3429,14 +3478,17 @@ mod tests {
             insert_order(&pg, order, user, lightning_model::OrderStatus::Open, ONE_USDT / 100, 0).await;
         }
         sqlx::query("UPDATE orders_active SET flags=5 WHERE id=$1").bind(iso).execute(&pg).await.unwrap();
-        let cache = DashMap::new();
+        let cache = OrderIndex::default();
         preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &cache).await.unwrap();
+        let mut restored = cache.ids(user);
+        restored.sort_unstable();
+        assert_eq!(restored.as_slice(), &[cross as u64, iso as u64]);
         let a = runtime_meta(&cache, cross as u64).unwrap();
         let b = runtime_meta(&cache, iso as u64).unwrap();
         assert_eq!((a.margin_mode, a.reduce_only), (lightning_model::MarginKind::Cross, false));
         assert_eq!((b.margin_mode, b.reduce_only, b.remaining_margin_atoms), (lightning_model::MarginKind::Isolated, true, 0));
         sqlx::query("UPDATE orders_active SET flags=0 WHERE id=$1").bind(iso).execute(&pg).await.unwrap();
-        let err = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &DashMap::new()).await.unwrap_err();
+        let err = preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &OrderIndex::default()).await.unwrap_err();
         assert!(err.to_string().contains("missing valid margin mode"));
         cleanup_boot_user(&pg, user).await;
     }
@@ -3459,7 +3511,7 @@ mod tests {
         )
         .await;
 
-        let cache = Arc::new(DashMap::new());
+        let cache = Arc::new(OrderIndex::default());
         preload_open_orders(&mut *pg.acquire().await.unwrap(), boot_shard(user), &cache)
             .await
             .unwrap();
@@ -3596,7 +3648,7 @@ mod tests {
         .await;
 
         let engine = lightning_domain::risk::RiskEngine::new();
-        let restored = DashMap::new();
+        let restored = OrderIndex::default();
         let shard = boot_shard(user);
         crate::risk::risk_persist::hydrate_with_pending_transfers(
             &engine,
@@ -3650,7 +3702,7 @@ mod tests {
         .await;
         insert_buy_trade(&pg, order, 49_000 * ONE_USDT, ONE_USDT / 100).await;
 
-        let restored = Arc::new(DashMap::new());
+        let restored = Arc::new(OrderIndex::default());
         preload_open_orders(
             &mut *pg.acquire().await.unwrap(),
             boot_shard(user),
@@ -3713,7 +3765,7 @@ mod tests {
             .unwrap();
         }
 
-        let restored = DashMap::new();
+        let restored = OrderIndex::default();
         let result = preload_open_orders(
             &mut *pg.acquire().await.unwrap(),
             boot_shard(user),
@@ -3754,8 +3806,8 @@ mod tests {
         let order = boot_order_id();
         let engine = lightning_domain::risk::RiskEngine::new();
         engine.initialize_account(user, 1_000 * ONE_USDT);
-        let pending = Arc::new(DashMap::new());
-        let live = DashMap::new();
+        let pending = Arc::new(OrderIndex::default());
+        let live = OrderIndex::default();
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol("BTC_USDT");
         let price_ticks = rules.price_to_ticks(50_000.0).unwrap();
         let qty_lots = rules.quantity_to_lots(0.01).unwrap();
@@ -3825,7 +3877,7 @@ mod tests {
         );
         assert_eq!(pending.get(&(order as u64)).unwrap().freeze_price, 50_000.0);
 
-        let restored = DashMap::new();
+        let restored = OrderIndex::default();
         preload_open_orders(
             &mut *pg.acquire().await.unwrap(),
             boot_shard(user),
@@ -3880,7 +3932,7 @@ mod tests {
 
         let counted = crate::runtime::orders::ORDERS_RESTORED_WITH_FULL_MARGIN
             .load(std::sync::atomic::Ordering::Relaxed);
-        let restored = DashMap::new();
+        let restored = OrderIndex::default();
         let result = preload_open_orders(
             &mut *pg.acquire().await.unwrap(),
             boot_shard(user),
@@ -3938,7 +3990,7 @@ mod tests {
         let error = preload_open_orders(
             &mut *pg.acquire().await.unwrap(),
             boot_shard(user),
-            &DashMap::new(),
+            &OrderIndex::default(),
         )
         .await
         .unwrap_err()
@@ -3996,7 +4048,7 @@ mod tests {
             shard.unwrap(),
             &transfers,
             &queue,
-            &DashMap::new(),
+            &OrderIndex::default(),
             false,
         )
         .await
@@ -4162,7 +4214,7 @@ mod tests {
             owner,
             &transfers,
             &queue,
-            &DashMap::new(),
+            &OrderIndex::default(),
             false,
         )
         .await
@@ -4410,8 +4462,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         hot_maps::HOT_MAP_CAPACITY
     };
     // Filled by the boot hydrate, from the same snapshot as the accounts.
-    let open_order_meta: std::sync::Arc<DashMap<u64, OrderRuntimeMeta>> =
-        std::sync::Arc::new(DashMap::with_capacity(hot_maps::HOT_MAP_CAPACITY));
+    let open_order_meta: std::sync::Arc<crate::runtime::OrderIndex<OrderRuntimeMeta>> =
+        std::sync::Arc::new(OrderIndex::with_capacity(hot_maps::HOT_MAP_CAPACITY));
     let forwarded_order_origin: std::sync::Arc<DashMap<u64, u16>> =
         std::sync::Arc::new(DashMap::with_capacity(forwarded_capacity));
     let forwarded_public_to_engine: std::sync::Arc<DashMap<u64, u64>> =
@@ -5297,7 +5349,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         liq_cmd_tx: Some(liq_cmd_tx),
         // Pre-sized so they do not rehash on the order threads (see hot_maps).
         live_orders: open_order_meta.clone(),
-        pending_meta: Arc::new(DashMap::with_capacity(hot_maps::PENDING_MAP_CAPACITY)),
+        pending_meta: Arc::new(OrderIndex::with_capacity(hot_maps::PENDING_MAP_CAPACITY)),
         pending_orders: Arc::new(DashMap::with_capacity(hot_maps::PENDING_MAP_CAPACITY)),
         last_depth: Arc::new(DashMap::new()),
         last_ticker: Arc::new(DashMap::new()),
@@ -5316,8 +5368,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
         risk_tiers,
         transfers,
     };
-    hot_maps::watch_growth("open_order_meta", open_order_meta.clone());
-    hot_maps::watch_growth("pending_meta", state.pending_meta.clone());
+    open_order_meta.watch_growth("open_order_meta");
+    state.pending_meta.watch_growth("pending_meta");
     hot_maps::watch_growth("pending_orders", state.pending_orders.clone());
     if !oms_mode {
         hot_maps::watch_growth("forwarded_order_origin", forwarded_order_origin.clone());

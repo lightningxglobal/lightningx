@@ -9,7 +9,7 @@ pub(crate) fn run_return_recv(
     user_tx: Arc<crate::entry::rest::UserTxRegistry>,
     risk_engine: Arc<lightning_domain::risk::RiskEngine>,
     exchange_config_recv: Arc<crate::exchange_config::ExchangeConfig>,
-    order_meta_cache: Arc<DashMap<u64, OrderRuntimeMeta>>,
+    order_meta_cache: Arc<crate::runtime::OrderIndex<OrderRuntimeMeta>>,
     recv_cf_resp_pubs: std::collections::HashMap<
         u16,
         lightning_transport::aeron::aeron_transport::CounterForwardPublisher,
@@ -22,7 +22,7 @@ pub(crate) fn run_return_recv(
     oms_return_rx: Option<crossbeam_channel::Receiver<OmsReturnEvent>>,
     oms_user_locks: Option<Arc<[crate::gateway_link::UserLock]>>,
     desk_user_locks: Option<Arc<[crate::gateway_link::UserLock]>>,
-    pending_meta: Arc<DashMap<u64, lightning_transport::OrderMeta>>,
+    pending_meta: Arc<crate::runtime::OrderIndex<lightning_transport::OrderMeta>>,
     pending_orders: Arc<
         DashMap<u64, tokio::sync::oneshot::Sender<lightning_transport::OrderUpdateMsg>>,
     >,
@@ -383,7 +383,7 @@ pub(crate) fn run_return_recv(
                         // stored at NewOrder/BatchNewOrder time so cancel
                         // releases use the right amount. side/symbol/qty
                         // unchanged.
-                        remember_runtime_order(
+                        remember_runtime_order(meta_ref.terms.flags.reduce_only(),
                             meta_ref.terms.flags.margin_mode().expect("admitted order mode"),
                             &order_meta_cache,
                             order_id,
@@ -398,10 +398,9 @@ pub(crate) fn run_return_recv(
                         );
                         // remember_runtime_order always zeros liq_price_ticks;
                         // restore it so on_fill settles the user at the correct price.
-                        if meta_ref.liq_price_ticks != 0 || meta_ref.terms.flags.reduce_only() {
+                        if meta_ref.liq_price_ticks != 0 {
                             if let Some(mut entry) = order_meta_cache.get_mut(&order_id) {
                                 entry.liq_price_ticks = meta_ref.liq_price_ticks;
-                                entry.reduce_only = meta_ref.terms.flags.reduce_only();
                             }
                         }
                     }
@@ -1392,7 +1391,7 @@ mod tests {
             persist,
             risk,
             &crate::exchange_config::ExchangeConfig::new(),
-            &DashMap::new(),
+            &OrderIndex::default(),
         );
     }
 }

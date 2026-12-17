@@ -7,7 +7,7 @@ pub(crate) fn run_market_recv(
     public_trade_rx: Option<
         crossbeam_channel::Receiver<lightning_transport::wire::sbe::TradeNotification>,
     >,
-    order_meta_cache_pub: Arc<DashMap<u64, OrderRuntimeMeta>>,
+    order_meta_cache_pub: Arc<crate::runtime::OrderIndex<OrderRuntimeMeta>>,
     desk_id: u64,
     oms_mode: bool,
     persist_pub_pub: Arc<

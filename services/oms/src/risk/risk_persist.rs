@@ -290,7 +290,7 @@ pub(crate) async fn hydrate_with_pending_transfers(
     pool: &sqlx::PgPool,
     shard: Option<(u16, u16)>,
     owner: (u16, u16),
-    open_orders: &dashmap::DashMap<u64, crate::runtime::OrderRuntimeMeta>,
+    open_orders: &crate::runtime::OrderIndex<crate::runtime::OrderRuntimeMeta>,
     external_adl: bool,
 ) -> anyhow::Result<(
     HydrateStats,
@@ -449,11 +449,7 @@ async fn hydrate_on(
                 leverage,
             },
         );
-        engine
-            .symbol_position_index
-            .entry(lightning_transport::wire::instruments::id_of(&symbol))
-            .or_default()
-            .insert((user_id, key.2));
+        engine.index_position(key);
         engine
             .symbol_oi_lots
             .entry(lightning_transport::wire::instruments::id_of(&symbol))
@@ -640,6 +636,7 @@ mod tests {
         let engine = RiskEngine::new();
         let instrument = lightning_transport::wire::instruments::ensure(&SYM);
         hydrate_on(&engine, &mut tx, None).await.unwrap();
+        assert_eq!(engine.held_positions(910021).as_slice(), &[(instrument, lightning_model::MarginKind::Cross)]);
         let held = engine.positions.get(&engine.legacy_key(910021, instrument)).unwrap();
         let r = held.liquidation_remainder.unwrap();
         assert_eq!((r.order_id, r.qty_lots), (99, 4));

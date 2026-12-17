@@ -10,7 +10,7 @@ pub(crate) fn db_batch_settle_trade(
     persist_pub: &impl PersistSink,
     risk_engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     exchange_config_pdc: &std::sync::Arc<crate::exchange_config::ExchangeConfig>,
-    runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
+    runtime_meta_cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     user_locks: Option<&[crate::gateway_link::UserLock]>,
 ) {
     // Frames are staged while the makers' locks are held and handed to
@@ -39,7 +39,7 @@ fn settle_staged(
     persist_pub: &SettlementStagedFrames,
     risk_engine: &std::sync::Arc<lightning_domain::risk::RiskEngine>,
     exchange_config_pdc: &std::sync::Arc<crate::exchange_config::ExchangeConfig>,
-    runtime_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
+    runtime_meta_cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     user_locks: Option<&[crate::gateway_link::UserLock]>,
 ) {
     // PR5d: in-memory settlement, no PG.

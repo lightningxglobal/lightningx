@@ -11,7 +11,6 @@
 use std::time::Duration;
 
 use crossbeam_queue::ArrayQueue;
-use dashmap::DashMap;
 use lightning_domain::risk::RiskEngine;
 use lightning_model::TransferStatus;
 use lightning_storage::pg::transfer_repository::{TransferRepository, TransferRow};
@@ -70,7 +69,7 @@ pub(crate) async fn hydrate_and_redeliver(
     owner: (u16, u16),
     transfers: &TransferService,
     queue: &ArrayQueue<PersistFrame>,
-    open_orders: &DashMap<u64, OrderRuntimeMeta>,
+    open_orders: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     external_adl: bool,
 ) -> anyhow::Result<HydrateStats> {
     let (stats, pending) =
@@ -242,7 +241,7 @@ mod tests {
             shard.unwrap(),
             &transfers,
             &queue,
-            &DashMap::new(),
+            &crate::runtime::OrderIndex::default(),
             false,
         )
         .await
@@ -300,10 +299,10 @@ mod tests {
         let queue = ArrayQueue::new(16);
         let transfers = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let refused = hydrate_and_redeliver(&RiskEngine::new(), &pg, Some(owner), owner,
-            &transfers, &queue, &DashMap::new(), false).await.unwrap_err();
+            &transfers, &queue, &crate::runtime::OrderIndex::default(), false).await.unwrap_err();
         assert!(refused.to_string().contains("unposted committed ADL legs require external ADL"));
         assert!(queue.is_empty(), "a mode that could apply local ADL must stop before transfers");
-        hydrate_and_redeliver(&engine, &pg, Some(owner), owner, &transfers, &queue, &DashMap::new(), true)
+        hydrate_and_redeliver(&engine, &pg, Some(owner), owner, &transfers, &queue, &crate::runtime::OrderIndex::default(), true)
             .await.unwrap();
         let hold = engine.adl_reservation(user).expect("the next shard owner must protect the unposted leg");
         assert_eq!(hold.mode, lightning_model::MarginKind::Isolated);
@@ -426,7 +425,7 @@ mod tests {
         let transfers =
             TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let (_, pending) =
-            hydrate_with_pending_transfers(&engine, &pg, shard, shard.unwrap(), &DashMap::new(), false)
+            hydrate_with_pending_transfers(&engine, &pg, shard, shard.unwrap(), &crate::runtime::OrderIndex::default(), false)
                 .await
                 .unwrap();
         assert_eq!(

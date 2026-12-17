@@ -342,8 +342,7 @@ impl AppState {
             // Ordinary WS and REST orders never scan the books. Only a restricted
             // close must also rule out live orders with zero remaining margin.
             if s.risk_engine.accounts.get(&user_id).is_some_and(|a| a.close_only || a.max_leverage.is_some())
-                && (s.pending_meta.iter().any(|m| m.user_id == user_id && m.symbol == sym16 && m.terms.flags.margin_mode() == Some(mode))
-                    || s.live_orders.iter().any(|m| m.user_id == user_id && m.symbol == sym16 && m.margin_mode == mode)) {
+                && (s.pending_meta.has_leg(user_id, sym16, mode) || s.live_orders.has_leg(user_id, sym16, mode)) {
                 return Err(OrderReason::AccountRestricted);
             }
             match s.risk_engine.check_reduce_only_for((user_id, instrument, mode), engine_side, lots) {
@@ -390,10 +389,8 @@ impl AppState {
             s.risk_engine.reserve_close_for((user_id, instrument, mode), id, engine_side, lots)?;
             // A normal order can trade first and invalidate a resting close. Check
             // after reserving lots, paired with the sender's check after insertion.
-            if s.live_orders.iter().any(|m| m.user_id == user_id && m.symbol == sym16
-                && m.margin_mode == mode && m.side == engine_side && !m.reduce_only)
-                || s.pending_meta.iter().any(|m| m.user_id == user_id && m.symbol == sym16
-                    && m.terms.flags.margin_mode() == Some(mode) && m.side == engine_side && !m.terms.flags.reduce_only()) {
+            if s.pending_meta.conflicts(user_id, sym16, mode, engine_side)
+                || s.live_orders.conflicts(user_id, sym16, mode, engine_side) {
                 s.risk_engine.release_close(user_id, id, None);
                 return Err(OrderReason::ReduceOnlyWouldIncrease);
             }
@@ -761,38 +758,8 @@ async fn cancel_all_orders(
         return e.into_response();
     }
 
-    let order_ids: Vec<i64> = {
-        let query_str = if symbol_filter.is_some() {
-            "SELECT id FROM orders_active_readable
-             WHERE user_id = $1 AND symbol = $2 AND status IN (1, 2, 3)"
-        } else {
-            "SELECT id FROM orders_active_readable
-             WHERE user_id = $1 AND status IN (1, 2, 3)"
-        };
-        let mut q = sqlx::query_scalar::<_, i64>(query_str).bind(user_id);
-        if let Some(ref sym) = symbol_filter {
-            q = q.bind(sym);
-        }
-        match q.fetch_all(s.db.as_ref()).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": e.to_string()})),
-                )
-                    .into_response();
-            }
-        }
-    };
-
-    if order_ids.is_empty() {
-        return (StatusCode::OK, Json(json!({"canceled_count": 0}))).into_response();
-    }
-
-    // ── Aeron mode: batch-cancel in the engine; fund release via CancelConfirmed ─
     let aeron_cmd_tx = &s.aeron_cmd_tx;
-    let reqs: smallvec::SmallVec<[_; 64]> = order_ids.into_iter()
-        .filter_map(|id| s.cancel_route(user_id, id)).collect();
+    let reqs = s.cancel_routes(user_id, symbol_filter.as_deref());
     if reqs.is_empty() {
         return (StatusCode::OK, Json(json!({"canceled_count": 0}))).into_response();
     }

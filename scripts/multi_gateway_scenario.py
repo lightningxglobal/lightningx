@@ -112,7 +112,8 @@ async def run(ports, tokens, output, children, sql, wait_for, restart_owner):
                 raise AssertionError("another user canceled a pending order")
             except HTTPError as error:
                 assert error.code in (403, 404)
-            http(7, 5, "DELETE", f"?order_id={http_oid}")
+            assert http(7, 5, "DELETE", "?symbol=BTC_USDT")["submitted_count"] == 1
+            print("Verified cross-gateway bulk cancel while pg-writer stopped")
             assert (await expect(c, 6))[9] == 5
         finally:
             writer.send_signal(signal.SIGCONT)

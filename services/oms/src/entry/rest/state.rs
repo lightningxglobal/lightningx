@@ -219,19 +219,31 @@ pub type PersistPubHandle = std::sync::Arc<
 >;
 
 impl AppState {
+    pub(crate) fn cancel_routes(&self, user: i64, symbol: Option<&str>)
+        -> smallvec::SmallVec<[lightning_transport::RoutedCancel; 64]> {
+        if symbol.is_some_and(|s| s.is_empty() || s.len() > 16 || s.as_bytes().contains(&0)) {
+            return smallvec::SmallVec::new();
+        }
+        // The sender registers live before the return thread removes pending.
+        let mut ids = self.pending_meta.ids(user);
+        ids.extend(self.live_orders.ids(user));
+        ids.sort_unstable();
+        ids.dedup();
+        let instrument = symbol.map(|s| lightning_transport::wire::instruments::id_of(&lightning_transport::pack_str16(s)));
+        ids.into_iter().filter_map(|id| self.cancel_route(user, id as i64))
+            .filter(|req| instrument.is_none_or(|id| id == req.instrument_id)).collect()
+    }
+
     pub(crate) fn cancel_route(&self, user: i64, order: i64) -> Option<lightning_transport::RoutedCancel> {
         let id = u64::try_from(order).ok().filter(|id| *id != 0)?;
+        let pending = self.pending_meta.get(&id).map(|m| (m.user_id, m.symbol));
         let symbol = if let Some(meta) = self.live_orders.get(&id) {
-            if meta.user_id != user || meta.filled >= meta.quantity {
-                return None;
-            }
+            if meta.user_id != user || meta.filled >= meta.quantity { return None; }
             meta.symbol
         } else {
-            let meta = self.pending_meta.get(&id)?;
-            if meta.user_id != user {
-                return None;
-            }
-            meta.symbol
+            let (owner, symbol) = pending?;
+            if owner != user { return None; }
+            symbol
         };
         let instrument_id = lightning_transport::wire::instruments::id_of(&symbol);
         (instrument_id != 0).then_some(lightning_transport::RoutedCancel {
@@ -245,7 +257,7 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn seed_cancel_order(&self, user: i64, id: u64, symbol: &str) -> u16 {
         let symbol = lightning_transport::wire::persist_event::pack_str(symbol);
-        crate::runtime::remember_runtime_order(
+        crate::runtime::remember_runtime_order(false,
             lightning_model::MarginKind::Cross,
             &self.live_orders, id, user, 0.0, 1.0, lightning_model::Side::Buy,
             symbol, 0, lightning_model::TimeInForce::GTC, None,
@@ -297,9 +309,9 @@ pub struct AppState {
     /// The spin thread gives these orders a publication turn ahead of normal flow.
     pub liq_cmd_tx: Option<Arc<crate::runtime::PriorityOrders>>,
     /// Shared with the matching return path. Only live, owned orders can be canceled.
-    pub(crate) live_orders: Arc<DashMap<u64, crate::runtime::OrderRuntimeMeta>>,
+    pub(crate) live_orders: Arc<crate::runtime::OrderIndex<crate::runtime::OrderRuntimeMeta>>,
     /// Pending order metadata stored by WS fast path until Aeron event loop handles DB+freeze.
-    pub pending_meta: Arc<DashMap<u64, OrderMeta>>,
+    pub(crate) pending_meta: Arc<crate::runtime::OrderIndex<OrderMeta>>,
     /// Pending REST order responses: order_id → oneshot sender (desk_server mode only).
     pub pending_orders: Arc<DashMap<u64, oneshot::Sender<OrderUpdateMsg>>>,
     /// Last known depth per symbol stored as SBE DEPTH_MSG bytes. REST endpoints
@@ -389,8 +401,8 @@ pub(crate) fn test_state(user_id: i64) -> AppState {
         aeron_cmd_tx: Arc::new(crossbeam_queue::ArrayQueue::new(16)),
         counter_forward_tx: None,
         liq_cmd_tx: None,
-        live_orders: Arc::new(DashMap::new()),
-        pending_meta: Arc::new(DashMap::new()),
+        live_orders: Arc::new(Default::default()),
+        pending_meta: Arc::new(Default::default()),
         pending_orders: Arc::new(DashMap::new()),
         last_depth: Arc::new(DashMap::new()),
         last_ticker: Arc::new(DashMap::new()),

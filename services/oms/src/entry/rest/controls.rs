@@ -255,7 +255,7 @@ mod tests {
             install(&s.risk_engine, user, true, Some(3));
             let symbol = pack_str16("BTC_USDT");
             lightning_transport::wire::instruments::ensure(&symbol);
-            crate::runtime::remember_runtime_order(lightning_model::MarginKind::Cross, &s.live_orders, user as u64, user, 0.0, 1.0,
+            crate::runtime::remember_runtime_order(false, lightning_model::MarginKind::Cross, &s.live_orders, user as u64, user, 0.0, 1.0,
                 Side::Buy, symbol, 0, TimeInForce::GTC, None);
         }
         assert!(!drained(&s, 7, true));

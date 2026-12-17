@@ -67,17 +67,31 @@ impl RiskEngine {
             .or_insert_with(|| AccountRiskState::new(user_id, 0));
     }
 
-    /// The symbols the user holds a position in, from the per-symbol
-    /// holder index (kept with the positions map by `on_fill` and the
-    /// hydrate): O(symbols), not a walk over every user's positions. Only
-    /// the index's guards are held while it runs.
-    pub(super) fn held_positions(&self, user_id: i64) -> SmallVec<[(u16, MarginKind); 8]> {
-        self.symbol_position_index
-            .iter()
-            .flat_map(|holders| MarginKind::ALL.into_iter().filter_map(move |mode| {
-                holders.contains(&(user_id, mode)).then_some((*holders.key(), mode))
-            }))
-            .collect()
+    /// Snapshot only this account's keys, releasing the index before position reads.
+    pub fn held_positions(&self, user: i64) -> SmallVec<[(u16, MarginKind); 8]> {
+        self.user_positions.get(&user).map(|keys| keys.clone()).unwrap_or_default()
+    }
+
+    /// Called for new positions and by the OMS snapshot loader.
+    pub fn index_position(&self, (user, symbol, mode): super::PositionKey) {
+        if self.symbol_position_index.entry(symbol).or_default().insert((user, mode)) {
+            let mut keys = self.user_positions.entry(user).or_default();
+            if let Err(i) = keys.binary_search(&(symbol, mode)) {
+                keys.insert(i, (symbol, mode));
+            }
+        }
+    }
+
+    pub(super) fn unindex_position(&self, (user, symbol, mode): super::PositionKey) {
+        if let Some(mut holders) = self.symbol_position_index.get_mut(&symbol) {
+            holders.remove(&(user, mode));
+        }
+        self.user_positions.remove_if_mut(&user, |_, keys| {
+            if let Ok(i) = keys.binary_search(&(symbol, mode)) {
+                keys.remove(i);
+            }
+            keys.is_empty()
+        });
     }
 
     /// The scale of the symbol's mark if it may be used for transfers out

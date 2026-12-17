@@ -92,12 +92,14 @@ impl RiskEngine {
         let lazy_feed = self.feed_marks.get().filter(|_| self.lazy_valuation())
             .zip(self.lazy_symbols.get());
         let now_ms = lazy_feed.map(|(feed, _)| feed.clock.timestamp(Instant::now()));
-        let held: SmallVec<[(u16, MarginKind, i64); 16]> = match lazy_feed {
-            Some((_, symbols)) => symbols.iter().flat_map(|&(symbol, scale)|
-                MarginKind::ALL.map(|mode| (symbol, mode, scale))).collect(),
-            None => self.held_positions(uid).into_iter().map(|(symbol, mode)| (symbol, mode, 0)).collect(),
-        };
-        for (symbol, mode, scale) in held {
+        for (symbol, mode) in self.held_positions(uid) {
+            let scale = match lazy_feed {
+                Some((_, symbols)) => match symbols.get(&symbol) {
+                    Some(scale) => *scale,
+                    None => return Some(RiskStatus::LiquidationPending),
+                },
+                None => 0,
+            };
             let Some(p) = self.positions.get(&(uid, symbol, mode)).map(|p| p.clone()) else { continue };
             held_any = true;
             let mark = match lazy_feed {
@@ -702,34 +704,21 @@ impl RiskEngine {
             })
             .collect();
 
-        // Pass 2: scan positions for UIDs newly entering LiquidationPending.
-        let liq_uids: Vec<i64> = updates
-            .iter()
-            .filter(|u| {
-                u.new_status == RiskStatus::LiquidationPending
-                    && u.old_status != RiskStatus::LiquidationPending
-            })
-            .map(|u| u.user_id)
-            .collect();
-
-        let to_liquidate: Vec<super::super::types::LiquidationEvent> = if liq_uids.is_empty() {
-            Vec::new()
-        } else {
-            let mut liq_uids = liq_uids;
-            liq_uids.sort_unstable();
-            self.positions
-                .iter()
-                .filter(|e| liq_uids.binary_search(&e.key().0).is_ok())
-                .map(|e| super::super::types::LiquidationEvent {
-                    user_id: e.key().0,
-                    instrument_id: e.key().1,
-                    margin_mode: e.key().2,
-                    side: e.value().side,
-                    qty_lots: e.value().qty_lots,
-                    liq_price_ticks: e.value().liquidation_price_ticks,
-                })
-                .collect()
-        };
+        // Only visit positions belonging to accounts entering liquidation.
+        let mut to_liquidate = Vec::new();
+        for update in &updates {
+            if update.new_status != RiskStatus::LiquidationPending || update.old_status == RiskStatus::LiquidationPending {
+                continue;
+            }
+            let user_id = update.user_id;
+            for (instrument_id, margin_mode) in self.held_positions(user_id) {
+                let Some(p) = self.positions.get(&(user_id, instrument_id, margin_mode)) else { continue };
+                to_liquidate.push(super::super::types::LiquidationEvent {
+                    user_id, instrument_id, margin_mode, side: p.side, qty_lots: p.qty_lots,
+                    liq_price_ticks: p.liquidation_price_ticks,
+                });
+            }
+        }
 
         // Pass 3: apply status updates one at a time (no iter_mut).
         // Compare-and-swap: only update if status hasn't been changed by on_fill

@@ -9,25 +9,7 @@ pub(crate) async fn bulk_cancel(
     symbol: Option<&str>,
     state: &AppState,
 ) -> usize {
-    let rows: Vec<i64> = match symbol {
-        Some(sym) => sqlx::query_scalar(
-            "SELECT id FROM orders_active_readable
-             WHERE user_id=$1 AND symbol=$2 AND status IN (1, 2, 3)",
-        )
-        .bind(user_id)
-        .bind(sym),
-        None => sqlx::query_scalar(
-            "SELECT id FROM orders_active_readable
-             WHERE user_id=$1 AND status IN (1, 2, 3)",
-        )
-        .bind(user_id),
-    }
-    .fetch_all(state.db.as_ref())
-    .await
-    .unwrap_or_default();
-
-    let reqs: smallvec::SmallVec<[_; 64]> = rows.into_iter()
-        .filter_map(|id| state.cancel_route(user_id, id)).collect();
+    let reqs = state.cancel_routes(user_id, symbol);
     let count = reqs.len();
     if count != 0 && state.aeron_cmd_tx.push(lightning_transport::AeronCmd::BatchCancel(reqs)).is_ok() {
         count
@@ -51,8 +33,6 @@ pub(super) async fn ws_cancel_symbol(
             state.desk_id,
         )));
     }
-    // Run in background so the WS handler is not blocked on DB operations.
-    // This lets queued place_order messages be processed immediately.
     let state2 = state.clone();
     let sym2 = symbol.clone();
     tokio::spawn(async move {

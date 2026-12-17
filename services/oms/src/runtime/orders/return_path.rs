@@ -106,7 +106,7 @@ impl OmsReturnEvent {
 }
 
 pub(crate) fn oms_cancel_waits_for_fill(
-    cache: &DashMap<u64, OrderRuntimeMeta>,
+    cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     msg: &OrderUpdateMsg,
 ) -> bool {
     let order_id = msg.order_id;
@@ -140,7 +140,7 @@ pub(crate) fn oms_cancel_waits_for_fill(
 /// on its way on a separate stream. Actual cancel commands get client id
 /// zero. Keep explicit terminal updates and the pending-trigger recovery cancel.
 pub(crate) fn oms_ignores_unconfirmed_cancel(
-    cache: &DashMap<u64, OrderRuntimeMeta>,
+    cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     engine: &lightning_domain::risk::RiskEngine,
     msg: &OrderUpdateMsg,
 ) -> bool {

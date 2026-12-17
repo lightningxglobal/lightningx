@@ -421,7 +421,42 @@ fn run_order_receiver(
     }
 }
 
+#[test]
+fn subscription_change_only_invalidates_queued_events_for_that_user_and_channel() {
+    let mut pending = RevokedEvents::default();
+    pending.revoke(7, 1, 4);
+    pending.revoke(7, ALL_CHANNELS, 6);
+    assert!(pending.skip(7, 2, 3));
+    assert!(!pending.skip(7, 1, 3));
+    assert!(!pending.skip(8, 2, 3));
+    assert!(!pending.skip(7, 2, 4));
+}
+
+// Queue sequence is local to one gateway. Revocation covers packets already
+// queued, even if a new subscription arrives before the queue drains.
+#[derive(Default)]
+struct RevokedEvents {
+    until: HashMap<i64, [u64; 8]>,
+}
+
+impl RevokedEvents {
+    fn revoke(&mut self, user: i64, mask: u8, end: u64) {
+        if mask == ALL_CHANNELS { return; }
+        let limits = self.until.entry(user).or_default();
+        for (i, limit) in limits.iter_mut().enumerate() {
+            if mask & (1 << i) == 0 { *limit = end; }
+        }
+    }
+
+    fn skip(&self, user: i64, bit: u8, seq: u64) -> bool {
+        self.until.get(&user).is_some_and(|limits|
+            bit != 0 && seq < limits[bit.trailing_zeros() as usize])
+    }
+}
+
 struct GatewayOutput {
+    head: u64,
+    revoked: RevokedEvents,
     publication: OmsPublication,
     pending: VecDeque<Packet>,
     epoch: Option<u64>,
@@ -431,6 +466,19 @@ struct GatewayOutput {
 }
 
 impl GatewayOutput {
+    fn pop(&mut self) {
+        let packet = self.pending.pop_front().unwrap();
+        // The subscription ACK follows all affected packets. Retire its
+        // cutoff even if traffic on this gateway never stops.
+        if packet.kind == FrameKind::SubscriptionApplied && !self.revoked.until.is_empty() {
+            let user = packet.route.user_id();
+            if self.revoked.until.get(&user).is_some_and(|limits| limits.iter().all(|&n| n <= self.head)) {
+                self.revoked.until.remove(&user);
+            }
+        }
+        self.head += 1;
+    }
+
     fn enqueue(&mut self, packet: Packet) {
         if self.pending.len() >= REPLY_QUEUE {
             self.overflow = true;
@@ -442,6 +490,7 @@ impl GatewayOutput {
     fn reset(&mut self) {
         self.publication.discard_partial();
         self.pending.clear();
+        self.revoked.until.clear();
         self.epoch = None;
         self.generation = self.generation.wrapping_add(1);
         self.overflow = false;
@@ -464,6 +513,8 @@ fn run_reply_sender(
                     GatewayOutput {
                         publication,
                         pending: VecDeque::new(),
+                        head: 0,
+                        revoked: RevokedEvents::default(),
                         epoch: None,
                         last_seen: Instant::now(),
                         generation: std::time::SystemTime::now()
@@ -511,6 +562,13 @@ fn run_reply_sender(
                 let Some(packet) = output.pending.front() else {
                     break;
                 };
+                if !output.revoked.until.is_empty() && packet.kind == FrameKind::UserEvent
+                    && output.revoked.skip(packet.route.user_id(), channel(&packet.payload), output.head) {
+                    output.publication.discard_partial();
+                    output.pop();
+                    did_work = true;
+                    continue;
+                }
                 let frame = Frame::new(packet.kind, packet.route, &packet.payload)?
                     .with_trace_id(packet.trace_id);
                 match output.publication.publish(&frame) {
@@ -528,7 +586,7 @@ fn run_reply_sender(
                                 "private_delivery"
                             );
                         }
-                        output.pending.pop_front();
+                        output.pop();
                         did_work = true;
                     }
                     Err(
@@ -609,12 +667,9 @@ fn run_reply_sender(
                         continue;
                     }
                     subscriptions.refresh(route.user_id(), &registry, &replies);
-                    // Remove unsent events before acknowledging the new mask.
-                    output.pending.retain(|p| {
-                        p.kind != FrameKind::UserEvent
-                            || p.route.user_id() != route.user_id()
-                            || channel(&p.payload) & mask != 0
-                    });
+                    if !output.pending.is_empty() {
+                        output.revoked.revoke(route.user_id(), mask, output.head + output.pending.len() as u64);
+                    }
                     reply
                         .payload
                         .extend_from_slice(&output.generation.to_le_bytes());

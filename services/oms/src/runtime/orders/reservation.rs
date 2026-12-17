@@ -34,8 +34,8 @@ pub(crate) fn release_rejected_reservation(
 /// reached the engine: undone as if the engine had rejected it.
 pub(crate) fn refuse_unpublished_order(
     order_id: u64,
-    pending_meta: &DashMap<u64, lightning_transport::OrderMeta>,
-    order_meta_cache: &DashMap<u64, OrderRuntimeMeta>,
+    pending_meta: &crate::runtime::OrderIndex<lightning_transport::OrderMeta>,
+    order_meta_cache: &crate::runtime::OrderIndex<OrderRuntimeMeta>,
     risk_engine: &lightning_domain::risk::RiskEngine,
     persist: &impl PersistSink,
     reason: OrderReason,

@@ -375,20 +375,10 @@ impl RiskEngine {
         // Seed mark_prices with entry price the first time any position opens.
         self.mark_prices.entry(symbol).or_insert(fill_price_ticks);
 
-        // Maintain symbol_position_index for Phase 3 mark-price scan.
-        // HashSet insert/remove are O(1) — safe on recv-spin hot path.
-        let has_open = self
-            .positions
-            .get(&key)
-            .map(|p| p.qty_lots > 0)
-            .unwrap_or(false);
-        if has_open {
-            self.symbol_position_index
-                .entry(symbol)
-                .or_default()
-                .insert((user_id, mode));
-        } else if let Some(mut idx) = self.symbol_position_index.get_mut(&symbol) {
-            idx.remove(&(user_id, mode));
+        if self.positions.contains_key(&key) {
+            self.index_position(key);
+        } else {
+            self.unindex_position(key);
         }
         realized_pnl_cents
     }

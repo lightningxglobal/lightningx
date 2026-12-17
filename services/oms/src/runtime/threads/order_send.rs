@@ -34,11 +34,11 @@ fn publish_cancel(
 pub(crate) fn run_order_send(
     thread_name_send: String,
     oms_mode: bool,
-    order_meta_cache: Arc<DashMap<u64, OrderRuntimeMeta>>,
+    order_meta_cache: Arc<crate::runtime::OrderIndex<OrderRuntimeMeta>>,
     pending_orders: Arc<
         DashMap<u64, tokio::sync::oneshot::Sender<lightning_transport::OrderUpdateMsg>>,
     >,
-    pending_meta: Arc<DashMap<u64, lightning_transport::OrderMeta>>,
+    pending_meta: Arc<crate::runtime::OrderIndex<lightning_transport::OrderMeta>>,
     risk_engine_send: Arc<lightning_domain::risk::RiskEngine>,
     user_tx: Arc<crate::entry::rest::UserTxRegistry>,
     persist_local_rejection: Arc<
@@ -120,7 +120,7 @@ pub(crate) fn run_order_send(
                     let Some(mode) = pending_meta.get(&coid).and_then(|m| m.terms.flags.margin_mode()) else {
                         break 'publish OrderReason::InvalidOrderType;
                     };
-                    remember_runtime_order(
+                    remember_runtime_order(req.reduce_only != 0,
                         mode,
                         &order_meta_cache,
                         coid,
@@ -135,11 +135,7 @@ pub(crate) fn run_order_send(
                         // Recorded from the placement meta on ACCEPTED.
                         None,
                     );
-                    if req.reduce_only != 0 {
-                        if let Some(mut m) = order_meta_cache.get_mut(&coid) {
-                            m.reduce_only = true;
-                        }
-                    } else if conflicts(uid as i64, &req.symbol, mode, side) {
+                    if req.reduce_only == 0 && conflicts(uid as i64, &req.symbol, mode, side) {
                         break 'publish OrderReason::ReduceOnlyWouldIncrease;
                     }
                     // A failed claim has not entered matching. Refuse it locally
@@ -251,7 +247,7 @@ pub(crate) fn run_order_send(
                 let sym_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
                 let Some((liq_ticks, mode)) = pending_meta.get(&order_id)
                     .and_then(|m| Some((m.liq_price_ticks, m.terms.flags.margin_mode()?))) else { continue };
-                remember_runtime_order(
+                remember_runtime_order(false,
                     mode,
                     &order_meta_cache,
                     order_id,
@@ -457,7 +453,7 @@ pub(crate) fn run_order_send(
                         reject(reason);
                         continue;
                     }
-                    remember_runtime_order(
+                    remember_runtime_order(false,
                         mode,
                         &order_meta_cache,
                         order_id,

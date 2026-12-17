@@ -149,8 +149,8 @@ impl RiskEngine {
         account.adl_reservation = None;
         drop(account);
 
-        if lots == 0 && let Some(mut holders) = self.symbol_position_index.get_mut(&symbol) {
-            holders.remove(&(user, key.2));
+        if lots == 0 {
+            self.unindex_position(key);
         }
         if let Some(open_interest) = self.symbol_oi_lots.get(&symbol) {
             open_interest.fetch_sub(closed, Ordering::Relaxed);
@@ -263,6 +263,7 @@ mod tests {
         assert!(engine.install_adl_receipt(HOLD, receipt, (0, 0, 0), rules).is_some());
         assert!(!engine.positions.contains_key(&engine.legacy_key(USER, BTC)));
         assert!(engine.symbol_position_index.get(&BTC).unwrap().is_empty());
+        assert!(engine.held_positions(USER).is_empty());
         assert_eq!(engine.symbol_oi_lots.get(&BTC).unwrap().load(Ordering::Relaxed), 0);
         let account = engine.accounts.get(&USER).unwrap();
         assert_eq!((account.equity, account.used_margin, account.unrealized_pnl), (0, 0, 0));

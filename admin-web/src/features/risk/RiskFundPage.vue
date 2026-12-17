@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OmsAccount from '../accounts/OmsAccount.vue'
 import AccountRecords from '../accounts/AccountRecords.vue'
 import { useSessionStore } from '../../stores/session.ts'
 import FinancialReconciliationBlock from './FinancialReconciliationBlock.vue'
@@ -8,6 +9,7 @@ const session = useSessionStore()
 </script>
 
 <template>
+  <OmsAccount v-if="session.hasAny(['risk.read'])" />
   <AccountRecords
     v-if="session.hasAny(['risk.read'])"
     funds

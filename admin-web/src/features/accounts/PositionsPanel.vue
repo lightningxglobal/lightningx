@@ -17,7 +17,8 @@ const STALE_MS = '60000'
 const p = props.positions
 const status = computed(() => p.status.value)
 const reason = computed(() => p.data.value?.unavailable ?? '')
-const stale = (r: AccountPositionRow): boolean => compareDecimal(r.mark_age_ms, STALE_MS) === 1
+const mode = (r: AccountPositionRow) => 'margin_mode' in r && typeof r.margin_mode === 'string' ? r.margin_mode : ''
+const stale = (r: AccountPositionRow): boolean => !!r.mark_age_ms && compareDecimal(r.mark_age_ms, STALE_MS) === 1
 const noMark = (r: AccountPositionRow): boolean => r.mark_price === '' || compareDecimal(r.mark_price, '0') === 0
 const cols = ['instrument', 'qty', 'cost', 'mark', 'age', 'upl', 'mm', 'liq'] as const
 </script>
@@ -120,10 +121,10 @@ const cols = ['instrument', 'qty', 'cost', 'mark', 'age', 'upl', 'mm', 'liq'] as
           <tbody>
             <tr
               v-for="r in p.rows.value"
-              :key="r.instrument"
+              :key="r.instrument + mode(r)"
               :data-testid="`pos-row-${r.instrument}`"
             >
-              <td>{{ r.instrument }}</td>
+              <td>{{ r.instrument }} {{ mode(r) }}</td>
               <td class="num">
                 {{ r.qty }}
               </td>
@@ -158,6 +159,7 @@ const cols = ['instrument', 'qty', 'cost', 'mark', 'age', 'upl', 'mm', 'liq'] as
                   class="warn"
                   data-testid="pos-liq"
                 >▲ {{ t('accounts.positions.liquidating') }}</span>
+                <span v-else-if="r.liquidating == null">—</span>
               </td>
               <td v-if="canWrite">
                 <Button

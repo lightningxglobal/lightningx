@@ -41,15 +41,25 @@ struct Endpoint {
     service: String,
     addr: Option<String>,
     token_env: Option<String>,
+    shard: Option<u16>,
 }
 
 type Sample = std::result::Result<Value, &'static str>;
 #[derive(Clone, Default)]
-pub struct Cache(Arc<RwLock<BTreeMap<String, Value>>>);
+pub struct Cache(
+    Arc<RwLock<BTreeMap<String, Value>>>,
+    BTreeMap<u16, Arc<oms::Peer>>,
+);
 
 impl Cache {
+    pub fn oms(&self, shard: u16) -> Result<&oms::Peer> {
+        self.1
+            .get(&shard)
+            .map(Arc::as_ref)
+            .ok_or(Error::Unavailable)
+    }
     pub async fn start() -> anyhow::Result<Self> {
-        let cache = Self::default();
+        let mut cache = Self::default();
         let Ok(file) = env::var("ADMIN_INSTANCES") else {
             return Ok(cache);
         };
@@ -65,6 +75,7 @@ impl Cache {
                 service,
                 addr,
                 token_env,
+                shard,
             } = endpoint;
             anyhow::ensure!(
                 !id.is_empty() && !service.is_empty() && !cache.0.read().await.contains_key(&id),
@@ -87,9 +98,21 @@ impl Cache {
                 authenticated == secret.is_some() && secret.as_ref().is_none_or(|v| !v.is_empty()),
                 "invalid probe credential for {id}"
             );
+            if let Some(number) = shard {
+                anyhow::ensure!(service == "oms", "only OMS can own a shard");
+                let peer = oms::Peer {
+                    address,
+                    client: client.clone(),
+                    token: secret.clone().unwrap(),
+                };
+                anyhow::ensure!(
+                    cache.1.insert(number, Arc::new(peer)).is_none(),
+                    "duplicate OMS shard"
+                );
+            }
             let url = format!("http://{address}/{path}");
             let client = client.clone();
-            let store = cache.clone();
+            let store = cache.0.clone();
             tokio::spawn(async move {
                 loop {
                     let mut request = client.get(&url);
@@ -98,7 +121,7 @@ impl Cache {
                     }
                     let sample = probe(request, &service).await;
                     {
-                        let mut items = store.0.write().await;
+                        let mut items = store.write().await;
                         let Some(item) = items.get_mut(&id) else {
                             return;
                         };

@@ -260,6 +260,18 @@ async fn trading_account(State(ctx): State<Arc<Ctx>>, Query(q): Query<UserQuery>
     Json(trading_account_json(&ctx.engine, q.user_id)).into_response()
 }
 
+async fn overview(State(ctx): State<Arc<Ctx>>, Query(q): Query<UserQuery>) -> Response {
+    if let Err(response) = ctx.owned(q.user_id) {
+        return response;
+    }
+    if !ctx.engine.accounts.contains_key(&q.user_id) {
+        return error(StatusCode::NOT_FOUND, "trading account is not loaded");
+    }
+    let account = trading_account_json(&ctx.engine, q.user_id);
+    let positions = crate::entry::rest::position_views(&ctx.engine, q.user_id, |_| true);
+    Json(json!({"account_id":q.user_id.to_string(),"shard":ctx.shard,"account":account,"positions":positions})).into_response()
+}
+
 async fn catalog_status(State(ctx): State<Arc<Ctx>>) -> Response {
     match &ctx.marks.catalog {
         Some(c) => Json(c.status()).into_response(),
@@ -275,6 +287,7 @@ fn router(ctx: Arc<Ctx>, token: Arc<str>) -> Router {
             "/mgmt/v1/transfers",
             get(list_transfers).post(create_transfer),
         )
+        .route("/mgmt/v1/overview", get(overview))
         .route("/mgmt/v1/trading-account", get(trading_account))
         .route("/mgmt/v1/mark-prices", get(super::marks::get_marks))
         .route("/mgmt/v1/mark-prices/:symbol/reference", delete(super::marks::release_reference))
@@ -558,6 +571,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(account["equity"], "0.000006");
+        let overview: Value = get(format!("/mgmt/v1/overview?user_id={user}"), TOKEN)
+            .await.unwrap().json().await.unwrap();
+        assert_eq!(overview["account"], account);
+        assert_eq!(overview["positions"], json!([]));
+        assert_eq!(overview["shard"], shard);
+        assert_eq!(get(format!("/mgmt/v1/overview?user_id={foreign}"), TOKEN)
+            .await.unwrap().status(), StatusCode::MISDIRECTED_REQUEST);
         let list: Value = get(format!("/mgmt/v1/transfers?user_id={user}"), TOKEN)
             .await
             .unwrap()

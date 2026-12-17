@@ -6,6 +6,7 @@ mod catalog;
 mod credentials;
 mod iam;
 mod monitor;
+mod oms;
 mod operations;
 mod roles;
 #[cfg(test)]

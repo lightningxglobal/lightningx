@@ -133,6 +133,11 @@ pub async fn write(
 ) -> Result<Response> {
     let actor = auth::session(&app, &headers, method != Method::GET).await?;
     if method == Method::GET {
+        if let ["accounts", id, "positions" | "live" | "transfers"] =
+            path.split('/').collect::<Vec<_>>().as_slice()
+        {
+            return oms::read(&app, &actor, id, &path, page.group).await;
+        }
         if path == "admission/instances" {
             return admission::instances(&app, &actor).await;
         }

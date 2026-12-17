@@ -64,3 +64,9 @@ ADMIN_INSTANCES 指向仅管理进程可读的 JSON 文件。以下为配置示�
 ```
 
 支持无需凭据的 account、query、pri-gateway、pub-gateway、public-catalog、lightning-data，以及需 token_env 的 oms、oms-catalog、liquidator、pg-writer。缺少 addr 表示尚未接入。lightning-data 检查合约索引读取，pg-writer 检查事件旁路管理口，liquidator 检查目录 SDK。探测成功仅涵盖被检查接口。每个目标独立采集，单次超时 2 秒，结束后 5 秒再次采集。失败时保留最后采样值及其时间。GET /api/pri/v1/admin/subsystems 只读缓存，不触发下游请求。
+
+## OMS 实时账户
+
+在 ADMIN_INSTANCES 中为每个可查询的 OMS 条目增加数字字段 shard，例如 `{"id":"oms-0","service":"oms","addr":"127.0.0.1:4050","shard":0,"token_env":"OMS_MGMT_TOKEN"}`。每个分片只能配置一台提供查询的 OMS，Account 和 OMS 的 OMS_SHARD_COUNT 必须一致。只读探测无需 shard。
+
+风险页按交易账户 ID 查看 OMS 实时资金、逐仓和全仓仓位及最近 50 笔划转。GET /api/pri/v1/admin/accounts/{id}/live、/positions 和 /transfers 都要求 risk.read。管理后台从 Account 查询所属分片，OMS 再校验一次。as_of 是管理后台读取时间。划转流水来自 OMS 的数据库，资金和持仓来自内存，两者独立读取。标记价缺失时禁止将未完成的估值当作可用权益。

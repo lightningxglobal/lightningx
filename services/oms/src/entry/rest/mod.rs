@@ -39,7 +39,7 @@ pub use router::*;
 pub use state::*;
 use trading::*;
 #[cfg(test)]
-pub(crate) use trading::{PlaceOrderRequest, handle_place_order};
+pub(crate) use trading::{PlaceOrderRequest, handle_place_order, position_views};
 use user::*;
 pub(crate) use user::{trading_account_json, transfer_json};
 

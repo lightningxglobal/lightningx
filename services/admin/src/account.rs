@@ -105,6 +105,7 @@ pub fn command(path: &str, bytes: &[u8]) -> Result<(String, operations::Command)
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
+    pub group: Option<u16>,
     before: Option<i64>,
     limit: Option<i64>,
     kind: Option<String>,

@@ -87,19 +87,28 @@ pub(crate) async fn handle_positions(
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
+    let views = position_views(&s.risk_engine, user_id, |symbol| s.valid_symbols.contains(symbol));
+    (StatusCode::OK, Json(json!(views))).into_response()
+}
+
+pub(crate) fn position_views(
+    engine: &lightning_domain::risk::RiskEngine,
+    user_id: i64,
+    allowed: impl Fn(&str) -> bool,
+) -> Vec<Value> {
     // Perp positions of the trading account, from the risk engine. Wallet
     // balances are not positions (there is no spot trading).
     let mut views: Vec<Value> = Vec::new();
-    let mut held: Vec<_> = s.risk_engine.held_positions(user_id).into_iter().filter_map(|(instrument, mode)| {
+    let mut held: Vec<_> = engine.held_positions(user_id).into_iter().filter_map(|(instrument, mode)| {
         let symbol = lightning_transport::wire::instruments::symbol_string(instrument)?;
-        s.valid_symbols.contains(&symbol).then_some((symbol, mode, instrument))
+        allowed(&symbol).then_some((symbol, mode, instrument))
     }).collect();
     held.sort_unstable();
     for (symbol, mode, instrument) in held {
-        let Some(position) = s.risk_engine.positions.get(&(user_id, instrument, mode)) else {
+        let Some(position) = engine.positions.get(&(user_id, instrument, mode)) else {
             continue;
         };
-        let (mark_ticks, upnl) = s.risk_engine.position_at_mark(&position);
+        let (mark_ticks, upnl) = engine.position_at_mark(&position);
         // Listed: valid_symbols comes from SYMBOLS, checked at boot.
         let rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(&symbol);
         // Decimal strings (D2), as the query service answers; null only on
@@ -125,7 +134,7 @@ pub(crate) async fn handle_positions(
             "leverage": position.leverage,
         }));
     }
-    (StatusCode::OK, Json(json!(views))).into_response()
+    views
 }
 
 #[cfg(test)]
@@ -161,6 +170,8 @@ mod tests {
             Side::Buy, (50_000.0 / rules.price_tick) as i64, rules.quantity_to_lots(0.02).unwrap(),
             10_000_000_000, 0, rules.notional_scale, rules.default_leverage, rules.maintenance_rate_bps, 0,
         );
+        let management_rows = position_views(&state.risk_engine, uid, |_| true);
+        assert!(position_views(&state.risk_engine, uid + 1, |_| true).is_empty());
         let claims = user_service::Claims {
             sub: uid,
             email: String::new(),
@@ -177,6 +188,7 @@ mod tests {
             .unwrap();
         let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
 
+        assert_eq!(rows, management_rows);
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0]["margin_mode"], "cross");
         assert_eq!(rows[1]["margin_mode"], "isolated");

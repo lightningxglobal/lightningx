@@ -267,7 +267,7 @@ impl Roster {
         if !self.loaded() { return None; }
         let sweeps: Vec<_> = self.owners.iter().filter_map(|owner|
             owner.complete.as_ref().map(|(_, accounts, index)| (accounts, index))).collect();
-        let pairs = propose(&sweeps, self.require_adl_plan);
+        let pairs = propose(&sweeps, self.require_adl_plan, true);
         let sources = sweeps.into_iter().flat_map(|(accounts, index)|
             index.sources.iter().filter_map(|uid| accounts.get(uid)));
         Some((pairs, sources))

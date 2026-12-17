@@ -238,8 +238,8 @@ mod tests {
         Pair {
             ioc_order_id: user_id as u64, symbol: lightning_transport::wire::persist_event::pack_str("BTC_USDT"),
             bankrupt_side: PositionSide::Long,
-            bankrupt: Leg { owner: 0, user_id, version: 1, qty_lots: 1 },
-            counterparty: Leg { owner: 1, user_id: 20_001, version: 3, qty_lots: 1 },
+            bankrupt: Leg { mode: lightning_model::MarginKind::Cross, owner: 0, user_id, version: 1, qty_lots: 1 },
+            counterparty: Leg { mode: lightning_model::MarginKind::Cross, owner: 1, user_id: 20_001, version: 3, qty_lots: 1 },
             bankrupt_epoch: 1, counterparty_epoch: 2, settlement: None,
         }
     }

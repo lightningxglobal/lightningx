@@ -185,6 +185,7 @@ pub(super) fn admin_path(path:&str,method:&Method)->bool{
  match parts.as_slice(){
  ["users",uid,"mail"]=>id(uid)&&method==Method::GET,
  ["mail",nid,"retry"]=>id(nid)&&method==Method::POST,
+ ["maintenance"]=>matches!(*method,Method::GET|Method::POST),
  ["retention","run"]=>method==Method::POST,
  ["accounts",uid,"tier"]=>id(uid)&&method==Method::GET,
  ["accounts",uid,"tier","pin"|"unpin"]=>id(uid)&&method==Method::POST,

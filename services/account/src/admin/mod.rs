@@ -8,10 +8,12 @@ use axum::{
 use serde_json::Value;
 mod delivery;
 mod ledger;
+pub mod maintenance;
 mod tiers;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/maintenance",get(maintenance::status).post(maintenance::set))
         .route("/users/:id/mail", get(delivery::list))
         .route("/mail/:id/retry", post(delivery::retry))
         .route("/retention/run",post(retention::run))

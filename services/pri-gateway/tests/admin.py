@@ -32,6 +32,17 @@ def verify(base, secret, token, uid, sql, call, port):
     assert 'hidden-footer' not in str(queue) and '@' not in str(queue)
     api(f'mail/{notice}/retry',{})
     api(f'mail/{notice}/retry',{},409)
+    api('maintenance',dict(paused=True),403,key=token)
+    assert api('maintenance',dict(paused=True))['paused']
+    try:
+        assert api('maintenance')['in_flight']==0
+        call('GET','user/profile',token=token,alternate=True)
+        err=call('POST','auth/register',dict(email='paused@test.invalid',password='Blue-Local-123'),expected=503,alternate=True)
+        assert err['code']=='account_maintenance'
+        api('retention/run',{},503)
+        assert sql("SELECT count(*) FROM users WHERE email='paused@test.invalid'")=='0'
+    finally:
+        assert not api('maintenance',dict(paused=False))['paused']
     user=f'users/{uid}/'
     api(user+'status',key=token,expected=403)
     api(user+'status',key=None,expected=403)

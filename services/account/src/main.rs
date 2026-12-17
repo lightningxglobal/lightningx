@@ -119,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let host = std::env::var("ACCOUNT_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let trust = Arc::new(gateway_auth::Trust::load(&host)?);
+    admin::maintenance::initialize()?;
     hashing::initialize()?;
     mail::initialize()?;
     passkeys::initialize()?;
@@ -146,6 +147,7 @@ async fn main() -> anyhow::Result<()> {
     retention::start(db.clone())?;
     notice::start(db.clone());
     let app = router(AppState { db })
+        .layer(axum::middleware::from_fn(admin::maintenance::admit))
         .layer(axum::middleware::from_fn_with_state(trust, gateway_auth::require))
         .layer(cors);
     let addr = format!("{host}:{port}");

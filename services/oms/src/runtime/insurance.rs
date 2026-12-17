@@ -31,11 +31,30 @@ pub(super) struct Permit {
 impl Permit {
     pub fn request(pool: PgPool, policy: Policy, order: u64, user: i64, instrument: u16, worst: i64)
         -> oneshot::Receiver<Self> {
-        let (send, recv) = oneshot::channel();
+        let (mut send, recv) = oneshot::channel();
         tokio::spawn(async move {
-            match insurance::reserve(&pool, policy, order, user, instrument, worst).await {
-                Ok(approved) => { let _ = send.send(Self { pool, order, worst, approved }); }
-                Err(error) => tracing::error!(user, order, %error, "insurance reservation unavailable"),
+            use insurance::Reservation;
+            let mut delay = std::time::Duration::from_millis(10);
+            while !send.is_closed() {
+                match insurance::reserve(&pool, policy, order, user, instrument, worst).await {
+                    // The writer may still be settling the previous leg for this account.
+                    Ok(Reservation::Busy) => {
+                        tokio::select! {
+                            _ = send.closed() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        delay = (delay * 2).min(std::time::Duration::from_secs(1));
+                    }
+                    Ok(result) => {
+                        let approved = result == Reservation::Approved;
+                        let _ = send.send(Self { pool, order, worst, approved });
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::error!(user, order, %error, "insurance reservation unavailable");
+                        return;
+                    }
+                }
             }
         });
         recv

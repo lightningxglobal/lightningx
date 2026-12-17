@@ -5724,7 +5724,8 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
             let mut stale_logged = std::collections::HashMap::<[u8; 16], std::time::Instant>::new();
             let mut canceling = HashMap::<i64, (liquidator::command::LiquidationCommand, tokio::time::Instant)>::new();
             let mut permits = HashMap::<i64, tokio::sync::oneshot::Receiver<insurance::Permit>>::new();
-            let mut forced = HashMap::<i64, u64>::new();
+            let mut forced = HashMap::<i64, (u64, u16, lightning_model::MarginKind)>::new();
+            let mut reassess = Vec::new();
             let mut resume_cancels = VecDeque::new();
             // A partial close is re-evaluated before submitting the next tranche.
             let tranche_bps = std::env::var("LIQ_TRANCHE_BPS")
@@ -5815,8 +5816,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                 if maintenance {
                     maintain();
                     if let Some(ext) = &external {
-                        permits.retain(|user, _| canceling.contains_key(user));
-                        forced.retain(|&user, id| {
+                        forced.retain(|&user, (id, instrument, mode)| {
                             if pending_meta_tick.contains_key(id) || open_orders_tick.contains_key(id) {
                                 return true;
                             }
@@ -5825,9 +5825,17 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             if pending_meta_tick.contains_key(id) || open_orders_tick.contains_key(id) {
                                 return true;
                             }
-                            ext.release_liquidation(&risk_engine_tick, user);
+                            if ext.finish_ioc(&risk_engine_tick, (user, *instrument, *mode)) {
+                                reassess.push(user);
+                            }
                             false
                         });
+                        for user in reassess.drain(..) {
+                            let lock = crate::gateway_link::user_state_lock(&user_locks_tick, user);
+                            crate::risk::risk_persist::refresh_liquidator(
+                                &risk_engine_tick, &persist_pub_tick, &lock.state, user, None,
+                            ).await;
+                        }
                         if resume_cancels.is_empty() {
                             resume_cancels.extend(canceling.values().map(|(cmd, _)| *cmd));
                         }
@@ -5900,6 +5908,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                                 break 'admit;
                             }
                             let Some(evt) = ext.recheck_after_cancel(&risk_engine_tick, &cmd) else {
+                                permits.remove(&user);
                                 canceling.remove(&user);
                                 ext.release_liquidation(&risk_engine_tick, user);
                                 break 'admit;
@@ -5915,6 +5924,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                     // leave the account permanently stuck in Liquidating.
                     if evt.liq_price_ticks == 0 {
                         if submission.is_some() {
+                            permits.remove(&evt.user_id);
                             canceling.remove(&evt.user_id);
                             external.as_ref().unwrap().release_liquidation(&risk_engine_tick, evt.user_id);
                         }
@@ -5940,6 +5950,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                             liquidation_gate(posted, index_sources_empty_tick, is_stale)
                         {
                             if submission.is_some() {
+                                permits.remove(&evt.user_id);
                                 canceling.remove(&evt.user_id);
                                 external.as_ref().unwrap().release_liquidation(&risk_engine_tick, evt.user_id);
                             }
@@ -6070,7 +6081,7 @@ async fn async_main(oms: Option<crate::gateway_link::Config>) -> anyhow::Result<
                         slot.commit(sbe_req);
                         liquidation_sequences.record_submitted(command);
                         canceling.remove(&evt.user_id);
-                        forced.insert(evt.user_id, order_id);
+                        forced.insert(evt.user_id, (order_id, evt.instrument_id, evt.margin_mode));
                         true
                     } else {
                         liq_cmd_tick.push(sbe_req).is_ok()

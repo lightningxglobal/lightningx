@@ -203,11 +203,17 @@ impl CommandInput {
             side: position.side, qty_lots, liq_price_ticks: position.liquidation_price_ticks })
     }
 
+    // Another proposal may have arrived while this account was busy.
+    // Only rearm after the original leg is gone, never spin on an unfilled IOC.
+    pub fn finish_ioc(&self, engine: &RiskEngine, key: lightning_domain::risk::PositionKey) -> bool {
+        self.release_liquidation(engine, key.0) && !engine.positions.contains_key(&key)
+    }
+
     /// Closing a tranche can rearm the old status before the account is safe.
     /// The owner checks current exposure under its state lock before unfreezing.
-    pub fn release_liquidation(&self, engine: &RiskEngine, user: i64) {
+    pub fn release_liquidation(&self, engine: &RiskEngine, user: i64) -> bool {
         let Some(current) = snapshot(engine, &self.symbols, self.shard, self.owner_epoch, 0,
-            user, Some(self.max_age), false) else { return };
+            user, Some(self.max_age), false) else { return false };
         let restricted = !liquidator::assess(current.cash_atoms, &current.positions).is_empty();
         if let Some(mut account) = engine.accounts.get_mut(&user) {
             if restricted {
@@ -219,6 +225,7 @@ impl CommandInput {
             }
             account.liquidation_blocked = false;
         }
+        restricted
     }
 }
 
@@ -790,6 +797,31 @@ fn install_receipt(
 mod tests {
     use super::*;
     use lightning_model::Side;
+
+    #[test]
+    fn completed_ioc_rechecks_only_remaining_risk() {
+        use lightning_model::MarginKind::{Cross, Isolated};
+        let symbol = pack_str("BTC_USDT");
+        let id = lightning_transport::wire::instruments::ensure(&symbol);
+        let input = test_input(symbol);
+        let engine = RiskEngine::new();
+        let rules = SymbolRules::for_symbol("BTC_USDT");
+        engine.initialize_account(7, 40);
+        for mode in [Cross, Isolated] {
+            engine.on_fill_for((7, id, mode), Side::Buy, 100, 2, 20, 0, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
+        }
+        engine.force_mark_price_for_test(id, 70);
+        engine.set_mark_price(id, 70, rules.notional_scale);
+        let key = (7, id, Isolated);
+        for remaining in [true, false] {
+            engine.set_liquidation_blocked(7, true);
+            engine.on_fill_for(key, Side::Sell, 100, 1, 0, 0, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
+            assert_eq!(input.finish_ioc(&engine, key), !remaining);
+            assert!(!engine.accounts.get(&7).unwrap().liquidation_blocked);
+        }
+        engine.transfer_in(7, 100, |_| {}).unwrap();
+        assert!(!input.finish_ioc(&engine, key));
+    }
 
     #[test]
     fn liquidation_rechecks_position_after_an_ordinary_fill_during_cancel() {

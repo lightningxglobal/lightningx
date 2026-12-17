@@ -56,7 +56,10 @@ pub async fn configure(pool: &PgPool, policy: Option<Policy>) -> Result<()> {
     Ok(())
 }
 
-pub async fn reserve(pool: &PgPool, p: Policy, order: u64, user: i64, instrument: u16, worst: i64) -> Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reservation { Busy, Approved, Diverted }
+
+pub async fn reserve(pool: &PgPool, p: Policy, order: u64, user: i64, instrument: u16, worst: i64) -> Result<Reservation> {
     let mut tx = pool.begin().await?;
     let balance: i64 = sqlx::query_scalar("SELECT balance_atoms FROM insurance_fund WHERE id=1 FOR UPDATE")
         .fetch_one(&mut *tx).await?;
@@ -66,13 +69,13 @@ pub async fn reserve(pool: &PgPool, p: Policy, order: u64, user: i64, instrument
          EXISTS(SELECT FROM insurance_iocs WHERE state='held' AND user_id=$2)
          FROM insurance_policy WHERE id=1 AND policy=$3")
         .bind(p.drawdown_window_secs).bind(user).bind(sqlx::types::Json(p)).fetch_one(&mut *tx).await?;
-    ensure!(!busy, "unresolved insurance IOC");
+    if busy { return Ok(Reservation::Busy); }
     let ok = worst <= p.available(balance, peak.max(balance), paused, held);
     sqlx::query("INSERT INTO insurance_iocs(order_id,user_id,instrument_id,reserved_atoms,state) VALUES($1,$2,$3,$4,$5)")
         .bind(i64::try_from(order)?).bind(user).bind(i32::from(instrument)).bind(worst)
         .bind(if ok { "held" } else { "diverted" }).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok(ok)
+    Ok(if ok { Reservation::Approved } else { Reservation::Diverted })
 }
 
 /// Caller owns the transaction. A replay must agree with the original terminal delta.

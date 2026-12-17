@@ -139,10 +139,7 @@ async fn deliver_one(db: &PgPool, mail: &email::Mail) -> Result<()> {
     if !phrase.is_empty() {
         text.push_str(&format!("\n\nAnti-phishing phrase: {phrase}"))
     }
-    email::client()?.post(email::endpoint("https://api.resend.com/emails","emails")).bearer_auth(&mail.key)
-        .header("Idempotency-Key",format!("account-notice-{id}"))
-        .json(&json!({"from":mail.from,"to":[address],"subject":"LightningX security notice","text":text}))
-        .send().await.and_then(|r|r.error_for_status()).map_err(|_|Failure::Busy)?;
+    mail.send(&address, "LightningX security notice", &text, Some(id)).await?;
     sqlx::query(
         "UPDATE account_notices SET address='',phrase='',next_attempt='infinity' WHERE id=$1",
     )

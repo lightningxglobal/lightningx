@@ -28,6 +28,7 @@ mod admin;
 mod totp;
 mod login_mfa;
 mod email;
+mod mail;
 mod google;
 mod identity;
 mod profile;
@@ -97,8 +98,10 @@ async fn main() -> anyhow::Result<()> {
     if std::env::var_os("ACCOUNT_TEST_PROVIDER_PORT").is_some() {
         anyhow::ensure!(cfg!(debug_assertions) && std::env::var("EXCHANGE_ENV").as_deref()==Ok("test")
             && std::env::var("ACCOUNT_TEST_PROVIDER_PORT")?.parse::<u16>()? > 0
+            && std::env::var_os("ACCOUNT_MAIL_CONFIG").is_none()
             && std::env::var("RESEND_API_KEY").as_deref()==Ok("fixture"), "invalid test provider configuration");
     }
+    mail::initialize()?;
     tracing_subscriber::fmt::init();
     lightning_infra::util::install_panic_hook();
 

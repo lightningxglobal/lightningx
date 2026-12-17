@@ -1,0 +1,11 @@
+{
+  "mail": {
+    "provider": "smtp",
+    "host": "smtp.gmail.com",
+    "port": 587,
+    "security": "starttls",
+    "username": "yourname@gmail.com",
+    "password_env": "ACCOUNT_SMTP_PASSWORD",
+    "from": "LightningX <yourname@gmail.com>"
+  }
+}

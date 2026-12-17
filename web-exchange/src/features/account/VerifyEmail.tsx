@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useLocation } from 'react-router'
+import { RustError } from '../../api/rust/http'
 import { confirmEmailVerify, sendEmailVerifyCode } from '../../api/auth'
 import { loginPath, nextFromSearch, PATHS } from '../../app/paths'
 import { useSession } from '../../app/session/SessionProvider'
@@ -21,6 +22,7 @@ export function VerifyEmailFlow({ token, onVerified, onClose, nextPath }: { toke
   const [sendError, setSendError] = useState<unknown>(null)
   const [unavailable, setUnavailable] = useState(false)
   const [send, sending] = useAsyncAction(async () => {
+    setSent(false)
     setSendError(null)
     try {
       await withCapability('email-verification', () => sendEmailVerifyCode(token))
@@ -35,7 +37,9 @@ export function VerifyEmailFlow({ token, onVerified, onClose, nextPath }: { toke
     <div className="acct-group">
       <div className="acct-step">
         <p className="muted">{t('verify.sendBody')}</p>
-        {sendError !== null && <ErrorNotice error={sendError} onRetry={() => void send()} retrying={sending} />}
+        {sendError instanceof RustError && sendError.status === 503
+          ? <Notice kind="warn">{t('verify.mailUnavailable')}</Notice>
+          : sendError !== null && <ErrorNotice error={sendError} onRetry={() => void send()} retrying={sending} />}
         {sent && <Notice kind="success">{t('verify.sent')}</Notice>}
         <div className="acct-actions"><Button variant={sent ? 'default' : 'primary'} loading={sending} onClick={() => void send()}>{sent ? t('verify.resend') : t('verify.send')}</Button></div>
       </div>

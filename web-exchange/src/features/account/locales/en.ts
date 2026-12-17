@@ -211,6 +211,7 @@ const en: typeof zhHant = {
     link: 'Froze your account? Unfreeze it',
   },
   verify: {
+    mailUnavailable: 'We could not send the verification email. The service is temporarily unavailable. Please try again later.',
     description: 'Verify the email you signed up with. Until then you can log in and look around, but not place orders.',
     loginFirst: 'Log in first to verify your email',
     toLogin: 'Go to login',

@@ -44,23 +44,8 @@ pub fn endpoint(url: &str, _path: &str) -> String {
     url.to_owned()
 }
 
-pub struct Mail {
-    pub from: String,
-    pub key: String,
-}
+pub use super::mail::Mail;
 impl Mail {
-    pub fn configured() -> Result<Self> {
-        let config = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or(Failure::Busy)
-        };
-        Ok(Self {
-            from: config("ACCOUNT_MAIL_FROM")?,
-            key: config("RESEND_API_KEY")?,
-        })
-    }
     pub async fn deliver(&self, to: &str, purpose: &str, code: &str) -> Result<()> {
         let (title, minutes) = match purpose {
             "password_set" => ("Set your first password", 5),
@@ -75,10 +60,7 @@ impl Mail {
         let text = format!(
             "LightningX {title}\n\n{code}\n\nExpires in {minutes} minutes. Never share this code. Ignore this email if you did not request it."
         );
-        client()?.post(endpoint("https://api.resend.com/emails","emails")).bearer_auth(&self.key)
-            .json(&json!({"from":self.from,"to":[to],"subject":format!("LightningX {title}"),"text":text}))
-            .send().await.and_then(|r|r.error_for_status()).map_err(|_|Failure::Busy)?;
-        Ok(())
+        self.send(to, &format!("LightningX {title}"), &text, None).await
     }
 }
 
@@ -261,6 +243,17 @@ pub async fn reset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smtp_requires_starttls_and_a_password_reference() {
+        use crate::mail::MailConfig;
+        let sample = include_str!("../mail.example.json");
+        assert!(serde_json::from_str::<MailConfig>(sample).is_ok());
+        for invalid in [sample.replace("starttls", "none"), sample.replace("password_env", "password"),
+                        sample.replace("smtp", "unknown")] {
+            assert!(serde_json::from_str::<MailConfig>(&invalid).is_err());
+        }
+    }
+
     #[test]
     fn codes_are_purpose_and_account_bound() {
         let code = otp().unwrap();

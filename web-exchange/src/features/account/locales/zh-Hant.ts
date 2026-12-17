@@ -209,6 +209,7 @@ export default {
     link: '自己凍結了帳戶？解凍',
   },
   verify: {
+    mailUnavailable: 'We could not send the verification email. The service is temporarily unavailable. Please try again later.',
     description: '驗證註冊時填寫的電子郵件。驗證前可以登入與查看，但不能下單。',
     loginFirst: '請先登入再驗證電子郵件',
     toLogin: '前往登入',

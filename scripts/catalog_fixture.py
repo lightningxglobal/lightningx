@@ -21,6 +21,7 @@ def isolated_env():
                  "PERSIST_CONFIG", "FUNDING_CONFIG", "CATALOG_CONFIG", "RISK_FEED_GRPC_URL",
                  "LIQUIDATOR_DB_URL", "LIQUIDATOR_COMMAND_CHANNEL", "GATEWAY_OMS_MGMT_TARGETS",
                  "DATA_MGMT_ADDR", "DATA_CATALOG_GRPC_ADDR", "MATCHER_EXECUTION_DIR",
+                 "ACCOUNT_MAIL_CONFIG", "ACCOUNT_MAIL_FROM", "ACCOUNT_SMTP_PASSWORD", "RESEND_API_KEY",
                  "EXCHANGE_ARCHIVE_CONTROL"):
         env.pop(name, None)
     env["REDIS_URL"] = "redis://127.0.0.1:1/0"

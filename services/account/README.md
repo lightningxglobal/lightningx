@@ -5,7 +5,7 @@
 ## 配置
 
 - 在 Google Cloud 创建 Web 客户端，填入实际用户访问的前端来源，包含协议和非默认端口。将客户端 ID 写入账户服务的 `GOOGLE_CLIENT_ID`。前端按需加载 [Google Identity Services](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)，使用 JavaScript 回调。如果网关配置了内容安全策略，需允许 Google 登录脚本和弹窗。
-- 配置 [Resend](https://resend.com/docs/api-reference/emails/send-email) 已验证域下的 `ACCOUNT_MAIL_FROM`，由部署系统向账户进程注入 `RESEND_API_KEY`。不要将密钥放入前端或提交到版本库。未配置时对应接口返回 503。Google 新注册用户需要邮件服务才能用找回密码设置本地密码。
+- 邮件配置见下方。未配置时，发送邮箱验证码返回 503。
 - 正式环境使用 HTTPS，设置 `EXCHANGE_ENV=production`，禁用 `ACCOUNT_DEMO_FUNDS`。用测试替身的调试进程禁止接入真实账户。不要记录密码、验证码、Google 凭据或响应中的登录令牌。
 
 ## 私有网关接口
@@ -145,3 +145,11 @@ on an isolated development OMS only
 
 The previous internal seed endpoints require OMS_LEGACY_DEMO_FUNDS=1 and
 OMS_TEST_COINS unset. EXCHANGE_ENV=production disables both test credit modes. Keep these and ACCOUNT_DEMO_FUNDS off in production.
+
+## 账户邮件
+
+将 [services/account/mail.example.json](mail.example.json) 复制到部署目录，设置 `ACCOUNT_MAIL_CONFIG` 为该 JSON 文件的绝对路径。账户服务启动时读取一次。配置错误或缺少指定的凭据会阻止启动。验证码、找回密码和安全提醒共用发信方式。开启后后台会处理最近一小时的待发提醒，启用真实邮箱前先确认开发库中的收件人。
+
+- Gmail 使用示例中的 `smtp.gmail.com`、587 和强制 STARTTLS。把 username 和 from 中的地址改为发件邮箱。为该账号开启两步验证，创建[应用专用密码](https://support.google.com/accounts/answer/185833)，只通过 password_env 指定的环境变量注入账户进程。不要把凭据写到 JSON、前端、启动参数或仓库。SMTP 超时重试可能重复投递提醒。
+- 使用 Resend 时配置 `{"mail":{"provider":"resend","from":"LightningX <security@example.com>"}}`，替换为已验证域的地址，注入 `RESEND_API_KEY`。省略 ACCOUNT_MAIL_CONFIG 时继续使用 ACCOUNT_MAIL_FROM 与 RESEND_API_KEY。
+- 切换后只需重启 account-service。健康检查不测试 SMTP 登录和投递。通过私有网关验证发码、收件和确认三个步骤。

@@ -19,7 +19,7 @@ flowchart LR
     G -->|撤销快照、签名防重放| D[("PostgreSQL")]
     A -->|身份、会话、安全状态、审计| D
     A -->|获取签名公钥| J["Google JWKS"]
-    A -->|验证码、重置邮件、安全提醒| E["邮件服务 Resend"]
+    A -->|验证码、重置邮件、安全提醒| E["邮件服务（SMTP 或 Resend）"]
     O -->|钱包、提现限制| D
     O -->|交易事件| P["pg-writer"]
     P -->|成交、保险基金等| D
@@ -75,9 +75,27 @@ flowchart LR
 
 Google 登录仅接受已验证的 `@gmail.com`。服务端用 Google 公钥校验 RS256、签发方、受众、有效期、签发时间和主体等字段，核对并一次性消费 5 分钟有效的 nonce 与浏览器挑战。后续按 Google 的 `sub` 识别用户。
 
-首次 Google 登录可创建已验证用户。如果同邮箱本地账户已存在且未绑定，返回 409，用户须先登录原账户再绑定。纯 Google 新用户可在安全中心的 Login password 一栏点击 Set password，重新确认 Google 身份后输入两次新密码。启用验证器的用户还需输入动态码。无需退出登录。Google 的 browser 随机值只服务于本次挑战，和长期设备记录分开。
+首次 Google 登录可创建已验证用户。如果同邮箱本地账户已存在且未绑定，返回 409，用户须先登录原账户再绑定。纯 Google 新用户可在安全中心的 Login password 一栏点击 Set password，直接输入两次新密码。已绑定验证器时输入新的动态码，未绑定时使用首次设密专用邮件码。无需再次登录 Google。Google 的 browser 随机值只服务于本次挑战，和长期设备记录分开。
 
 实现见 [services/account/src/auth.rs](../services/account/src/auth.rs)、[services/account/src/google.rs](../services/account/src/google.rs)、[web-exchange/src/features/account/GoogleButton.tsx](../web-exchange/src/features/account/GoogleButton.tsx)。
+
+### 3.3 注册邮箱如何完成验证
+
+先区分三个角色。用户用 Google 登录时，Account 用 `GOOGLE_CLIENT_ID` 校验身份。平台用 Gmail 发信时，Account 用发件账号的应用专用密码登录 SMTP。用户在网页上输入的六位邮件码只用于验证收件邮箱。三种凭据不能互换。配置发件人见第 9.3 节。
+
+普通邮箱注册后，用当前登录会话打开 `/verify-email` 或安全中心的邮箱验证入口。首次 Google 登录创建的账号已验证邮箱，可直接查看资料页的验证状态。
+
+| 步骤 | 网页和私有网关 | Account 的处理 |
+|---|---|---|
+| 发送 | 点击 **Send code**，带 Bearer JWT 向 `POST /api/pri/v1/auth/email/verify/send` 提交 `{}` | 读取当前用户的未验证邮箱，客户端不能指定收件人。生成六位码，提交摘要和限频记录，再调用发信服务。成功返回 `{"sent":true}` |
+| 确认 | 输入收到的最新验证码，点击 **Verify email**。向 `POST /api/pri/v1/auth/email/verify/confirm` 提交 `{"code":"012345"}`，用字符串保留前导零 | 核对用户、用途、邮箱、安全版本、有效期和摘要。在同一事务消费验证码、写入 `users.email_verified_at` 并记录 `email_verified` 审计。成功返回 `{"verified":true}` |
+| 查看结果 | `GET /api/pri/v1/user/profile` 应返回 `email_verified=true` | Web 在活动会话中自动刷新 JWT。其他客户端也应刷新凭据并重连私有 WebSocket，避免沿用旧的只读权限 |
+
+**重发与失败。** 注册验证码有效期 5 分钟。同一邮箱同一用途至少间隔 60 秒，同一邮箱各用途合计每小时最多 10 次，安全提醒另计。重发替换当前用途的旧码，旧码尚未过期时错误次数会延续。连续输错 5 次后，该用途锁定 15 分钟。服务先提交数据库事务再发信，投递超时也可能占用额度。不要连续点击重发。
+
+注册验证使用 `verify`。首次设密、启用验证器、停用验证器和变更邮箱需要邮件码时，通过 `POST /api/pri/v1/auth/email/otp/send` 分别提交 action 为 `password_set`、`totp_confirm`、`totp_disable` 或 `email_change`。登录邮件码由 MFA 流程按需发出，找回密码另用 15 分钟重置令牌。各用途不能混用，具体触发条件见第 4 至 6 节。
+
+实现见 [services/account/src/email.rs](../services/account/src/email.rs)、[web-exchange/src/features/account/VerifyEmail.tsx](../web-exchange/src/features/account/VerifyEmail.tsx) 和 [web-exchange/src/api/auth.ts](../web-exchange/src/api/auth.ts)。
 
 ## 4. 新设备判定与 MFA 登录
 
@@ -327,7 +345,7 @@ sequenceDiagram
 | `DATABASE_URL`、`EXCHANGE_JWT_SECRET` | 相关服务共享同一身份数据和签名配置。该密钥也参与操作指纹、恢复码和挑战摘要计算，不能只考虑旧 JWT 就直接更换 |
 | `ACCOUNT_TOTP_KEY` | 所有 Account 副本共享 32 字节密钥，以 64 个小写十六进制字符注入。独立备份并限制读取权限。当前没有多版本种子解密，直接换密钥会使已绑定用户无法验证 |
 | `GOOGLE_CLIENT_ID` | 使用 Web 客户端 ID，登记实际协议、域名和端口。验证前端能加载 Google 登录组件，Account 能取签名公钥 |
-| `ACCOUNT_MAIL_FROM`、`RESEND_API_KEY` | 使用已验证发件域。上线前以受控邮箱验证真实投递和延迟。未配置时需要邮件的功能不可用 |
+| `ACCOUNT_MAIL_CONFIG` | 账户服务的邮件 JSON 路径。Gmail、通用 SMTP 和 Resend 的凭据与启用流程见第 9.3 节 |
 | `ACCOUNT_ADMIN_TOKEN`、`ACCOUNT_ADMIN_ACTOR` | 双端使用专用凭据，至少 32 字节。Account 配置正整数操作者 ID。每份凭据代表一位操作者 |
 | `EXCHANGE_ENV=production` | 关闭 `ACCOUNT_DEMO_FUNDS`，不设置 `OMS_TEST_COINS` 和 `OMS_LEGACY_DEMO_FUNDS`。生产模式阻止两个 OMS 测试入金入口 |
 | `ACCOUNT_TIER_RULES` | 可选等级规则。未配置时未计算等级。示例见 [services/account/README.md](../services/account/README.md) |
@@ -336,6 +354,51 @@ sequenceDiagram
 - 不在日志、监控标签、工单或截图中记录密码、邮件码、重置令牌、JWT、Google 凭据、ticket、TOTP 种子、二维码、恢复码或私钥。排查时使用脱敏用户 ID、时间、网关实例、操作名和错误类别。
 - Account 连接失败时私有网关可返回 502，超时可返回 504。需要的外部认证配置缺失时相关接口可返回 503。排障时先分清首步登录失败、挑战失效、邮件投递失败和连接撤销。
 - 灾备恢复时同时验证身份库、TOTP 密钥、摘要密钥及撤销记录的一致性。若恢复到旧时间点，已消费的恢复码或已撤销的凭据可能回到旧状态。当前联测没有覆盖回档后的凭据处置，恢复对外登录前需单独核查。
+
+### 9.3 配置 Gmail 发信
+
+**准备发件账号。** 使用专门的发件邮箱，在 [Google 账号安全设置](https://myaccount.google.com/security) 开启两步验证。进入[应用专用密码](https://myaccount.google.com/apppasswords)，以 `LightningX` 为名称创建 16 位应用专用密码并安全保存。若没有该入口，检查组织策略、仅使用安全密钥的两步验证设置和高级保护计划。修改 Google 主密码会撤销原应用专用密码，需要重新生成并更新部署凭据。见 [Google 应用专用密码说明](https://support.google.com/accounts/answer/185833?hl=zh-Hans)。
+
+**准备 JSON。** 将 [services/account/mail.example.json](../services/account/mail.example.json) 复制到仓库外、仅部署用户可读的位置。把下面两处邮箱替换为同一个发件地址。按 [Google SMTP 连接说明](https://developers.google.com/workspace/gmail/imap/imap-smtp) 使用 587 端口。当前实现强制 STARTTLS 并校验证书，不能只改成 465 端口。
+
+```json
+{
+  "mail": {
+    "provider": "smtp",
+    "host": "smtp.gmail.com",
+    "port": 587,
+    "security": "starttls",
+    "username": "yourname@gmail.com",
+    "password_env": "ACCOUNT_SMTP_PASSWORD",
+    "from": "LightningX <yourname@gmail.com>"
+  }
+}
+```
+
+`password_env` 填环境变量名。应用专用密码只注入账户服务进程，禁止写入 JSON、命令行、前端或日志。启用真实投递前先核对开发库里的收件人。服务启动后，后台任务会处理最近一小时仍待发送的安全提醒。SMTP 请求超时后重试可能产生重复提醒。
+
+#### 本机使用已有启动器
+
+在仓库根目录执行以下命令，替换两个绝对路径。第二个文件是本机部署提供的可信 Python 启动器，脚本会执行它。它必须提供环境字典 `env` 及 `act(name, mode)`，支持对 `account-service` 执行 `stop` 和 `start`。没有该启动器时使用下一节的部署方式。
+
+```bash
+ACCOUNT_MAIL_CONFIG=/absolute/path/mail.json \
+ACCOUNT_OPS_PATH=/absolute/path/ops.py \
+python3 scripts/enable-gmail.py
+```
+
+1. [scripts/enable-gmail.py](../scripts/enable-gmail.py) 检查上述 Gmail 参数和发件地址，要求变量名为 `ACCOUNT_SMTP_PASSWORD`。在终端隐藏输入应用专用密码，允许粘贴带分组空格的值。
+2. 看到 `Gmail login OK` 表示脚本已完成加密连接和身份验证，尚未发送测试邮件。登录失败或未输入 `YES` 时，现有服务保持运行。
+3. 确认后只重启账户服务，并检查 `http://127.0.0.1:4030/health`。启动或健康检查失败时，脚本尝试用启动器原配置重启。仅存在旧进程中的密码无法恢复。
+4. 脚本不保存密码。以后重启要继续用 Gmail 时，重新运行脚本，或改由部署系统注入凭据。真实收件验收见第 10.2 节。
+
+#### 由部署系统启动或切换到 Resend
+
+在每个账户服务实例设置 `ACCOUNT_MAIL_CONFIG` 指向 JSON 文件，并通过部署系统注入所选服务的密钥。直接使用 SMTP 时，密码变量名取自 `password_env`。无需设置 `ACCOUNT_OPS_PATH`。修改配置后逐个重启账户服务，不需要重启网关、OMS 或撮合。
+
+使用 Resend 时将 JSON 替换为 `{"mail":{"provider":"resend","from":"LightningX <security@example.com>"}}`，改用已验证域名并注入 `RESEND_API_KEY`。未设置 `ACCOUNT_MAIL_CONFIG` 时沿用 `ACCOUNT_MAIL_FROM` 和 `RESEND_API_KEY`。两者未配置时服务仍可启动，需要发信的接口不可用。
+
+显式配置在启动时读取。文件不可读、配置格式错误或缺少必需密钥会阻止启动。服务只用选定的发信方式，投递失败不会自动切换。验证码、重置邮件和安全提醒共用 [services/account/src/mail.rs](../services/account/src/mail.rs)，提醒由 [services/account/src/notice.rs](../services/account/src/notice.rs) 异步投递。
 
 ## 10. 验收与排障
 
@@ -351,10 +414,17 @@ sequenceDiagram
 | 主子账户和资金 | 切换账户并重连，核对交易流隔离、共享钱包及划转审计 | [services/pri-gateway/tests/trading_directory.py](../services/pri-gateway/tests/trading_directory.py) |
 | 管理与测试币 | 核对并发领取幂等、成交后基金余额、事务回滚、等级与冻结 | [services/pri-gateway/tests/admin.py](../services/pri-gateway/tests/admin.py) |
 
-### 10.2 常见现象
+### 10.2 邮箱验收与常见现象
+
+使用自己控制的未验证测试邮箱，按第 3.3 节完成一轮真实验证。分别确认 SMTP 登录、账户服务健康、收件箱实际收到邮件、提交后资料显示已验证。发信接口返回成功只说明上游接受了请求。记录从点击发送到实际收件的时间，确认验证码仍在有效期内。可在网关 A 发码、网关 B 确认，再验证同一码不能重复使用。
 
 | 现象 | 优先检查 |
 |---|---|
+| 脚本显示 Gmail 登录失败 | 核对发件账号、应用专用密码是否已撤销、587 出站网络和 TLS 证书。不要关闭证书验证 |
+| 发码返回 503 | 检查实际账户进程是否加载配置、凭据是否随重启丢失，以及服务到邮件提供方的连接。新设备登录返回 `login_email_unavailable` 时先核对发信配置 |
+| 发码返回 429 | 检查 60 秒间隔、每小时额度和该用途是否已锁定。发信超时后也可能需要等待 |
+| 发码成功但收不到 | 核对当前账户的邮箱、垃圾邮件和上游退信记录。只排查脱敏信息，不索取验证码 |
+| 确认返回 400 | 核对最新验证码、前导零、用途、过期时间及是否已使用。检查期间是否变更了邮箱或安全版本 |
 | 每次登录都要求邮件码 | 来源是否为空、代理是否变化、IPv4 出口或 User-Agent 前 64 个字符是否改变。不要通过关闭提醒尝试取消 MFA |
 | 验证器显示正确但提交失败 | 是否重复使用同一步，手机与服务器是否对时，是否误扫旧的待确认二维码，是否处于锁定期，多副本密钥是否一致 |
 | 只在切换网关后失败 | 对比两台网关解析得到的 source、转发的 User-Agent、身份数据库、JWT 签名配置和后端密钥 |
@@ -364,5 +434,7 @@ sequenceDiagram
 ### 10.3 已验证范围
 
 `50ecf825` 的历史隔离联调使用两个真实 pri-gateway 进程，连接 Account、OMS、撮合、pg-writer 等服务。Google 签名密钥和邮件投递使用测试替身。四笔真实测试成交生成八条双方成交记录，净手续费和保险基金余额均为 24,000,000 原子单位，即 0.24 USDT。回滚后流水与回滚前一致。这也说明测试应以成交后的实际余额为起点。
+
+邮件改动 `eac02167` 在隔离 SMTP 环境验证了 STARTTLS、认证、发码和跨网关确认，同时验证了拒绝明文和不可信证书。脚本 `cb4aca5d` 的测试见 [scripts/test_enable_gmail.py](../scripts/test_enable_gmail.py)，使用模拟 SMTP。服务端邮箱验证回归见 [services/pri-gateway/tests/email_provider.py](../services/pri-gateway/tests/email_provider.py)。
 
 本次文档核对不代表已完成真实手机扫码、Google 生产登录、真实邮件送达、生产 Nginx 分流或灾备恢复演练。上线前应在授权的预发布环境对这些路径分别验收。

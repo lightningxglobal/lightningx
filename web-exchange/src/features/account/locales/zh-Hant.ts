@@ -52,6 +52,7 @@ export default {
     mfaRestart: '驗證碼錯誤，或登入已逾時。請從輸入密碼重新開始。',
     mfaBack: '返回重新輸入密碼',
     subtitleEmail: '這是你的帳戶沒用過的裝置。我們已把 6 位數驗證碼寄到你的電子郵件，輸入後即可完成登入',
+    recoveryEmail: 'To use a recovery code on a new device, also enter the six-digit code sent to your email.',
     subtitleTotpEmail: '這是你的帳戶沒用過的裝置。請輸入身分驗證器 App 顯示的驗證碼，以及我們寄到你電子郵件的 6 位數驗證碼，兩個都正確才能完成登入',
     emailCode: '電子郵件驗證碼（6 位數）',
     emailHint: '請查看帳戶綁定的電子郵件信箱。驗證碼 5 分鐘內有效，只能使用一次。',

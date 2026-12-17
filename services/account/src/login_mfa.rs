@@ -3,60 +3,78 @@ use lightning_domain::user::models::User;
 use serde_json::Value;
 use user_service::operation_fingerprint as digest;
 
+#[test]
+fn authenticator_login_does_not_depend_on_mail() {
+    assert_eq!(login_factor(true, true), Some("totp"));
+    assert_eq!(login_factor(true, false), Some("totp"));
+    assert_eq!(login_factor(false, true), Some("email"));
+    assert_eq!(login_factor(false, false), None);
+}
+
+fn login_factor(totp: bool, unfamiliar: bool) -> Option<&'static str> {
+    match (totp, unfamiliar) {
+        (true, _) => Some("totp"),
+        (false, true) => Some("email"),
+        (false, false) => None,
+    }
+}
+
+async fn device_state(tx: &mut Tx, uid: i64, summary: &str, source: &str) -> Result<(i64, bool)> {
+    Ok(sqlx::query_as("SELECT security_version,email_verified_at IS NOT NULL
+        AND EXISTS(SELECT 1 FROM account_known_devices WHERE user_id=$1)
+        AND NOT EXISTS(SELECT 1 FROM account_known_devices WHERE user_id=$1 AND summary=$2 AND source=$3 AND source<>'')
+        FROM users WHERE id=$1")
+        .bind(uid).bind(summary).bind(source).fetch_one(&mut **tx).await?)
+}
+
 pub async fn begin(mut tx: Tx, h: &HeaderMap, user: &User) -> Result<Json<Value>> {
     let uid = user.id;
     let summary = sessions::summary(h);
     let source = sessions::source(h);
-    let (version,unfamiliar):(i64,bool)=sqlx::query_as("SELECT security_version,email_verified_at IS NOT NULL
-        AND EXISTS(SELECT 1 FROM account_known_devices WHERE user_id=$1)
-        AND NOT EXISTS(SELECT 1 FROM account_known_devices WHERE user_id=$1 AND summary=$2 AND source=$3 AND source<>'')
-        FROM users WHERE id=$1")
-        .bind(uid).bind(&summary).bind(&source).fetch_one(&mut *tx).await?;
+    let (version, unfamiliar) = device_state(&mut tx, uid, &summary, &source).await?;
     let totp = totp::enabled(&mut tx, uid).await?;
-    let factor = match (totp, unfamiliar) {
-        (true, true) => "totp_email",
-        (true, false) => "totp",
-        (false, true) => "email",
-        (false, false) => {
-            let grant = sessions::issue(&mut tx, h, user).await?;
-            audit(&mut tx, uid, "login_ok").await?;
-            tx.commit().await?;
-            return Ok(Json(grant));
-        }
+    let Some(factor) = login_factor(totp, unfamiliar) else {
+        let grant = sessions::issue(&mut tx, h, user).await?;
+        audit(&mut tx, uid, "login_ok").await?;
+        tx.commit().await?;
+        return Ok(Json(grant));
     };
     let ticket = email::random_hex()? + &email::random_hex()?;
-    let mail = if unfamiliar {
-        let sender = email::Mail::configured().map_err(|_| Failure::LoginEmailUnavailable)?;
-        let (address, code) = email::prepare(&mut tx, uid, "login").await?;
-        email::consume(&mut tx, uid, "login").await?;
-        Some((sender, address, code))
-    } else {
-        None
-    };
-    let hash = mail
-        .as_ref()
-        .map(|(_, _, code)| digest(format!("login:{ticket}:{code}").as_bytes()));
     sqlx::query("DELETE FROM account_login_tickets WHERE expires_at<=now()")
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO account_login_tickets(digest,user_id,version,summary,source,email_digest)
-        VALUES($1,$2,$3,$4,$5,$6)",
+        "INSERT INTO account_login_tickets(digest,user_id,version,summary,source)
+        VALUES($1,$2,$3,$4,$5)",
     )
     .bind(digest(ticket.as_bytes()))
     .bind(uid)
     .bind(version)
     .bind(summary)
     .bind(source)
-    .bind(hash)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
-    if let Some((sender, address, code)) = mail {
-        sender.deliver(&address, "login", &code).await?
+    if factor == "email" {
+        return challenge_email(tx, uid, &ticket, factor).await;
     }
+    tx.commit().await?;
     Ok(Json(json!({"ticket":ticket,"factor":factor,"kind":"mfa"})))
 }
+
+async fn challenge_email(mut tx: Tx, uid: i64, ticket: &str, factor: &str) -> Result<Json<Value>> {
+    let sender = email::Mail::configured().map_err(|_| Failure::LoginEmailUnavailable)?;
+    let (address, code) = email::prepare(&mut tx, uid, "login").await?;
+    email::consume(&mut tx, uid, "login").await?;
+    sqlx::query("UPDATE account_login_tickets SET email_digest=$2 WHERE digest=$1")
+        .bind(digest(ticket.as_bytes()))
+        .bind(digest(format!("login:{ticket}:{code}").as_bytes()))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    sender.deliver(&address, "login", &code).await?;
+    Ok(Json(json!({"ticket":ticket,"factor":factor,"kind":"mfa"})))
+}
+
 #[derive(Deserialize)]
 pub struct Challenge {
     ticket: String,
@@ -92,7 +110,15 @@ pub async fn complete(
     .await?
     .ok_or(Failure::Unauthorized)?;
     let enabled = totp::enabled(&mut tx, uid).await?;
-    if let Some(hash) = expected {
+    // A new device needs email only for the recovery-code fallback, never for a live TOTP.
+    let recovery = enabled && req.code.len() >= 10;
+    if recovery && expected.is_none() {
+        let (_, unfamiliar) = device_state(&mut tx, uid, &sessions::summary(&h), &sessions::source(&h)).await?;
+        if unfamiliar {
+            return challenge_email(tx, uid, &req.ticket, "totp_email").await;
+        }
+    }
+    if let Some(hash) = expected.filter(|_| !enabled || recovery) {
         let code = if enabled { &req.email_code } else { &req.code };
         if digest(format!("login:{}:{code}", req.ticket).as_bytes()) != hash {
             sqlx::query("UPDATE account_login_tickets SET failures=failures+1 WHERE digest=$1")
@@ -106,7 +132,8 @@ pub async fn complete(
         return Err(Failure::Unauthorized);
     }
     if enabled {
-        tx = totp::check(tx, uid, &req.code, totp::Proof::OrRecovery).await?
+        let proof = if recovery { totp::Proof::OrRecovery } else { totp::Proof::Required };
+        tx = totp::check(tx, uid, &req.code, proof).await?
     }
     sqlx::query("DELETE FROM account_login_tickets WHERE digest=$1")
         .bind(key)

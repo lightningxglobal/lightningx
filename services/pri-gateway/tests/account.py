@@ -178,7 +178,7 @@ def exercise(root, env, sql, provider, messages, private):
     assert sql(f"SELECT locked_until>now() FROM users WHERE id={uid}") == 't'
     sql(f"UPDATE users SET locked_until=now()-interval '1 second' WHERE id={uid}")
     assert call('POST', 'auth/login', new)['user']['id'] == uid
-    credential = email_provider.verify(call, sql, messages, private, int(env.public.split(':')[1]))
+    credential, (mfa_uid, seed, password) = email_provider.verify(call, sql, messages, private, int(env.public.split(':')[1]))
     assert first_gateway.poll() is None and second_gateway.poll() is None
     stop(account)
     call('POST', 'auth/login', new, expected=502)
@@ -191,12 +191,31 @@ def exercise(root, env, sql, provider, messages, private):
     error = call('POST', 'auth/login', new, expected=503, device='new-browser-without-mail')
     assert error['code'] == 'login_email_unavailable'
     assert call('POST', 'auth/login', new)['user']['id'] == uid
-    identity = dict(sub='first-True', email='first-True@gmail.com')
+    identity = dict(sub='first-False', email='first-False@gmail.com')
     error = call('POST', 'auth/google', credential(**identity), expected=503, device='new-browser-without-mail')
     assert error['code'] == 'login_email_unavailable'
+    from second_factor import pin
+    identity = dict(sub='first-True', email='first-True@gmail.com')
+    mfa = 'auth/login/mfa'
+    for path, data, dev in [('auth/google', credential(**identity), 'new-google'),
+                            ('auth/login', dict(email=identity['email'], password=password), 'new-password')]:
+        challenge = call('POST', path, data, device=dev)
+        assert challenge['factor'] == 'totp' and 'token' not in challenge
+        ticket = challenge['ticket']
+        call('POST', mfa, dict(ticket=ticket, code=''), device=dev, expected=401)
+        call('POST', mfa, dict(ticket=ticket, code='TEST1-TEST2'), device=dev, expected=503)
+        assert sql(f"SELECT count(*) FROM account_known_devices WHERE user_id={mfa_uid} AND summary='{dev}'") == '0'
+        sql(f"UPDATE account_totp SET last_step=-1 WHERE user_id={mfa_uid}")
+        proof = dict(ticket=ticket, code=pin(seed))
+        call('POST', mfa, proof, device='different-browser', expected=401)
+        assert call('POST', mfa, proof, device=dev, alternate=True)['account_id'] == mfa_uid
+        call('POST', mfa, proof, device=dev, expected=401)
+        for table in ('account_known_devices', 'account_sessions'):
+            assert sql(f"SELECT count(*) FROM {table} WHERE user_id={mfa_uid} AND summary='{dev}' AND source<>''") == '1'
+    assert sql(f"SELECT count(*) FROM account_notices WHERE user_id={mfa_uid} AND kind='login_new_device'") != '0'
     known = call('POST', 'auth/google', credential(**identity))
     assert known['factor'] == 'totp' and 'token' not in known
-    print('Unconfigured new device mail blocked, known device login passed', flush=True)
+    print('New device Google and password TOTP without mail, recovery and email protections passed', flush=True)
 
 
 if __name__ == '__main__':

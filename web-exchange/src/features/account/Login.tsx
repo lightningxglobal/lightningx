@@ -62,7 +62,7 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
   const [mfaCode, setMfaCode] = useState('')
   const [mfaMode, setMfaMode] = useState<MfaMode>('code')
   // 第二步要的是哪种码：验证器（totp），或新设备登录时发到邮箱的码（email，功能清单 10.7.7），
-  // 或开了验证器的新设备两个都要（totp_email，用户 2026-11-20 裁定）
+  // 新设备选择恢复码时，服务端会追加邮件验证。
   const [factor, setFactor] = useState<api.LoginFactor>('totp')
   const [emailCode, setEmailCode] = useState('')
   const [restarted, setRestarted] = useState(false)
@@ -70,7 +70,7 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
   const errors = validateLogin(username, password)
   const contactErrors = !rust && mode === 'register' ? validateContact(email, phone) : {}
   const codeError = ticket !== null && submitted ? validateMfaCode(mfaCode, mfaMode) : undefined
-  const bothCodes = factor === 'totp_email'
+  const bothCodes = factor === 'totp_email' && (!rust || mfaMode === 'recovery')
   const emailCodeError = ticket !== null && bothCodes && submitted ? validateMfaCode(emailCode, 'code') : undefined
 
   const finish = (r: api.Granted, name: string) => {
@@ -103,7 +103,15 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
       setPending(true)
       try {
         if (rust) {
-          const result = await read<{ token: string }>('auth/login/mfa', undefined, { ticket, code: mfaCode, email_code: emailCode })
+          const result = await read<SignIn>('auth/login/mfa', undefined, { ticket, code: mfaCode, email_code: emailCode })
+          if ('ticket' in result) {
+            setTicket(result.ticket)
+            setFactor(result.factor)
+            setEmailCode('')
+            setSubmitted(false)
+            setPending(false)
+            return
+          }
           finish(grant(result), currentUser(result.token))
           return
         }
@@ -178,7 +186,7 @@ export function Login({ onLogin, initialMode = 'login' }: { onLogin: (s: Session
       <div className="exchange-entry-frame">
         <form className="login-card exchange-entry-form" aria-labelledby="exchange-entry-title" onSubmit={(e) => void submit(e)} noValidate>
           <h1 id="exchange-entry-title">{title}</h1>
-          {(mfa || register) && <p className="muted">{mfa ? (factor === 'email' ? t('login.subtitleEmail') : bothCodes ? t('login.subtitleTotpEmail') : t('login.subtitleMfa')) : t('login.subtitleRegister')}</p>}
+          {(mfa || register) && <p className="muted">{mfa ? (factor === 'email' ? t('login.subtitleEmail') : bothCodes ? t(rust ? 'login.recoveryEmail' : 'login.subtitleTotpEmail') : t('login.subtitleMfa')) : t('login.subtitleRegister')}</p>}
 
           {restarted && <Notice kind="warn">{t('login.mfaRestart')}</Notice>}
 

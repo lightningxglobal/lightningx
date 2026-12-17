@@ -54,6 +54,7 @@ const en: typeof zhHant = {
     mfaRestart: 'The code was wrong, or the login timed out. Start again from your password.',
     mfaBack: 'Back to enter your password again',
     subtitleEmail: 'This is a new device for your account. We sent a 6-digit code to your email; enter it to finish logging in',
+    recoveryEmail: 'To use a recovery code on a new device, also enter the six-digit code sent to your email.',
     subtitleTotpEmail: 'This is a new device for your account. Enter the code from your authenticator app and the 6-digit code we sent to your email; you need both to finish logging in',
     emailCode: 'Email verification code (6 digits)',
     emailHint: 'Check the inbox of the email address on your account. The code is valid for 5 minutes and works once.',

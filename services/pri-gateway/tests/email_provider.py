@@ -92,7 +92,7 @@ def verify(call, sql, messages, private, port):
     call('POST', google+'/link', dict(link, password=password), token)
     assert call('POST', google, credential(**alternate))['account_id'] == registered['account_id']
     from second_factor import verify_google_only, verify_first_password
-    verify_first_password(call, sql, credential)
+    mfa_user = verify_first_password(call, sql, credential)
     call('POST', 'auth/totp/enroll', dict(google=credential(token, 'enroll', **alternate)), token, 401)
     verify_google_only(call, sql, credential)
     assert messages.empty()
@@ -175,4 +175,4 @@ def verify(call, sql, messages, private, port):
     verify_settings(call, sql, messages, email, new, uid, port)
     assert messages.empty()
     print('Email verification, cooldown, lockout, expiry, password reset and invalidation passed', flush=True)
-    return credential
+    return credential, mfa_user

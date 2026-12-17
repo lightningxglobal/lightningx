@@ -29,7 +29,7 @@ export async function read<T>(path: string, token?: string, body?: object, signa
     const result = await response.json() as {retry_after_ms?: number}
     throw new RustError(429, result.retry_after_ms)
   }
-  if (response.status === 503 && (path === 'auth/google' || path === 'auth/login')) {
+  if (response.status === 503 && (path === 'auth/google' || path === 'auth/login' || path === 'auth/login/mfa')) {
     const reason = await response.json().catch(() => null) as { code?: string } | null
     throw new RustError(503, 0, reason?.code === 'login_email_unavailable')
   }

@@ -58,6 +58,7 @@ def verify_first_password(call, sql, credential):
                 grant = call('POST', 'auth/login/mfa', dict(ticket=grant['ticket'], code=pin(seed)))
             assert grant['account_id'] == uid
     print('First password, Google and password login, TOTP, session isolation and overwrite denial passed', flush=True)
+    return uid, seed, password
 
 
 def verify_google_only(call, sql, credential):
@@ -152,8 +153,11 @@ def verify_factors(call, sql, messages, credential, address, password, local):
     assert call('GET', 'auth/recovery-codes', token=token)['remaining'] == 9
     sql("UPDATE account_email_sends SET sent_at=now()-interval '61 seconds' WHERE purpose='login'")
     two = call('POST', 'auth/google', credential(), device='new-browser')
-    assert two['factor'] == 'totp_email' and 'token' not in two
+    assert two['factor'] == 'totp' and 'token' not in two and messages.empty()
     proof2 = dict(ticket=two['ticket'], code=codes[1])
+    extra = call('POST', mfa, proof2, device='new-browser')
+    assert extra['factor'] == 'totp_email' and extra['ticket'] == two['ticket'] and 'token' not in extra
+    assert call('GET', 'auth/recovery-codes', token=token)['remaining'] == 9
     call('POST', mfa, proof2, expected=401, device='new-browser')
     assert call('POST', mfa, dict(proof2, email_code=mail()), device='new-browser')['account_id'] == uid
     # Exercise a fresh step without sleeping for a wall clock boundary.

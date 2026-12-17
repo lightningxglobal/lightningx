@@ -47,23 +47,25 @@ def verify(base, key, call, sql, uid, token, maker, order, restart):
     wait(lambda: sql(f"SELECT count(*) FROM orders WHERE id IN ({oid},{tid}) AND status=5") == '2')
     # The earlier admin tier test left a long position here. Supply only a fraction.
     call('POST', 'orders', dict(order, quantity='0.1'), maker)
-    result = action('force-close', 'partial-1', symbol='BTC_USDT')
+    result = action('force-close', 'partial-1', symbol='BTC_USDT', margin_mode='cross')
     assert result['status'] == 'partial', result
     assert 0 < result['remaining_lots'] < result['requested_lots']
+    assert result['margin_mode'] == 'cross'
+    admin('force-close', 409, request_id='partial-1', symbol='BTC_USDT', margin_mode='isolated')
     admin('cancel-all', 409, request_id='partial-1')
     call('POST', 'orders', dict(order, quantity='4'), maker)
-    result = action('force-close', 'close-2', symbol='BTC_USDT')
+    result = action('force-close', 'close-2', symbol='BTC_USDT', margin_mode='cross')
     assert result['status'] == 'completed' and result['remaining_lots'] == 0, result
-    assert action('force-close', 'flat-3', symbol='BTC_USDT')['status'] == 'flat'
+    assert action('force-close', 'flat-3', symbol='BTC_USDT', margin_mode='cross')['status'] == 'flat'
     admin(policy=dict(close_only=False, block_outflow=False, max_leverage=None))
     # Simulate interruption between a terminal fill and the action status write.
     admin(policy=policy)
-    sql(f"INSERT INTO oms_admin_actions(user_id,request_id,status,symbol,order_id) VALUES "
-        f"({uid},'recover','submitting','BTC_USDT',{int(result['order_id'])})")
+    sql(f"INSERT INTO oms_admin_actions(user_id,request_id,status,symbol,margin_mode,order_id) VALUES "
+        f"({uid},'recover','submitting','BTC_USDT','cross',{int(result['order_id'])})")
     restart()
     wait(lambda: sql(f"SELECT status FROM oms_admin_actions WHERE user_id={uid} AND request_id='recover'") == 'unknown')
     assert admin(request_id='recover')['status'] == 'unknown'
-    assert admin('force-close', request_id='recover', symbol='BTC_USDT')['status'] == 'unknown'
+    assert admin('force-close', request_id='recover', symbol='BTC_USDT', margin_mode='cross')['status'] == 'unknown'
     assert admin(request_id='recover', reconciled=True)['status'] == 'reconciled'
     assert call('POST', 'orders', order, token, 400)['reason'] == 'account_restricted'
     admin(policy=dict(close_only=False, block_outflow=False, max_leverage=None))

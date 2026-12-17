@@ -1,7 +1,7 @@
 use super::*;
 use lightning_domain::risk::PositionSide;
 
-pub(super) async fn close(s: &AppState, a: &Action, symbol: &str)
+pub(super) async fn close(s: &AppState, a: &Action, symbol: &str, mode: lightning_model::MarginKind)
     -> sqlx::Result<(&'static str, Option<i64>)>
 {
     let user = a.user_id;
@@ -11,7 +11,7 @@ pub(super) async fn close(s: &AppState, a: &Action, symbol: &str)
     let (close_side, qty) = {
         let _guard = lock.state.lock().unwrap_or_else(|p| p.into_inner());
         if !drained(s, user, false) { return Ok(("not_drained", None)); }
-        let Some(pos) = s.risk_engine.positions.get(&s.risk_engine.legacy_key(user, instrument)) else {
+        let Some(pos) = s.risk_engine.positions.get(&(user, instrument, mode)) else {
             return Ok(("flat", Some(0)));
         };
         let side = match pos.side {
@@ -35,7 +35,7 @@ pub(super) async fn close(s: &AppState, a: &Action, symbol: &str)
     if s.catalog.check(symbol, Some(exec), qty, true).is_err() {
         return Ok(("instrument_restricted", Some(qty)));
     }
-    if !submit(s, user, symbol, close_side, qty, order_id, exec).await {
+    if !submit(s, user, symbol, mode, close_side, qty, order_id, exec).await {
         return Ok(("busy", Some(qty)));
     }
     let started = tokio::time::Instant::now();
@@ -47,7 +47,7 @@ pub(super) async fn close(s: &AppState, a: &Action, symbol: &str)
         }
         let _guard = lock.state.lock().unwrap_or_else(|p| p.into_inner());
         if s.pending_meta.contains_key(&order_id) || s.live_orders.contains_key(&order_id) { continue; }
-        let left = s.risk_engine.positions.get(&s.risk_engine.legacy_key(user, instrument)).map_or(0, |p| p.qty_lots);
+        let left = s.risk_engine.positions.get(&(user, instrument, mode)).map_or(0, |p| p.qty_lots);
         return Ok((if left == 0 { "completed" } else if left < qty { "partial" } else { "unfilled" }, Some(left)));
     }
 }
@@ -63,7 +63,7 @@ fn controls_only_mark_unconfirmed_ioc_unknown_once() {
     assert!(!overdue(Duration::from_secs(11), true));
 }
 
-pub(super) async fn submit(s: &AppState, user: i64, symbol: &str, close_side: Side, qty: i64, order_id: u64, exec: i64) -> bool {
+pub(super) async fn submit(s: &AppState, user: i64, symbol: &str, mode: lightning_model::MarginKind, close_side: Side, qty: i64, order_id: u64, exec: i64) -> bool {
     let Some(cmd_tx) = &s.liq_cmd_tx else { return false; };
     if !crate::runtime::persist_admits(s.persist_pub.as_deref()) { return false; }
     let rules = SymbolRules::for_symbol(symbol);
@@ -93,7 +93,7 @@ pub(super) async fn submit(s: &AppState, user: i64, symbol: &str, close_side: Si
                 order_type: lightning_model::OrderType::Market,
                 time_in_force: TimeInForce::IOC,
                 flags: lightning_model::OrderFlags(lightning_model::OrderFlags::REDUCE_ONLY)
-                    .with_margin_mode(s.risk_engine.legacy_key(user, id_of(&sym16)).2),
+                    .with_margin_mode(mode),
                 source: lightning_model::OrderSource::Admin,
             },
             created_at_ms: received_ms,

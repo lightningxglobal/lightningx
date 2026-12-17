@@ -136,18 +136,19 @@ pub(super) struct Action {
     user_id: i64,
     request_id: String,
     symbol: Option<String>,
+    margin_mode: Option<lightning_model::MarginKind>,
 }
 
 pub(super) async fn cancel_all(State(s): State<AppState>, h: HeaderMap, JsonBody(req): JsonBody<Action>) -> Reply {
     authorize(&s, &h, req.user_id)?;
-    if req.symbol.is_some() { return Err(StatusCode::BAD_REQUEST); }
+    if req.symbol.is_some() || req.margin_mode.is_some() { return Err(StatusCode::BAD_REQUEST); }
     start(s, req).await
 }
 
 pub(super) async fn force_close(State(s): State<AppState>, h: HeaderMap, JsonBody(req): JsonBody<Action>) -> Reply {
     authorize(&s, &h, req.user_id)?;
     let symbol = req.symbol.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
-    if symbol.len() > 16 || SymbolRules::try_for_symbol(symbol).is_none()
+    if req.margin_mode.is_none() || symbol.len() > 16 || SymbolRules::try_for_symbol(symbol).is_none()
         || !s.valid_symbols.contains(symbol) || id_of(&pack_str16(symbol)) == 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -163,14 +164,14 @@ async fn start(s: AppState, req: Action) -> Reply {
         let mut active = lock.control.lock().await;
         let db = s.db.as_ref();
         match status(db, user, &id).await {
-            Ok(row) if row.0["symbol"] == json!(req.symbol) => return Ok(row),
+            Ok(row) if row.0["symbol"] == json!(req.symbol) && row.0["margin_mode"] == json!(req.margin_mode) => return Ok(row),
             Ok(_) => return Err(StatusCode::CONFLICT),
             Err(StatusCode::NOT_FOUND) => (),
             Err(e) => return Err(e),
         }
-        let n = sqlx::query("INSERT INTO oms_admin_actions(user_id,request_id,symbol,status)
-            SELECT id,$2,$3,'draining' FROM users WHERE id=$1 ON CONFLICT DO NOTHING")
-            .bind(user).bind(&id).bind(&req.symbol).execute(db).await.map_err(unavailable)?;
+        let n = sqlx::query("INSERT INTO oms_admin_actions(user_id,request_id,symbol,status,margin_mode)
+            SELECT id,$2,$3,'draining',$4 FROM users WHERE id=$1 ON CONFLICT DO NOTHING")
+            .bind(user).bind(&id).bind(&req.symbol).bind(req.margin_mode.map(|m| m.as_str())).execute(db).await.map_err(unavailable)?;
         if n.rows_affected() != 1 { return Err(StatusCode::CONFLICT); }
         let acquired = {
             let _guard = lock.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -238,7 +239,8 @@ async fn execute(s: &AppState, a: &Action) -> sqlx::Result<(&'static str, Option
     }
     match &a.symbol {
         None => Ok(("completed", None)),
-        Some(symbol) => ioc::close(s, a, symbol).await,
+        Some(symbol) => ioc::close(s, a, symbol, a.margin_mode.ok_or_else(||
+            sqlx::Error::Protocol("missing force-close margin_mode".into()))?).await,
     }
 }
 
@@ -269,16 +271,52 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn admin_close_retry_keeps_original_mode() {
+        use lightning_model::MarginKind;
+        let pg = lightning_infra::db::create_pool_sized(&std::env::var("DATABASE_URL").unwrap(), 4).await.unwrap();
+        lightning_infra::db::run_migrations(&pg).await.unwrap();
+        let user: i64 = sqlx::query_scalar("INSERT INTO users (email,password_hash)
+            VALUES (gen_random_uuid()::text || '@close.test','x') RETURNING id")
+            .fetch_one(&pg).await.unwrap();
+        let state = AppState { db: Arc::new(pg.clone()), ..test_state(user) };
+        let action = |mode| Action { user_id: user, request_id: "retry".into(),
+            symbol: Some("BTC_USDT".into()), margin_mode: Some(mode) };
+        let first = start(state.clone(), action(MarginKind::Isolated)).await.unwrap();
+        let retry = start(state.clone(), action(MarginKind::Isolated)).await.unwrap();
+        let conflict = start(state.clone(), action(MarginKind::Cross)).await;
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let row = status(&pg, user, "retry").await.unwrap();
+                if row.0["status"] != "draining" { break row; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        sqlx::query("DELETE FROM users WHERE id=$1").bind(user).execute(&pg).await.unwrap();
+        assert_eq!(first.0["margin_mode"], "isolated");
+        assert_eq!(retry.0["margin_mode"], "isolated");
+        assert_eq!(conflict.unwrap_err(), StatusCode::CONFLICT);
+        assert_eq!(result.0["status"], "flat");
+    }
+
+    #[tokio::test]
+    async fn controls_decode_the_requested_leg() {
+        let action = json!({"user_id":7,"request_id":"close","symbol":"BTC_USDT","margin_mode":"isolated"});
+        assert!(serde_json::from_value::<Action>(action).is_ok());
+    }
+
+    #[tokio::test]
     async fn controls_ioc_has_no_margin_and_no_insurance_takeover() {
         let mut s = test_state(7);
         let q = Arc::new(crate::runtime::PriorityOrders::new(1));
         s.liq_cmd_tx = Some(q.clone());
-        assert!(ioc::submit(&s, 7, "BTC_USDT", Side::Sell, 3, 11, 9500).await);
+        assert!(ioc::submit(&s, 7, "BTC_USDT", lightning_model::MarginKind::Isolated, Side::Sell, 3, 11, 9500).await);
         let frame = q.pop().unwrap();
         assert_eq!({frame.quantity_lots}, 3);
         assert_eq!(frame.reduce_only, 1);
         assert_eq!(frame.time_in_force, lightning_transport::tif_to_wire(TimeInForce::IOC));
         let meta = s.pending_meta.get(&11).unwrap();
+        assert_eq!(meta.terms.flags.margin_mode(), Some(lightning_model::MarginKind::Isolated));
         assert_eq!(meta.liq_price_ticks, 0);
         assert_eq!(meta.terms.source, lightning_model::OrderSource::Admin);
     }

@@ -2,6 +2,9 @@ use super::*;
 
 #[derive(serde::Deserialize)]
 pub(crate) struct PlaceTriggerRequest {
+    margin_mode: Option<Value>,
+    #[serde(default)]
+    reduce_only: bool,
     symbol: String,
     side: String,       // "buy" | "sell"
     order_type: String, // "limit" | "market"
@@ -103,10 +106,16 @@ pub(crate) async fn handle_place_trigger(
             },
         };
 
+        let margin_mode = crate::entry::order_input::margin_mode(req.margin_mode.as_ref())?;
+        if margin_mode == lightning_model::MarginKind::Isolated && !s.external_margin {
+            return Err(OrderReason::AccountRestricted);
+        }
+        if req.reduce_only {
+            return Err(OrderReason::InvalidOrderType);
+        }
         let id = s.next_order_id.take().ok_or(OrderReason::SystemBusy)? as i64;
         let pending = crate::risk::trigger::PendingTrigger {
-            margin_mode: s.risk_engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(
-                &lightning_transport::pack_str16(&req.symbol))).2,
+            margin_mode,
             id, user_id, side, is_market, trigger_price_ticks: trigger_ticks, price_ticks, qty_lots,
         };
         Ok((req.symbol, rules, direction, pending))
@@ -151,10 +160,11 @@ pub(crate) async fn handle_place_trigger(
             .into_response();
     }
     // Insert into memory only after the database accepts the row.
+    let mode = pending.margin_mode;
     s.trigger_books.entry(symbol).or_default().lock().insert(direction, pending);
     (
         StatusCode::OK,
-        Json(json!({"order_id": id.to_string(), "status": "untriggered"})),
+        Json(json!({"order_id": id.to_string(), "status": "untriggered", "margin_mode": mode})),
     )
         .into_response()
 }
@@ -231,6 +241,8 @@ mod tests {
             exp: usize::MAX,
         };
         let req = PlaceTriggerRequest {
+            margin_mode: Some(json!("cross")),
+            reduce_only: false,
             symbol: symbol.into(),
             side: "sell".into(),
             order_type: "market".into(),
@@ -275,6 +287,21 @@ mod tests {
     async fn trigger_rejects_json_numbers() {
         let state = crate::entry::rest::test_state(7);
         for (body, reason) in [
+            (
+                json!({"symbol":"BTC_USDT","side":"sell","order_type":"market",
+                    "trigger_price":"100","quantity":"1","margin_mode":"isolated"}),
+                "account_restricted",
+            ),
+            (
+                json!({"symbol":"BTC_USDT","side":"sell","order_type":"market",
+                    "trigger_price":"100","quantity":"1"}),
+                "margin_mode_required",
+            ),
+            (
+                json!({"symbol":"BTC_USDT","side":"sell","order_type":"market",
+                    "trigger_price":"100","quantity":"1","margin_mode":"cross","reduce_only":true}),
+                "invalid_order_type",
+            ),
             (
                 json!({"symbol": "BTC_USDT", "side": "sell", "order_type": "market",
                     "trigger_price": 100, "quantity": "1"}),

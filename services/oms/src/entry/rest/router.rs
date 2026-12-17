@@ -414,10 +414,10 @@ mod tests {
         // A new trigger answers with its id as a string.
         let placed = call_with_body(
             user,
-            pg_state(user),
+            AppState { external_margin: true, ..pg_state(user) },
             "POST",
             "/api/trigger-orders",
-            r#"{"symbol":"BTC_USDT","side":"sell","order_type":"market","trigger_price":"48000","quantity":"0.01"}"#,
+            r#"{"symbol":"BTC_USDT","margin_mode":"isolated","side":"sell","order_type":"market","trigger_price":"48000","quantity":"0.01"}"#,
         )
         .await;
         let placed = (placed.status(), body_json(placed).await);
@@ -426,7 +426,7 @@ mod tests {
             .and_then(|id| id.parse::<i64>().ok())
         {
             Some(id) => {
-                sqlx::query_scalar("SELECT status FROM orders WHERE id = $1 AND user_id = $2")
+                sqlx::query_scalar("SELECT status FROM orders WHERE id = $1 AND user_id = $2 AND flags = 4")
                     .bind(id)
                     .bind(user)
                     .fetch_optional(&pg)
@@ -499,6 +499,7 @@ mod tests {
 
         assert_eq!(placed.0, StatusCode::OK, "{}", placed.1);
         assert_eq!(placed.1["status"], "untriggered");
+        assert_eq!(placed.1["margin_mode"], "isolated");
         assert_eq!(
             placed_row,
             Some(7),

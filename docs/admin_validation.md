@@ -174,3 +174,13 @@ e8ec49fb 使用 `python3 scripts/run_admin_validation.py check --bin-dir "$BIN" 
 | 下撤 | 采集和查询 | 72,692 指令 | 100.449 / 167.876 / 184.057 | 100.589 / 168.126 / 184.557 | 98.405 / 162.747 / 177.915 |
 
 固定速率期间查询 73 组，闭环 87 组，均观察到 3 次 OMS 状态刷新。固定速率完成量下降 0.20%，闭环吞吐下降 7.64%，与前述三轮中位数方向一致。固定速率的首条状态 P99.9 仍接近 1 ms。采集、查询、Account 和 Admin 随同一开关改变，尚未隔离各自贡献。测试不包括后台并发执行大范围历史对账时的性能。
+
+## BTC_USDT 停牌与复牌联测
+
+Linux 88 使用 `a5e24a2c` 脚本和 `88d91d89` release 二进制，两者之间只有脚本变化。准备 Python websockets 15、Docker、Aeron 和包含 market-data-gateway、kline-service 的 release 目录，执行 `python3 -B scripts/run_admin_validation.py halt --bin-dir "$BIN" --aeronmd /usr/local/bin/aeronmd`。脚本使用隔离的 PostgreSQL、Redpanda 和 IPC，等下一分钟成交来检查收线。
+
+- Admin 停牌、复牌请求分别耗时 11.0 ms、6.1 ms，各一次。只计至 lightning-data 操作回执。测试脚本随后独立观察各实例，不要求订阅方回执，也没有测量全链路传播时间。
+- 双 OMS 准入版本和主备撮合目录版本均从 1 到 2 再到 3。停牌后两个私有网关各拒绝普通单和只减仓单各一笔，两台 OMS 对每批两笔逐项拒绝，原因码均为 21。原有两笔挂单保留，撤掉其中一笔，数据库确认撤单终态，停牌期间无成交。
+- 复牌后另一台 OMS 的买单与原挂单成交，Ticker 最新价为 100。跨分钟再成交一次，核对两个成交号、四条成交明细、一根已关闭的 1m K 线和主备定序进度一致。
+- 公网 SDK 已更新时，合约 API 仍分别显示旧的 OPEN 和 HALTED。脚本显式调整隔离配置的 `public_catalog_version` 后才分别显示 HALTED 和 OPEN。K 线检查只覆盖成交消费与写库。
+- Liquidator SDK 跟随到 2、3，交易参数版本保持 1。未触发真实强平。另跑 `cargo test --locked --release --workspace --bin exchange-engine catalog::`，3 项通过，覆盖撮合对停牌下普通单拒绝、强平 IOC 放行的区别。此次未测试变更价格步长或合约乘数。

@@ -48,6 +48,43 @@ class LocalAuthenticator:
         return dict(ticket=challenge['ticket'], credential=credential)
 
 
+def verify_phrase(call, sql, box, user, email):
+    uid, token = user['user']['id'], user['token']
+    path = 'auth/anti-phishing'
+
+    def set_phrase(value, operation):
+        data = dict(password='Verified-123', phrase=value)
+        assert call('PUT', path, data, token, operation=operation)['phrase'] == value
+        assert call('GET', path, token=token, alternate=True)['phrase'] == value
+
+    def mail_contains(title, footer):
+        def delivered():
+            for entry in box.glob('*.json'):
+                try:
+                    m = json.loads(entry.read_text())
+                except json.JSONDecodeError:
+                    continue  # The capture writer can still be flushing the file.
+                if m['to'] == email and m['subject'] == 'LightningX ' + title:
+                    lines = [s for s in m['text'].splitlines() if s.startswith('Anti-phishing phrase:')]
+                    assert lines == (['Anti-phishing phrase: ' + footer] if footer else [])
+                    return True
+            return False
+        wait(delivered)
+
+    set_phrase('Blue-Ocean', 'setup')
+    set_phrase('Blue-Ocean', 'setup')
+    assert sql(f"SELECT count(*) FROM audit_log WHERE actor_user_id={uid} AND action='anti_phishing_changed'") == '1'
+    call('POST', 'auth/password/reset/request', dict(email=email))
+    mail_contains('Password reset', 'Blue-Ocean')
+    set_phrase('Blue-River', 'change')
+    call('POST', 'auth/email/otp/send', dict(action='email_change'), token)
+    mail_contains('Change email', 'Blue-River')
+    set_phrase('', 'disable')
+    call('POST', 'auth/email/otp/send', dict(action='passkey_add'), token)
+    mail_contains('Add a passkey', '')
+    print('Anti-phishing setup, replay, reset, change and removal passed', flush=True)
+
+
 def verify(root, env, call, sql, common, key, uid, seed):
     box = root / 'capture'
     box.mkdir(mode=0o700)
@@ -90,6 +127,8 @@ def verify(root, env, call, sql, common, key, uid, seed):
     assert int(stats['account_notice_oldest_seconds']) >= 300 and int(stats['account_notice_pending']) >= 1
     print('Password policy, local delivery, failed delivery, throttling and backlog metrics passed', flush=True)
 
+    verify_phrase(call, sql, box, user, email)
+
     def otp():
         sql(f'UPDATE account_totp SET last_step=-1 WHERE user_id={uid}')
         return pin(seed)
@@ -104,6 +143,9 @@ def verify(root, env, call, sql, common, key, uid, seed):
     token = complete(call('POST', 'auth/login', dict(email='first-True@gmail.com', password='12345678')))
     assert sql(f"SELECT password_hash LIKE '$argon2id$%' FROM users WHERE id={uid}") == 't'
     print('Legacy password migration and rotated TOTP passed', flush=True)
+    proof = dict(password='12345678', phrase='River')
+    call('PUT', 'auth/anti-phishing', proof, token, 401, operation='require-totp')
+    call('PUT', 'auth/anti-phishing', dict(proof, totp=otp()), token, operation='require-totp')
     auth = LocalAuthenticator(root)
     keys = 'auth/passkeys'
     start = call('POST', keys + '/register/start', {}, token)

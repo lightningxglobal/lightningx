@@ -63,7 +63,7 @@ pub async fn begin(mut tx: Tx, h: &HeaderMap, user: &User) -> Result<Json<Value>
 
 async fn challenge_email(mut tx: Tx, uid: i64, ticket: &str, factor: &str) -> Result<Json<Value>> {
     let sender = email::Mail::configured().map_err(|_| Failure::LoginEmailUnavailable)?;
-    let (address, code) = email::prepare(&mut tx, uid, "login").await?;
+    let (address, code, phrase) = email::prepare(&mut tx, uid, "login").await?;
     email::consume(&mut tx, uid, "login").await?;
     sqlx::query("UPDATE account_login_tickets SET email_digest=$2 WHERE digest=$1")
         .bind(digest(ticket.as_bytes()))
@@ -71,7 +71,7 @@ async fn challenge_email(mut tx: Tx, uid: i64, ticket: &str, factor: &str) -> Re
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    sender.deliver(&address, "login", &code).await?;
+    sender.deliver(&address, "login", &code, &phrase).await?;
     Ok(Json(json!({"ticket":ticket,"factor":factor,"kind":"mfa"})))
 }
 

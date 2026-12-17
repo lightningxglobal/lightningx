@@ -46,7 +46,7 @@ pub fn endpoint(url: &str, _path: &str) -> String {
 
 pub use super::mail::Mail;
 impl Mail {
-    pub async fn deliver(&self, to: &str, purpose: &str, code: &str) -> Result<()> {
+    pub async fn deliver(&self, to: &str, purpose: &str, code: &str, phrase: &str) -> Result<()> {
         let (title, minutes) = match purpose {
             "passkey_add" => ("Add a passkey", 5),
             "passkey_remove" => ("Remove a passkey", 5),
@@ -62,7 +62,7 @@ impl Mail {
         let text = format!(
             "LightningX {title}\n\n{code}\n\nExpires in {minutes} minutes. Never share this code. Ignore this email if you did not request it."
         );
-        self.send(to, &format!("LightningX {title}"), &text, None).await
+        self.send(to, &format!("LightningX {title}"), &text, phrase, None).await
     }
 }
 
@@ -75,10 +75,11 @@ fn code_hash(uid: i64, purpose: &str, code: &str) -> Vec<u8> {
 }
 
 // The caller holds the user lock. Never hold it across the mail provider request.
-pub async fn prepare(tx: &mut Tx, uid: i64, purpose: &str) -> Result<(String, String)> {
+pub async fn prepare(tx: &mut Tx, uid: i64, purpose: &str) -> Result<(String, String, String)> {
     let reset = purpose == "reset";
-    let (address, version): (String, i64) = sqlx::query_as(
-        "SELECT lower(btrim(email)),security_version FROM users
+    let (address, version, phrase): (String, i64, String) = sqlx::query_as(
+        "SELECT lower(btrim(email)),security_version,
+       CASE WHEN email_verified_at IS NOT NULL THEN anti_phishing ELSE '' END FROM users
       WHERE id=$1 AND (email_verified_at IS NOT NULL)=$2",
     )
     .bind(uid)
@@ -123,15 +124,15 @@ pub async fn prepare(tx: &mut Tx, uid: i64, purpose: &str) -> Result<(String, St
         .bind(purpose)
         .execute(&mut **tx)
         .await?;
-    Ok((address, code))
+    Ok((address, code, phrase))
 }
 
 pub async fn send(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>> {
     let mail = Mail::configured()?;
     let (actor, mut tx) = authorize(&s.db, &h).await?;
-    let (address, code) = prepare(&mut tx, actor.uid, "verify").await?;
+    let (address, code, phrase) = prepare(&mut tx, actor.uid, "verify").await?;
     tx.commit().await?;
-    mail.deliver(&address, "verify", &code).await?;
+    mail.deliver(&address, "verify", &code, &phrase).await?;
     Ok(Json(json!({"sent":true})))
 }
 
@@ -175,9 +176,9 @@ async fn dispatch(s: AppState, name: String, mail: Mail, purpose: &'static str) 
     if user_service::is_revoked(uid) {
         return Err(Failure::Unauthorized);
     }
-    let (address, code) = prepare(&mut tx, uid, purpose).await?;
+    let (address, code, phrase) = prepare(&mut tx, uid, purpose).await?;
     tx.commit().await?;
-    mail.deliver(&address, purpose, &code).await
+    mail.deliver(&address, purpose, &code, &phrase).await
 }
 pub async fn request_reset(
     State(s): State<AppState>,
@@ -316,8 +317,8 @@ pub async fn send_otp(
     if matches!(req.action.as_str(), "passkey_add" | "passkey_remove") && totp::enabled(&mut tx, actor.uid).await? {
         return Err(Failure::Unauthorized);
     }
-    let (address, code) = prepare(&mut tx, actor.uid, &req.action).await?;
+    let (address, code, phrase) = prepare(&mut tx, actor.uid, &req.action).await?;
     tx.commit().await?;
-    mail.deliver(&address, &req.action, &code).await?;
+    mail.deliver(&address, &req.action, &code, &phrase).await?;
     Ok(Json(json!({"sent":true})))
 }

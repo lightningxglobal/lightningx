@@ -135,14 +135,11 @@ async fn deliver_one(db: &PgPool, mail: &email::Mail) -> Result<()> {
     let Some((id, address, kind, phrase)) = item else {
         return Ok(());
     };
-    let mut text = format!(
+    let text = format!(
         "LightningX security notice\n\n{}\n\nIf you did not authorize this action, freeze your account and contact support.",
         kind.replace('_', " ")
     );
-    if !phrase.is_empty() {
-        text.push_str(&format!("\n\nAnti-phishing phrase: {phrase}"))
-    }
-    mail.send(&address, "LightningX security notice", &text, Some(id)).await?;
+    mail.send(&address, "LightningX security notice", &text, &phrase, Some(id)).await?;
     sqlx::query(
         "UPDATE account_notices SET address='',phrase='',next_attempt='infinity' WHERE id=$1",
     )

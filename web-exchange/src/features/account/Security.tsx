@@ -79,6 +79,64 @@ function Row({ icon, name, description, status, statusText, children }: { icon: 
   )
 }
 
+function AntiPhishingRow({ token, passwordSet, totp }: {
+  token: string
+  passwordSet: boolean | undefined
+  totp: boolean | undefined
+}) {
+  const { t } = useTranslation('account')
+  const toast = useToast()
+  const [phrase, setPhrase] = useState<string>()
+  const [mode, setMode] = useState<'edit' | 'remove'>()
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    if (failed) return
+    const controller = new AbortController()
+    void read<{ phrase: string }>('auth/anti-phishing', token, undefined, controller.signal)
+      .then((result) => { if (!controller.signal.aborted) setPhrase(result.phrase) })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true) })
+    return () => controller.abort()
+  }, [token, failed])
+  const status = phrase === undefined ? 'unknown' : phrase ? 'enabled' : 'disabled'
+  const disabled = phrase === undefined || !passwordSet || totp === undefined
+  const remove = mode === 'remove'
+  const title = remove ? t('phrase.remove') : phrase ? t('phrase.change') : t('phrase.setup')
+  const fields: FieldSpec[] = []
+  if (!remove) fields.push({
+    name: 'phrase', label: t('phrase.field'), hint: t('phrase.hint'),
+    check: (v) => !v.trim() || new TextEncoder().encode(v.trim()).length > 32 ||
+      [...v.trim()].some((c) => c.charCodeAt(0) < 32 || (c.charCodeAt(0) >= 127 && c.charCodeAt(0) <= 159))
+      ? t('phrase.invalid') : undefined,
+  })
+  fields.push({ name: 'password', label: t('password.current'), secret: true, autoComplete: 'current-password' })
+  if (totp) fields.push({ name: 'totp', label: t('field.totp'), inputMode: 'numeric', autoComplete: 'one-time-code',
+    check: (v) => OTP_RE.test(v) ? undefined : t('validate.codeFormat') })
+  return <>
+    <Row icon="shield" name={t('phrase.title')} status={status} statusText={t(`status.${status}`)}
+      description={passwordSet === false ? t('phrase.needsPassword') : t('phrase.description')}>
+      {failed ? <Button onClick={() => setFailed(false)}>{t('phrase.retry')}</Button> : <>
+        {phrase && <Button disabled={disabled} onClick={() => setMode('remove')}>{t('phrase.remove')}</Button>}
+        <Button disabled={disabled} onClick={() => setMode('edit')}>{phrase ? t('phrase.change') : t('phrase.setup')}</Button>
+      </>}
+    </Row>
+    {mode && <OpDialog open onOpenChange={(v) => { if (!v) setMode(undefined) }} title={title}
+      description={remove ? t('phrase.warning') : t('phrase.description')}
+      intro={phrase ? <p>{t('phrase.current')} <strong><bdi>{phrase}</bdi></strong></p> : null}
+      fields={fields} submitLabel={remove ? t('phrase.remove') : t('phrase.save')}
+      requiredMessage={t('validate.required')} testId="anti-phishing"
+      run={async (v, key) => {
+        const result = await read<{ phrase: string }>('auth/anti-phishing', token,
+          { phrase: remove ? '' : v['phrase']?.trim(), password: v['password'], totp: v['totp'] },
+          undefined, 'PUT', key)
+        setPhrase(result.phrase)
+      }}
+      onSuccess={() => {
+        setMode(undefined)
+        toast({ kind: 'success', title: remove ? t('phrase.removed') : t('phrase.saved') })
+      }} />}
+  </>
+}
+
 export function SecurityPage() {
   const { t } = useTranslation('account')
   const { t: tc } = useTranslation()
@@ -185,6 +243,7 @@ export function SecurityPage() {
           <Button disabled={rust && !totp} onClick={() => setOpen('recovery')}>{t('rows.recovery.action')}</Button>
         </Row>
         {rust && <>
+          <AntiPhishingRow key={token} token={token} passwordSet={passwordSet} totp={totp} />
           <Row icon="key" name={t('passkeys.title')} description={t('passkeys.description')}>
             <Button disabled={!emailVerified || totp === undefined} onClick={() => setOpen('passkeys')}>{t('passkeys.manage')}</Button>
           </Row>

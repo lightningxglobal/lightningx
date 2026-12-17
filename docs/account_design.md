@@ -265,7 +265,8 @@ sequenceDiagram
 ### 6.3 提醒、防钓鱼与地址簿
 
 - `GET/PUT auth/notifications` 只允许关闭新地址和新设备登录提醒。历史中未出现过的地址和未出现过的组合分别判断，可能同时触发两种提醒。提醒按用户限频，每类 5 分钟内最多一次，每小时最多 10 封。待发内容保留一小时，发送后清除收件地址和防钓鱼码。
-- `GET/PUT auth/anti-phishing` 管理安全提醒中的防钓鱼短语。空字符串清除。不要把该短语当作登录凭据。
+- 在 Web 的 Account → Security → Anti-phishing code 设置、修改或关闭防钓鱼码。使用 `GET/PUT /api/pri/v1/auth/anti-phishing`，写入携带 `Idempotency-Key`、当前密码及已启用的 TOTP。Google 用户尚无密码时先设置密码。短语去除首尾空白，最多 32 个 UTF-8 字节，不允许控制字符。关闭时明确提交空字符串。当前会话保留。
+- [services/account/src/mail.rs](../services/account/src/mail.rs) 在投递前统一追加短语。已验证邮箱的登录、密码重置、敏感操作验证码和安全提醒均适用。初次验证和换邮箱时发往未验证地址的邮件不附加。已排队的提醒保留事件发生时的收件人和短语，修改后可能仍收到带旧码的在途邮件。短语仅供识别邮件，不能用作登录凭据，勿使用密码或恢复码。
 - `GET/POST auth/withdrawal-addresses` 和 `DELETE auth/withdrawal-addresses/{id}` 管理地址簿。写操作携带幂等键。设置防钓鱼短语和新增地址要求密码与已启用的动态码。最多 50 个有效地址、200 条历史记录，新增地址有 24 小时等待期。
 - 地址簿目前只提供管理能力。尚未实现按地址 ID 提现，直接输入地址的提现沿用原有校验。不能把地址簿等待期解读为所有提现均经过地址白名单。
 

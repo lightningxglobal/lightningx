@@ -1,5 +1,14 @@
 // 繁體中文：登录注册与账户中心包的文案。
 export default {
+  phrase: {
+    title: 'Anti-phishing code', setup: 'Set up', change: 'Change', remove: 'Turn off', retry: 'Retry',
+    description: 'Look for your code in emails sent to your verified address. If it is missing or wrong, open LightningX directly.',
+    needsPassword: 'Set a login password first to manage your anti-phishing code.',
+    field: 'New anti-phishing code', current: 'Current code', save: 'Save code',
+    hint: 'Choose a recognizable phrase up to 32 bytes. Never use a password or a recovery code.',
+    invalid: 'Enter up to 32 bytes of visible text.', warning: 'New emails will no longer include your code.',
+    saved: 'Anti-phishing code saved', removed: 'Anti-phishing code turned off',
+  },
   passkeys: {
     title: 'Passkeys', name: 'Passkey', manage: 'Manage', login: 'Sign in with a passkey',
     description: 'Use a fingerprint, face scan or device PIN to sign in.',

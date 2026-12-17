@@ -39,6 +39,8 @@ def provider(root):
             if msg['subject'] == 'LightningX security notice':
                 messages.notices.put((msg['to'][0], msg['text']))
             else:
+                if msg['subject'] == 'LightningX Email verification':
+                    assert 'Anti-phishing phrase:' not in msg['text']
                 messages.put((msg['to'][0], msg['text'].splitlines()[2]))
             self.send_response(200)
             self.end_headers()

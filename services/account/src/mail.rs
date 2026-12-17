@@ -86,8 +86,9 @@ impl Mail {
         })
     }
 
-    pub async fn send(&self, to: &str, subject: &str, text: &str, notice: Option<i64>) -> Result<()> {
-        let result = self.deliver_message(to, subject, text, notice).await;
+    pub async fn send(&self, to: &str, subject: &str, text: &str, phrase: &str, notice: Option<i64>) -> Result<()> {
+        let text = with_phrase(text, phrase);
+        let result = self.deliver_message(to, subject, &text, notice).await;
         let counter = if result.is_ok() { &metrics::SENT } else { &metrics::FAILED };
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         result
@@ -125,4 +126,18 @@ impl Mail {
         }
         Ok(())
     }
+}
+
+fn with_phrase(text: &str, phrase: &str) -> String {
+    if phrase.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{text}\n\nAnti-phishing phrase: {phrase}")
+    }
+}
+
+#[test]
+fn anti_phishing_footer_is_optional() {
+    assert_eq!(with_phrase("code", ""), "code");
+    assert_eq!(with_phrase("code", "North-88"), "code\n\nAnti-phishing phrase: North-88");
 }

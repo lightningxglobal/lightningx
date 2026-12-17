@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CASES_PER_INSERT: usize = 65_535 / 15;
+const CASES_PER_INSERT: usize = 65_535 / 17;
 const EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
@@ -205,7 +205,7 @@ async fn insert(connection: &mut PgConnection, pairs: &[Pair], decision_epoch: &
         "INSERT INTO adl_cases (instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
            bankrupt_epoch, bankrupt_version, counterparty_user_id, counterparty_owner,
            counterparty_epoch, counterparty_version, decision_epoch, qty_lots, bankrupt_side,
-           settlement_price_ticks, settlement_plan) ",
+           settlement_price_ticks, settlement_plan, bankrupt_mode, counterparty_mode) ",
     );
     query.push_values(rows, |mut row, (symbol, bankrupt_owner, counterparty_owner, pair)| {
         row.push("instrument_id_of(").push_bind_unseparated(symbol).push_unseparated(")")
@@ -222,7 +222,9 @@ async fn insert(connection: &mut PgConnection, pairs: &[Pair], decision_epoch: &
             .push_bind(pair.counterparty.qty_lots)
             .push_bind(i16::from(pair.bankrupt_side.to_u8()))
             .push_bind(pair.settlement.map(|plan| plan.price_ticks))
-            .push_bind(pair.settlement.map(sqlx::types::Json));
+            .push_bind(pair.settlement.map(sqlx::types::Json))
+            .push_bind(pair.bankrupt.mode as i16)
+            .push_bind(pair.counterparty.mode as i16);
     });
     query.push(" ON CONFLICT DO NOTHING");
     Ok(query.build().persistent(false).execute(connection).await?.rows_affected())

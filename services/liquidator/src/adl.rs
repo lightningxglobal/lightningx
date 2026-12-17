@@ -230,18 +230,12 @@ fn plan_leg(
     })
 }
 
-fn leg_position(account: &AccountFrame, symbol: [u8; 16], mode: MarginKind, single_only: bool) -> Option<&Position> {
-    let mut positions = account.positions.iter().filter(|p| p.symbol == symbol);
-    // A legacy case has no mode. Neither leg may be ambiguous at handoff.
-    if single_only {
-        let only = positions.next()?;
-        return (positions.next().is_none() && only.mode.kind() == Some(mode)).then_some(only);
-    }
-    positions.find(|p| p.mode.kind() == Some(mode))
+fn leg_position(account: &AccountFrame, symbol: [u8; 16], mode: MarginKind) -> Option<&Position> {
+    account.positions.iter().find(|p| p.symbol == symbol && p.mode.kind() == Some(mode))
 }
 
 pub(crate) fn propose(
-    sweeps: &[(&BTreeMap<i64, AccountFrame>, &AdlIndex)], require_settlement: bool, single_only: bool,
+    sweeps: &[(&BTreeMap<i64, AccountFrame>, &AdlIndex)], require_settlement: bool,
 ) -> Vec<Pair> {
     let mut pairs = Vec::new();
     for &(accounts, index) in sweeps {
@@ -249,7 +243,7 @@ pub(crate) fn propose(
             let Some(account) = accounts.get(user_id) else { continue };
             for decision in assess(account.cash_atoms, &account.positions) {
                 let Decision::Liquidate { symbol, mode, status: RiskStatus::Bankruptcy } = decision else { continue };
-                let Some(position) = leg_position(account, symbol, mode, single_only) else { continue };
+                let Some(position) = leg_position(account, symbol, mode) else { continue };
                 let Some(remainder) = position.liquidation_remainder.filter(|_| position.cost_atoms.is_some()) else { continue };
                 let price = if require_settlement {
                     let Some(price) = adl_settlement_price_ticks(account, position) else { continue };
@@ -267,7 +261,7 @@ pub(crate) fn propose(
                     let candidate = idx.candidates.best(symbol, opposite, |candidate| {
                         if candidate.user_id == *user_id { return false; }
                         let Some(target) = accounts.get(&candidate.user_id) else { return false };
-                        let Some(other) = leg_position(target, symbol, candidate.mode, single_only) else { return false };
+                        let Some(other) = leg_position(target, symbol, candidate.mode) else { return false };
                         eligible_account(target, other) && price.is_none_or(|price| {
                             let qty = outstanding.min(candidate.qty_lots);
                             plan_leg(target, other, qty, price, false)
@@ -279,7 +273,7 @@ pub(crate) fn propose(
                 let Some((candidate, target)) = best else { continue };
                 let qty_lots = outstanding.min(candidate.qty_lots);
                 let settlement = if let Some(price_ticks) = price {
-                    let Some(other) = leg_position(target, symbol, candidate.mode, single_only) else { continue };
+                    let Some(other) = leg_position(target, symbol, candidate.mode) else { continue };
                     let Some(bankrupt) = plan_leg(account, position, qty_lots, price_ticks, true) else { continue };
                     let Some(counterparty) = plan_leg(target, other, qty_lots, price_ticks, false) else { continue };
                     Some(SettlementPlan { price_ticks, bankrupt, counterparty })
@@ -404,15 +398,15 @@ mod tests {
         let mut right = BTreeMap::from([(target.user_id, target), (unsupported.user_id, unsupported), (stale.user_id, stale)]);
         let left_index = AdlIndex::build(left.values());
         let right_index = AdlIndex::build(right.values());
-        let pairs = propose(&[(&left, &left_index), (&right, &right_index)], false, false);
+        let pairs = propose(&[(&left, &left_index), (&right, &right_index)], false);
         assert_eq!(pairs.len(), 1);
         assert_eq!((pairs[0].counterparty.user_id, pairs[0].counterparty.qty_lots), (3, 3));
         assert_eq!(pairs[0].ioc_order_id, 91);
-        assert!(propose(&[(&left, &left_index), (&right, &right_index)], true, false).is_empty());
+        assert!(propose(&[(&left, &left_index), (&right, &right_index)], true).is_empty());
         left.get_mut(&2).unwrap().used_margin_atoms = Some(100);
         left.get_mut(&2).unwrap().positions[0].bankruptcy_ticks = Some(90);
         right.get_mut(&3).unwrap().used_margin_atoms = Some(125);
-        let planned = propose(&[(&left, &left_index), (&right, &right_index)], true, false);
+        let planned = propose(&[(&left, &left_index), (&right, &right_index)], true);
         let settlement = planned[0].settlement.unwrap();
         assert_eq!(settlement.price_ticks, 95);
         assert_eq!(settlement.bankrupt, AdlCloseAmounts {
@@ -433,27 +427,18 @@ mod tests {
         target.used_margin_atoms = Some(225);
         let dual = AdlIndex::build(right.values());
         let books = [(&left, &left_index), (&right, &dual)];
-        let pair = &propose(&books, true, false)[0];
+        let pair = &propose(&books, true)[0];
         assert_eq!(pair.bankrupt.mode, MarginKind::Cross);
         assert_eq!(pair.counterparty.mode, MarginKind::Isolated);
         assert_eq!(pair.settlement.unwrap().counterparty.realized_pnl_atoms, 15);
-        assert!(propose(&books, true, true).is_empty());
-        let mut fallback = frame(9, Short, Some(90), MarginMode::Cross, 200, None);
-        fallback.used_margin_atoms = Some(100);
-        fallback.positions[0].cost_atoms = Some(980);
-        let backup = BTreeMap::from([(9, fallback)]);
-        let backup_index = AdlIndex::build(backup.values());
-        let books = [(&left, &left_index), (&right, &dual), (&backup, &backup_index)];
-        assert_eq!(propose(&books, true, true)[0].counterparty.user_id, 9);
-
         let mut right_index = right_index;
         right_index.update(&right, &BTreeMap::new());
-        assert!(propose(&[(&left, &left_index), (&BTreeMap::new(), &right_index)], false, false).is_empty());
+        assert!(propose(&[(&left, &left_index), (&BTreeMap::new(), &right_index)], false).is_empty());
         let right_index = AdlIndex::build(right.values());
 
         left.get_mut(&2).unwrap().cash_atoms = 200;
         let left_index = AdlIndex::build(left.values());
-        assert!(propose(&[(&left, &left_index), (&right, &right_index)], false, false).is_empty());
+        assert!(propose(&[(&left, &left_index), (&right, &right_index)], false).is_empty());
     }
 
     #[test]

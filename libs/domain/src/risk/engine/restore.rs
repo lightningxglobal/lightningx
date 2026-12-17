@@ -88,7 +88,7 @@ impl RiskEngine {
         }
         let symbol = reservation.instrument_id;
         let user = receipt.user_id;
-        let key = self.legacy_key(user, symbol);
+        let key = (user, symbol, reservation.mode);
         let exposed = lots > 0 || self.held_positions(user).into_iter().any(|held| held != (symbol, key.2));
         // Marks update the same position before adding their PnL delta to the
         // account. Add our own delta so an in-flight mark still applies once.
@@ -187,9 +187,29 @@ mod tests {
     const BTC: u16 = 1;
     const ETH: u16 = 2;
     const HOLD: AdlReservation = AdlReservation {
-        instrument_id: BTC, bankrupt_user_id: 7, bankrupt_epoch: 1, ioc_order_id: 11, bankrupt: true,
+        mode: lightning_model::MarginKind::Cross, instrument_id: BTC, bankrupt_user_id: 7, bankrupt_epoch: 1, ioc_order_id: 11, bankrupt: true,
     };
     const USER: i64 = 7;
+
+    #[test]
+    fn adl_receipt_reduces_only_the_reserved_isolated_leg() {
+        use lightning_model::MarginKind::{Cross, Isolated};
+        let engine = RiskEngine::new();
+        let rules = SymbolRules { notional_scale: 1_000_000, ..SymbolRules::for_symbol("BTC_USDT") };
+        engine.initialize_account(USER, 100);
+        for mode in [Cross, Isolated] {
+            engine.on_fill_for((USER, BTC, mode), Side::Buy, 100, 2, 20, 0, 1_000_000, 10, 50, 0);
+        }
+        let hold = AdlReservation { mode: Isolated, ..HOLD };
+        assert!(engine.try_reserve_adl_account(USER, hold));
+        let prior = engine.account_snapshot(USER).unwrap();
+        let receipt = AccountSnapshot { cash: 90, equity: 90, used_margin: 30, version: prior.version + 1, ..prior };
+        assert!(engine.install_adl_receipt(HOLD, receipt, (1, 100, 10), rules).is_none());
+        assert!(engine.install_adl_receipt(hold, receipt, (1, 100, 10), rules).is_some());
+        assert!(engine.install_adl_receipt(hold, receipt, (1, 100, 10), rules).is_none());
+        assert_eq!(engine.positions.get(&(USER, BTC, Cross)).unwrap().qty_lots, 2);
+        assert_eq!(engine.positions.get(&(USER, BTC, Isolated)).unwrap().qty_lots, 1);
+    }
 
     #[test]
     fn partial_adl_receipt_preserves_live_risk_and_does_not_reapply_after_a_deposit() {

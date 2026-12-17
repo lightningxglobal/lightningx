@@ -162,4 +162,10 @@ fn a_staged_cross_position_blocks_its_pool_but_not_independent_collateral() {
     assert!(policy.allows(&positions, &[3; 16], false));
     assert!(!policy.allows(&positions, &[3; 16], true));
     assert!(policy.allows(&positions[..1], &[1; 16], true));
+    use lightning_model::MarginKind::{Cross, Isolated};
+    let isolated = position(1, MarginMode::Isolated { collateral_atoms: 1 });
+    for legs in [[positions[0], isolated, positions[1]], [isolated, positions[0], positions[1]]] {
+        assert!(!policy.allows_mode(&legs, &[1; 16], Some(Cross), true));
+        assert!(policy.allows_mode(&legs, &[1; 16], Some(Isolated), true));
+    }
 }

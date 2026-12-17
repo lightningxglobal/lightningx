@@ -382,7 +382,8 @@ pub struct AdlPreparePayload {
     pub position_side: u8,
     /// 1 for the bankrupt leg, 0 for the counterparty.
     pub bankrupt: u8,
-    pub _pad: [u8; 4],
+    pub margin_mode: u8,
+    pub _pad: [u8; 3],
 }
 
 const _: () = {

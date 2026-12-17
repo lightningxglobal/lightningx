@@ -26,11 +26,11 @@ async fn seed(pool: &PgPool, bankrupt: i64, winner: i64, winning_lots: i64) {
          VALUES ($1,instrument_id_of('BTC_USDT'),'long',1,100,10,10,100), ($2,instrument_id_of('BTC_USDT'),'short',$3,100,10,10*$3,100*$3)",
     ).bind(bankrupt).bind(winner).bind(winning_lots).execute(pool).await.unwrap();
     sqlx::query(
-        r#"INSERT INTO adl_cases (
+        r#"INSERT INTO adl_cases (bankrupt_mode,counterparty_mode,
             instrument_id,ioc_order_id,bankrupt_user_id,bankrupt_owner,bankrupt_epoch,bankrupt_side,bankrupt_version,
             counterparty_user_id,counterparty_owner,counterparty_epoch,counterparty_version,decision_epoch,
             qty_lots,settlement_price_ticks,settlement_plan,bankrupt_prepared_until,counterparty_prepared_until
-         ) VALUES (instrument_id_of('BTC_USDT'),11,$1,1,7,0,4,$2,0,9,5,12,1,90,
+         ) VALUES (1,1,instrument_id_of('BTC_USDT'),11,$1,1,7,0,4,$2,0,9,5,12,1,90,
             '{"price_ticks":90,
               "bankrupt":{"cost_reduction_atoms":100,"margin_release_atoms":10,"realized_pnl_atoms":-10,
                            "cash_delta_atoms":-5,"insurance_delta_atoms":-5},
@@ -47,7 +47,7 @@ fn key(bankrupt_user_id: i64) -> AdlCaseKey<'static> {
 fn bankrupt_posting(user_id: i64) -> AdlLegPosting {
     AdlLegPosting {
         owner: 1, user_id, leg: AdlLeg::Bankrupt,
-        before: AdlBookBefore { version: 3, cash_atoms: 5, equity_atoms: -5, used_margin_atoms: 10,
+        before: AdlBookBefore { margin_mode: 1, version: 3, cash_atoms: 5, equity_atoms: -5, used_margin_atoms: 10,
             side: PositionSide::Long, qty_lots: 1, cost_atoms: 100, position_margin_atoms: 10 },
         version: 5, equity_atoms: 0, status: RiskStatus::Normal,
     }
@@ -56,7 +56,7 @@ fn bankrupt_posting(user_id: i64) -> AdlLegPosting {
 fn winning_posting(user_id: i64, lots: i64) -> AdlLegPosting {
     AdlLegPosting {
         owner: 0, user_id, leg: AdlLeg::Counterparty,
-        before: AdlBookBefore { version: 5, cash_atoms: 100, equity_atoms: 100 + 10 * lots,
+        before: AdlBookBefore { margin_mode: 1, version: 5, cash_atoms: 100, equity_atoms: 100 + 10 * lots,
             used_margin_atoms: 10 * lots, side: PositionSide::Short,
             qty_lots: lots, cost_atoms: 100 * lots, position_margin_atoms: 10 * lots },
         version: 6, equity_atoms: 100 + 10 * lots, status: RiskStatus::Normal,
@@ -83,7 +83,7 @@ fn prepare_payload(bankrupt: i64, winner: i64, is_bankrupt: bool) -> AdlPrepareP
         owner: u16::from(is_bankrupt),
         position_side: if is_bankrupt { 0 } else { 1 },
         bankrupt: u8::from(is_bankrupt),
-        _pad: [0; 4],
+        margin_mode: 1, _pad: [0; 3],
     }
 }
 
@@ -310,6 +310,54 @@ async fn ready_case_posts_both_legs_and_fund_on_commit() {
         .await.unwrap().is_none());
     assert_eq!(balances(&pool, 5504).await, (200, 110, 0));
     assert_eq!(insurance_balance(&pool).await, balance_before - 5);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable migrated PostgreSQL database"]
+async fn dual_margin_adl_posts_only_the_planned_legs() {
+    let url = std::env::var("ADL_STORAGE_TEST_DATABASE_URL").unwrap();
+    let pool = PgPool::connect(&url).await.unwrap();
+    lightning_transport::wire::instruments::install_rows(sqlx::query_as(
+        "SELECT instrument_id, symbol FROM symbols").fetch_all(&pool).await.unwrap()).unwrap();
+    seed(&pool, 6101, 6104, 2).await;
+    let fund_before = insurance_balance(&pool).await;
+    pool.execute(r#"
+        UPDATE adl_cases SET counterparty_mode=2,
+            bankrupt_projection='{"equity_atoms":30,"status":"normal"}',
+            counterparty_projection='{"equity_atoms":120,"status":"normal"}'
+            WHERE bankrupt_user_id=6101;
+        UPDATE positions SET margin_mode=2 WHERE user_id=6104;
+        INSERT INTO positions (user_id,instrument_id,margin_mode,side,qty_lots,entry_price_ticks,leverage,used_margin_atoms,cost_atoms)
+            SELECT user_id,instrument_id,3-margin_mode,side,3,100,10,30,300
+            FROM positions WHERE user_id IN (6101,6104);
+        UPDATE risk_accounts SET used_margin_atoms=used_margin_atoms+30 WHERE user_id IN (6101,6104);
+        UPDATE risk_accounts SET cash_atoms=35,equity_atoms=25 WHERE user_id=6101;
+    "#).await.unwrap();
+    let mut writer = PgWriteLanes::load(&pool, 3).await.unwrap();
+    let buyer = AdlPreparePayload { position_lots: 2, cost_atoms: 200, position_margin_atoms: 20,
+        used_margin_atoms: 50, ..prepare_payload(6101, 6104, false) };
+    assert!(writer.push(&PersistFrame::adl_prepare(buyer)));
+    writer.flush(&pool).await.unwrap();
+    assert_eq!(prepared_flags(&pool, 6101).await, (false, false));
+    for leg in [AdlPreparePayload { cash_atoms: 35, used_margin_atoms: 40, ..prepare_payload(6101, 6104, true) },
+                AdlPreparePayload { margin_mode: 2, ..buyer }] {
+        assert!(writer.push(&PersistFrame::adl_prepare(leg)));
+    }
+    writer.flush(&pool).await.unwrap();
+    assert_eq!(prepared_flags(&pool, 6101).await, (true, true));
+    let mut conn = pool.acquire().await.unwrap();
+    let receipt = settle_prepared_adl(&mut conn, key(6101), EPOCHS).await.unwrap().unwrap();
+    assert_eq!((receipt.bankrupt.margin_mode, receipt.bankrupt.position_lots), (1, 0));
+    assert_eq!((receipt.counterparty.margin_mode, receipt.counterparty.position_lots), (2, 1));
+    assert_eq!(settle_prepared_adl(&mut conn, key(6101), EPOCHS).await.unwrap(), Some(receipt));
+    let rows: Vec<(i64,i16,i64,i64,i64)> = sqlx::query_as(
+        "SELECT user_id,margin_mode,qty_lots,cost_atoms,used_margin_atoms FROM positions
+         WHERE user_id IN (6101,6104) ORDER BY user_id,margin_mode",
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(rows, [(6101,2,3,300,30),(6104,1,3,300,30),(6104,2,1,100,10)]);
+    assert_eq!(balances(&pool, 6101).await, (30,30,30));
+    assert_eq!(balances(&pool, 6104).await, (110,120,40));
+    assert_eq!(insurance_balance(&pool).await, fund_before - 5);
 }
 
 async fn wait_for_funding_adl_waiters(pool: &PgPool, want: i64) {

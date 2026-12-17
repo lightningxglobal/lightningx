@@ -192,8 +192,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut retry_ioc = retry_ioc.borrow_mut();
         retry_ioc.clear();
         if let Some((mut pairs, accounts)) = roster.ready() {
-            pairs.retain(|pair| [pair.bankrupt.user_id, pair.counterparty.user_id].into_iter().all(|id|
-                book.get(id).is_some_and(|a| policy.borrow().current().allows(&a.positions, &pair.symbol, true))));
+            pairs.retain(|pair| [&pair.bankrupt, &pair.counterparty].into_iter().all(|leg|
+                book.get(leg.user_id).is_some_and(|account| policy.borrow().current()
+                    .allows_mode(&account.positions, &pair.symbol, Some(leg.mode), true))));
             if let Some(recorder) = &recorder {
                 if insured {
                     pairs.retain(|pair| pair.settlement.is_some_and(|plan| plan.bankrupt.insurance_delta_atoms == 0));

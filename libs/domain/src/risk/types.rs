@@ -22,6 +22,7 @@ pub enum PositionSide {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdlReservation {
+    pub mode: lightning_model::MarginKind,
     pub instrument_id: u16,
     pub bankrupt_user_id: i64,
     pub bankrupt_epoch: u64,

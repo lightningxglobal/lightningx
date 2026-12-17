@@ -450,6 +450,7 @@ def main():
                 sql("UPDATE risk_accounts SET equity_atoms=1500000000, cash_atoms=1500000000 WHERE user_id=5")
             if isolated_case:
                 sql("""
+                    UPDATE positions SET margin_mode=2 WHERE user_id=5 AND instrument_id=instrument_id_of('BTC_USDT');
                     INSERT INTO isolated_margin_markets (user_id, instrument_id) VALUES (5, instrument_id_of('BTC_USDT'));
                     UPDATE positions SET margin_mode=2, used_margin_atoms=800000000 WHERE user_id=5;
                     UPDATE risk_accounts SET equity_atoms=50000000000, cash_atoms=50000000000,
@@ -457,11 +458,11 @@ def main():
                 """)
             if planned_adl and adl_prepare:
                 sql("""
-                    INSERT INTO adl_cases (instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+                    INSERT INTO adl_cases (bankrupt_mode, counterparty_mode, instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
                         bankrupt_epoch, bankrupt_version, bankrupt_side, counterparty_user_id, counterparty_owner,
                         counterparty_epoch, counterparty_version, decision_epoch, qty_lots,
                         settlement_price_ticks, settlement_plan)
-                    VALUES (instrument_id_of('BTC_USDT'), 11, 7, 1, 1, 0, 0, 8, 0, 1, 0, 1, 1000000, 9900,
+                    VALUES (1, 1, instrument_id_of('BTC_USDT'), 11, 7, 1, 1, 0, 0, 8, 0, 1, 0, 1, 1000000, 9900,
                         '{"price_ticks":9900,"bankrupt":{},"counterparty":{}}');
                 """)
         if not legacy:
@@ -542,19 +543,19 @@ def main():
 
         if stale_adl_owner:
             sql("""
-                INSERT INTO adl_cases (instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+                INSERT INTO adl_cases (bankrupt_mode, counterparty_mode, instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
                     bankrupt_epoch, bankrupt_version, bankrupt_side, counterparty_user_id, counterparty_owner,
                     counterparty_epoch, counterparty_version, decision_epoch, qty_lots)
-                VALUES (instrument_id_of('BTC_USDT'), 12, 5, 1, 1, 0, 0, 6, 0, 2, 0, 1, 1000000)
+                VALUES (1, 1, instrument_id_of('BTC_USDT'), 12, 5, 1, 1, 0, 0, 6, 0, 2, 0, 1, 1000000)
             """)
             wait_for(lambda: sql("SELECT status FROM adl_cases WHERE ioc_order_id = 12") == "aborted",
                      "OMS rejected a case from the previous owner epoch", child_processes)
             sql("""
-                INSERT INTO adl_cases (instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
+                INSERT INTO adl_cases (bankrupt_mode, counterparty_mode, instrument_id, ioc_order_id, bankrupt_user_id, bankrupt_owner,
                     bankrupt_epoch, bankrupt_version, bankrupt_side, counterparty_user_id, counterparty_owner,
                     counterparty_epoch, counterparty_version, decision_epoch, qty_lots)
-                VALUES (instrument_id_of('BTC_USDT'), 13, 5, 1, 3, 0, 0, 6, 0, 2, 0, 2, 1000000),
-                       (instrument_id_of('BTC_USDT'), 14, 6, 0, 1, 0, 1, 5, 1, 1, 0, 1, 1000000)
+                VALUES (1, 1, instrument_id_of('BTC_USDT'), 13, 5, 1, 3, 0, 0, 6, 0, 2, 0, 2, 1000000),
+                       (1, 1, instrument_id_of('BTC_USDT'), 14, 6, 0, 1, 0, 1, 5, 1, 1, 0, 1, 1000000)
             """)
             wait_for(lambda: sql("SELECT status FROM adl_cases WHERE ioc_order_id = 14") == "aborted",
                      "OMS advanced past the newer case without changing it", child_processes)

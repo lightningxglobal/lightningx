@@ -13,9 +13,10 @@ pub(super) async fn restore_committed(
     open_orders: &dashmap::DashMap<u64, crate::runtime::OrderRuntimeMeta>,
 ) -> anyhow::Result<()> {
     let owner = shard.map(|(owner, _)| i16::try_from(owner)).transpose()?;
-    let legs: Vec<(i64, String, i64, String, String, bool)> = sqlx::query_as(
+    let legs: Vec<(i64, String, i64, String, String, bool, i16)> = sqlx::query_as(
         "SELECT leg.user_id, a.symbol, a.bankrupt_user_id, a.bankrupt_epoch::text,
-                a.ioc_order_id::text, leg.bankrupt
+                a.ioc_order_id::text, leg.bankrupt,
+                CASE WHEN leg.bankrupt THEN a.bankrupt_mode ELSE a.counterparty_mode END
          FROM adl_cases_readable a CROSS JOIN LATERAL (VALUES
              (a.bankrupt_owner, a.bankrupt_user_id, a.bankrupt_applied_at, TRUE),
              (a.counterparty_owner, a.counterparty_user_id, a.counterparty_applied_at, FALSE)
@@ -25,10 +26,13 @@ pub(super) async fn restore_committed(
     if legs.is_empty() { return Ok(()); }
     let (shard, shard_count) = shard.filter(|_| external_adl)
         .context("unposted committed ADL legs require external ADL before opening accounts")?;
-    for (user_id, symbol, bankrupt_user_id, epoch, ioc, bankrupt) in legs {
+    for (user_id, symbol, bankrupt_user_id, epoch, ioc, bankrupt, mode) in legs {
         anyhow::ensure!(user_id > 0 && user_id % i64::from(shard_count) == i64::from(shard)
             && !symbol.is_empty() && symbol.len() <= 16, "invalid owner or symbol for recovered ADL leg");
-        let reservation = AdlReservation { instrument_id: lightning_transport::wire::instruments::id_of(&pack_str(&symbol)), bankrupt_user_id,
+        let mode = lightning_model::MarginKind::from_code(mode.try_into()?).context("invalid ADL mode")?;
+        let instrument_id = lightning_transport::wire::instruments::id_of(&pack_str(&symbol));
+        anyhow::ensure!(instrument_id != 0, "unknown instrument for recovered ADL leg");
+        let reservation = AdlReservation { mode, instrument_id, bankrupt_user_id,
             bankrupt_epoch: epoch.parse()?, ioc_order_id: ioc.parse()?, bankrupt };
         anyhow::ensure!(engine.try_reserve_adl_account(user_id, reservation),
             "cannot restore committed ADL reservation for account {user_id}");

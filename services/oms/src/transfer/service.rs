@@ -359,7 +359,7 @@ mod tests {
         let service = TransferService::new(crate::gateway_link::new_user_locks(), Default::default());
         let frames = Frames::default();
         let hold = lightning_domain::risk::AdlReservation {
-            instrument_id: lightning_transport::wire::instruments::ensure(&lightning_transport::wire::persist_event::pack_str("BTC_USDT")),
+            mode: lightning_model::MarginKind::Cross, instrument_id: lightning_transport::wire::instruments::ensure(&lightning_transport::wire::persist_event::pack_str("BTC_USDT")),
             bankrupt_user_id: 7, bankrupt_epoch: 2, ioc_order_id: 3, bankrupt: true,
         };
         assert!(engine.try_reserve_adl_account(7, hold));

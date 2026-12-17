@@ -95,13 +95,13 @@ pub(crate) async fn refresh_liquidator(
     queue: &crossbeam_queue::ArrayQueue<PersistFrame>,
     lock: &std::sync::Mutex<()>,
     user_id: i64,
-    mut symbol: Option<&[u8; 16]>,
+    mut symbol: Option<(&[u8; 16], lightning_model::MarginKind)>,
 ) {
     loop {
         {
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(sym) = symbol {
-                if queue.push(position_frame(engine, engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(sym))).for_liquidator()).is_ok() {
+            if let Some((sym, mode)) = symbol {
+                if queue.push(position_frame(engine, (user_id, lightning_transport::wire::instruments::id_of(sym), mode)).for_liquidator()).is_ok() {
                     symbol = None;
                 }
             }

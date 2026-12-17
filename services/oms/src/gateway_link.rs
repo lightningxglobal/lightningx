@@ -998,14 +998,14 @@ mod tests {
         let mut users: Vec<_> = engine.positions.iter().map(|position| position.user_id).collect();
         users.sort_unstable();
         let [first, held] = users[..] else { panic!("two funding positions expected") };
-        let reservation = AdlReservation { instrument_id: lightning_transport::wire::instruments::ensure(&symbol), bankrupt_user_id: held, bankrupt_epoch: 1,
+        let reservation = AdlReservation { mode: lightning_model::MarginKind::Cross, instrument_id: lightning_transport::wire::instruments::ensure(&symbol), bankrupt_user_id: held, bankrupt_epoch: 1,
             ioc_order_id: 500, bankrupt: true };
         assert!(engine.try_reserve_adl_account(held, reservation));
         sqlx::query(
-            "INSERT INTO adl_cases (instrument_id,ioc_order_id,bankrupt_user_id,bankrupt_owner,
+            "INSERT INTO adl_cases (bankrupt_mode,counterparty_mode,instrument_id,ioc_order_id,bankrupt_user_id,bankrupt_owner,
                 bankrupt_epoch,bankrupt_side,bankrupt_version,counterparty_user_id,
                 counterparty_owner,counterparty_epoch,counterparty_version,decision_epoch,qty_lots)
-             VALUES (instrument_id_of('BTC_USDT'),500,$1,1,1,0,0,$2,1,1,0,1,1)",
+             VALUES (1,1,instrument_id_of('BTC_USDT'),500,$1,1,1,0,0,$2,1,1,0,1,1)",
         ).bind(held).bind(first).execute(&pg).await.unwrap();
         let mut locked = pg.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM adl_cases WHERE bankrupt_user_id=$1 AND ioc_order_id=500 FOR UPDATE")

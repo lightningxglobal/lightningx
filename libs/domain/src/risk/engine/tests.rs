@@ -2406,7 +2406,7 @@ fn adl_reservation_blocks_mutations_and_only_its_own_resolution_releases_it() {
     let (engine, uid) = make_engine_with_account(1_000);
     engine.on_fill(uid, btc_sym(), Side::Buy, 100, 1, 10, NOTIONAL_SCALE, 10, 50, 0);
     engine.set_mark_price(btc_sym(), 100, NOTIONAL_SCALE);
-    let first = AdlReservation { instrument_id: btc_sym(), ioc_order_id: 3, bankrupt_epoch: 2,
+    let first = AdlReservation { mode: lightning_model::MarginKind::Cross, instrument_id: btc_sym(), ioc_order_id: 3, bankrupt_epoch: 2,
         bankrupt_user_id: uid, bankrupt: true };
     let next = AdlReservation { ioc_order_id: 4, ..first };
     assert!(engine.try_reserve_adl_account(uid, first));
@@ -2569,7 +2569,7 @@ fn reserved_close_lots_survive_partial_fills_and_block_conflicting_trades_and_ad
     close(10, 6).unwrap();
     close(11, 4).unwrap();
     assert_eq!(engine.reserve_order(uid, 1, 10, Some((1, Side::Sell))), Err(OrderReason::AccountRestricted));
-    let adl = AdlReservation { instrument_id: 1, bankrupt_user_id: 11, bankrupt_epoch: 1, ioc_order_id: 9, bankrupt: false };
+    let adl = AdlReservation { mode: lightning_model::MarginKind::Cross, instrument_id: 1, bankrupt_user_id: 11, bankrupt_epoch: 1, ioc_order_id: 9, bankrupt: false };
     assert!(!engine.try_reserve_adl_account(uid, adl));
     engine.on_fill(uid, 1, Side::Sell, 8000, 2, 0, NOTIONAL_SCALE, 10, 50, 0);
     engine.release_close(uid, 10, Some(2));

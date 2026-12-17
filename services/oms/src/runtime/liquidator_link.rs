@@ -272,6 +272,7 @@ impl LiquidationSequences {
 
 #[derive(sqlx::FromRow)]
 struct AdlOwnerCase {
+    margin_mode: i16,
     symbol: String,
     ioc_order_id: String,
     bankrupt_user_id: i64,
@@ -295,12 +296,12 @@ enum AdlCheck {
     Abort,
 }
 
-fn project_adl_account(account: &AccountFrame, symbol: [u8; 16], close: &AdlClose) -> Option<AdlProjection> {
+fn project_adl_account(account: &AccountFrame, symbol: [u8; 16], mode: lightning_model::MarginKind, close: &AdlClose) -> Option<AdlProjection> {
     let mut equity = i128::from(close.cash_atoms);
     let mut assessment = AccountAssessment::new(close.cash_atoms);
     let mut worst = RiskStatus::Normal;
     for mut position in account.positions.iter().copied() {
-        if position.symbol == symbol {
+        if position.symbol == symbol && position.mode.kind() == Some(mode) {
             let Some(remaining) = &close.remaining_position else { continue };
             position.qty_lots = remaining.qty_lots;
             position.cost_atoms = Some(remaining.cost_atoms);
@@ -331,7 +332,7 @@ fn project_adl_account(account: &AccountFrame, symbol: [u8; 16], close: &AdlClos
 
 impl AdlOwnerCase {
     fn reservation(&self) -> Option<AdlReservation> {
-        Some(AdlReservation { instrument_id: lightning_transport::wire::instruments::id_of(&pack_str(&self.symbol)), bankrupt_user_id: self.bankrupt_user_id,
+        Some(AdlReservation { mode: lightning_model::MarginKind::from_code(self.margin_mode.try_into().ok()?)?, instrument_id: lightning_transport::wire::instruments::id_of(&pack_str(&self.symbol)), bankrupt_user_id: self.bankrupt_user_id,
             bankrupt_epoch: self.bankrupt_epoch.parse().ok()?, ioc_order_id: self.ioc_order_id.parse().ok()?,
             bankrupt: self.bankrupt })
     }
@@ -343,7 +344,7 @@ impl AdlOwnerCase {
             let account = engine.accounts.get(&self.user_id)?;
             (account.version.load(Ordering::Relaxed), account.cash(), account.used_margin)
         };
-        let position = engine.positions.get(&engine.legacy_key(self.user_id, lightning_transport::wire::instruments::id_of(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))))?;
+        let position = engine.positions.get(&(self.user_id, reservation.instrument_id, reservation.mode))?;
         if self.version.parse::<u64>() != Ok(account_version) {
             return None;
         }
@@ -366,7 +367,7 @@ impl AdlOwnerCase {
             owner: shard,
             position_side: position.side.to_u8(),
             bankrupt: u8::from(reservation.bankrupt),
-            _pad: [0; 4],
+            margin_mode: reservation.mode as u8, _pad: [0; 3],
         }))
     }
 
@@ -405,13 +406,15 @@ impl AdlOwnerCase {
             true) else {
             return AdlCheck::Abort;
         };
-        if !policy.allows_liquidation(&account.positions, &symbol, None, true) {
+        let Some(reservation) = self.reservation() else { return AdlCheck::Abort };
+        let mode = reservation.mode;
+        if !policy.allows_liquidation(&account.positions, &symbol, Some(mode), true) {
             return AdlCheck::Abort;
         }
         if self.version.parse::<u64>() != Ok(account.account_version) {
             return AdlCheck::Abort;
         }
-        let Some(position) = account.positions.iter().find(|p| p.symbol == symbol) else {
+        let Some(position) = account.positions.iter().find(|p| p.symbol == symbol && p.mode.kind() == Some(mode)) else {
             return AdlCheck::Abort;
         };
         if position.mode == MarginMode::Cross && account.used_margin_atoms.is_none() {
@@ -433,7 +436,7 @@ impl AdlOwnerCase {
         }
         let settle_ticks = if self.bankrupt {
             let still_bankrupt = decisions.iter().any(|d| matches!(d,
-                Decision::Liquidate { symbol: breached, status: RiskStatus::Bankruptcy, .. } if *breached == symbol));
+                Decision::Liquidate { symbol: breached, status: RiskStatus::Bankruptcy, mode: kind } if *breached == symbol && *kind == mode));
             let remainder_matches = position.liquidation_remainder.is_some_and(|r|
                 Ok(r.order_id) == self.ioc_order_id.parse::<u64>() && r.qty_lots >= self.qty_lots);
             if !still_bankrupt || !remainder_matches {
@@ -448,7 +451,7 @@ impl AdlOwnerCase {
             price
         } else {
             let distressed = decisions.iter().any(|d| matches!(d,
-                Decision::Liquidate { symbol: breached, .. } if *breached == symbol));
+                Decision::Liquidate { symbol: breached, mode: kind, .. } if *breached == symbol && *kind == mode));
             if distressed || !position.unrealized_pnl().is_some_and(|pnl| pnl > 0) {
                 return AdlCheck::Abort;
             }
@@ -456,7 +459,7 @@ impl AdlOwnerCase {
             price
         };
         let rules = SymbolRules::for_symbol(&self.symbol);
-        let Some(preview) = engine.preview_adl_close(self.user_id, lightning_transport::wire::instruments::id_of(&symbol), position.side, self.qty_lots,
+        let Some(preview) = engine.preview_close_for((self.user_id, reservation.instrument_id, mode), position.side, self.qty_lots,
             settle_ticks, self.bankrupt, rules.notional_scale, rules.maintenance_rate_bps) else {
             return AdlCheck::Abort;
         };
@@ -477,7 +480,7 @@ impl AdlOwnerCase {
             {
                 return AdlCheck::Abort;
             }
-            let Some(projection) = project_adl_account(&account, symbol, &preview) else { return AdlCheck::Retry };
+            let Some(projection) = project_adl_account(&account, symbol, mode, &preview) else { return AdlCheck::Retry };
             Some(projection)
         } else {
             None
@@ -581,6 +584,7 @@ pub(super) fn start_adl_revalidation(
                             engine.release_adl_account(user, hold.reservation);
                             None
                         };
+                        let mode = hold.reservation.mode;
                         held.remove(&user);
                         drop(guard);
                         if let Some(position) = position {
@@ -588,7 +592,7 @@ pub(super) fn start_adl_revalidation(
                             tokio::join!(
                                 push_adl_update(&engine, &user_tx, lock, user, position),
                                 crate::risk::risk_persist::refresh_liquidator(
-                                    &engine, &persist, &lock.state, user, Some(&symbol),
+                                    &engine, &persist, &lock.state, user, Some((&symbol, mode)),
                                 ),
                             );
                         }
@@ -622,12 +626,12 @@ pub(super) fn start_adl_revalidation(
                 "SELECT symbol, ioc_order_id::text, bankrupt_user_id, bankrupt_epoch::text,
                         decision_epoch::text, bankrupt_user_id AS user_id,
                         bankrupt_epoch::text AS owner_epoch, bankrupt_version::text AS version,
-                        bankrupt_side AS side, qty_lots, true AS bankrupt, settlement_price_ticks, settlement_plan
+                        bankrupt_side AS side, qty_lots, true AS bankrupt, settlement_price_ticks, settlement_plan, bankrupt_mode AS margin_mode
                  FROM adl_cases_readable WHERE status = 'pending' AND bankrupt_owner = $1
                  UNION ALL
                  SELECT symbol, ioc_order_id::text, bankrupt_user_id, bankrupt_epoch::text,
                         decision_epoch::text, counterparty_user_id, counterparty_epoch::text,
-                        counterparty_version::text, bankrupt_side, qty_lots, false, settlement_price_ticks, settlement_plan
+                        counterparty_version::text, bankrupt_side, qty_lots, false, settlement_price_ticks, settlement_plan, counterparty_mode
                  FROM adl_cases_readable WHERE status = 'pending' AND counterparty_owner = $1
                  ORDER BY ioc_order_id",
             ).bind(shard as i16).fetch_all(&*pool).await;
@@ -760,9 +764,9 @@ fn install_receipt(
     reservation: AdlReservation,
     leg: &AdlPostedLeg,
 ) -> Option<PerpPositionUpdate> {
-    if user != leg.user_id { return None; }
+    if user != leg.user_id || leg.margin_mode != reservation.mode as i16 { return None; }
     let (side, entry_price_ticks) = {
-        let before = engine.positions.get(&engine.legacy_key(user, lightning_transport::wire::instruments::id_of(&lightning_transport::wire::instruments::symbol_bytes(reservation.instrument_id))))?;
+        let before = engine.positions.get(&(user, reservation.instrument_id, reservation.mode))?;
         (before.side, before.entry_price_ticks)
     };
     let account = AccountSnapshot {
@@ -860,14 +864,18 @@ mod tests {
         let engine = RiskEngine::new();
         engine.initialize_account(user, 30);
         engine.on_fill(user, lightning_transport::wire::instruments::ensure(&symbol), Side::Sell, 100, 2, 20, rules.notional_scale, 10, rules.maintenance_rate_bps, 0);
-        let reservation = AdlReservation { instrument_id: lightning_transport::wire::instruments::ensure(&symbol), bankrupt_user_id: 5, bankrupt_epoch: 1, ioc_order_id: 11, bankrupt: false };
+        let reservation = AdlReservation { mode: lightning_model::MarginKind::Cross, instrument_id: lightning_transport::wire::instruments::ensure(&symbol), bankrupt_user_id: 5, bankrupt_epoch: 1, ioc_order_id: 11, bankrupt: false };
         assert!(engine.try_reserve_adl_account(user, reservation));
         let version = engine.account_snapshot(user).unwrap().version + 1;
         let leg = AdlPostedLeg {
+            margin_mode: 1,
             user_id: user, version: version as i64, cash_atoms: 20, equity_atoms: 20,
             used_margin_atoms: 10, status: "normal".into(), position_lots: 1,
             position_cost_atoms: 100, position_margin_atoms: 10,
         };
+        let mut wrong_mode = leg.clone();
+        wrong_mode.margin_mode = 2;
+        assert!(install_receipt(&engine, user, reservation, &wrong_mode).is_none());
         let position = install_receipt(&engine, user, reservation, &leg).unwrap();
         assert!(install_receipt(&engine, user, reservation, &leg).is_none());
 
@@ -877,7 +885,7 @@ mod tests {
         let lock = UserLock::default();
         let queue = crossbeam_queue::ArrayQueue::new(1);
         let refresh = crate::risk::risk_persist::refresh_liquidator(
-            &engine, &queue, &lock.state, user, Some(&symbol),
+            &engine, &queue, &lock.state, user, Some((&symbol, reservation.mode)),
         );
         tokio::pin!(refresh);
         assert!(futures::poll!(refresh.as_mut()).is_pending());
@@ -1082,7 +1090,7 @@ mod tests {
         engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 85, scale);
         let account = snapshot(&engine, &[(symbol, scale)], 1, 3, 1, 7, Some(Duration::from_secs(5)), true).unwrap();
         let preview = engine.preview_adl_close(7, lightning_transport::wire::instruments::ensure(&symbol), PositionSide::Long, 1, 90, true, scale, 50).unwrap();
-        let projected = project_adl_account(&account, symbol, &preview).unwrap();
+        let projected = project_adl_account(&account, symbol, lightning_model::MarginKind::Cross, &preview).unwrap();
         assert_eq!(projected.equity_atoms, -5);
         assert_eq!(projected.status, RiskStatus::LiquidationPending.as_db_str());
 
@@ -1103,7 +1111,7 @@ mod tests {
         engine.on_fill(7, lightning_transport::wire::instruments::ensure(&symbol), Side::Buy, 100, 1, 10, 1_000_000, 10, 50, 0);
         engine.record_liquidation_remainder(7, lightning_transport::wire::instruments::ensure(&symbol), PositionSide::Long,
             LiquidationRemainder { order_id: 88, qty_lots: 1 });
-        let mut case = AdlOwnerCase { symbol: "BTC_USDT".into(), ioc_order_id: "88".into(),
+        let mut case = AdlOwnerCase { margin_mode: 1, symbol: "BTC_USDT".into(), ioc_order_id: "88".into(),
             settlement_price_ticks: None, settlement_plan: None,
             bankrupt_user_id: 7, bankrupt_epoch: "3".into(), decision_epoch: "4".into(),
             user_id: 7, owner_epoch: "3".into(),
@@ -1145,6 +1153,7 @@ mod tests {
         engine.on_fill(9, lightning_transport::wire::instruments::ensure(&symbol), Side::Sell, 100, 1, 10, 1_000_000, 10, 50, 0);
         engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 90, 1_000_000);
         let mut counterparty = AdlOwnerCase {
+            margin_mode: 1,
             user_id: 9, bankrupt: false, settlement_price_ticks: None, settlement_plan: None,
             symbol: case.symbol.clone(), ioc_order_id: case.ioc_order_id.clone(),
             bankrupt_user_id: 7, bankrupt_epoch: "3".into(), decision_epoch: "4".into(),
@@ -1181,6 +1190,7 @@ mod tests {
             LiquidationRemainder { order_id: 88, qty_lots: 1 });
         engine.set_mark_price(lightning_transport::wire::instruments::ensure(&symbol), 80, 1_000_000);
         let mut case = AdlOwnerCase {
+            margin_mode: 2,
             symbol: "BTC_USDT".into(), ioc_order_id: "88".into(), bankrupt_user_id: 7,
             bankrupt_epoch: "3".into(), decision_epoch: "4".into(), user_id: 7,
             owner_epoch: "3".into(), version: engine.accounts.get(&7).unwrap().version.load(Ordering::Relaxed).to_string(),

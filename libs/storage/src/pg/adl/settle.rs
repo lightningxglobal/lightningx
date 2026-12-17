@@ -17,6 +17,8 @@ pub struct AdlProjection {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct AdlPostedLeg {
+    #[serde(default)]
+    pub margin_mode: i16,
     pub user_id: i64,
     pub version: i64,
     pub cash_atoms: i64,
@@ -119,13 +121,15 @@ async fn settle_in_transaction(
     let counterparty = posting(case.counterparty_owner, case.counterparty_user_id, AdlLeg::Counterparty,
         &case.counterparty_version, counterparty_before, counterparty_projection)?;
     let users = [bankrupt.user_id, counterparty.user_id];
+    let modes = [bankrupt.before.margin_mode, counterparty.before.margin_mode];
 
     // The ordinary persistence writer locks positions before risk accounts.
     // Take both users' rows in that order before applying either savepoint.
     let positions: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM positions WHERE instrument_id=instrument_id_of($1) AND user_id=ANY($2)
+        "SELECT user_id FROM positions WHERE instrument_id=instrument_id_of($1) AND (user_id,margin_mode) IN
+            (SELECT * FROM UNNEST($2::bigint[], $3::smallint[]))
          ORDER BY user_id FOR UPDATE",
-    ).bind(key.symbol).bind(&users[..]).fetch_all(&mut *conn).await?;
+    ).bind(key.symbol).bind(&users[..]).bind(&modes[..]).fetch_all(&mut *conn).await?;
     let accounts: Vec<i64> = sqlx::query_scalar(
         "SELECT user_id FROM risk_accounts WHERE user_id=ANY($1) ORDER BY user_id FOR UPDATE",
     ).bind(&users[..]).fetch_all(&mut *conn).await?;
@@ -138,12 +142,15 @@ async fn settle_in_transaction(
     }
 
     let mut posted = sqlx::query_as::<_, AdlPostedLeg>(
-        "SELECT r.user_id,r.version,r.cash_atoms,r.equity_atoms,r.used_margin_atoms,r.status,
+        "SELECT leg.margin_mode,r.user_id,r.version,r.cash_atoms,r.equity_atoms,r.used_margin_atoms,r.status,
                 COALESCE(p.qty_lots,0) AS position_lots,COALESCE(p.cost_atoms,0) AS position_cost_atoms,
                 COALESCE(p.used_margin_atoms,0) AS position_margin_atoms
-         FROM risk_accounts r LEFT JOIN positions p ON p.user_id=r.user_id AND p.instrument_id=instrument_id_of($1)
-         WHERE r.user_id=ANY($2) ORDER BY (r.user_id=$3) DESC",
-    ).bind(key.symbol).bind(&users[..]).bind(bankrupt.user_id).fetch_all(&mut *conn).await?.into_iter();
+         FROM UNNEST($2::bigint[], $3::smallint[]) WITH ORDINALITY AS leg(user_id,margin_mode,idx)
+         JOIN risk_accounts r USING (user_id)
+         LEFT JOIN positions p ON p.user_id=r.user_id AND p.instrument_id=instrument_id_of($1)
+             AND p.margin_mode=leg.margin_mode
+         ORDER BY leg.idx",
+    ).bind(key.symbol).bind(&users[..]).bind(&modes[..]).fetch_all(&mut *conn).await?.into_iter();
     let receipt = AdlLedgerReceipt {
         bankrupt: posted.next().context("missing posted bankrupt account")?,
         counterparty: posted.next().context("missing posted counterparty account")?,

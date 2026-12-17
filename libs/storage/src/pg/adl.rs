@@ -75,6 +75,7 @@ pub enum AdlLeg {
 
 #[derive(sqlx::FromRow)]
 pub struct PendingAdlLeg {
+    pub margin_mode: i16,
     pub symbol: String,
     pub bankrupt_user_id: i64,
     pub bankrupt_epoch: String,
@@ -101,7 +102,8 @@ pub async fn pending_adl_legs(
     let legs = sqlx::query_as(
         "SELECT a.symbol, a.bankrupt_user_id, a.bankrupt_epoch::text, a.ioc_order_id::text,
                 leg.user_id, leg.owner_epoch::text, a.decision_epoch::text, a.qty_lots,
-                a.bankrupt_side, a.settlement_plan, leg.is_bankrupt AS leg
+                a.bankrupt_side, a.settlement_plan, leg.is_bankrupt AS leg,
+                CASE WHEN leg.is_bankrupt THEN a.bankrupt_mode ELSE a.counterparty_mode END AS margin_mode
          FROM adl_cases_readable a
          CROSS JOIN LATERAL (VALUES
              (a.bankrupt_owner, a.bankrupt_user_id, a.bankrupt_epoch, a.bankrupt_applied_at, TRUE),
@@ -116,6 +118,7 @@ pub async fn pending_adl_legs(
 
 #[derive(serde::Deserialize)]
 pub struct AdlBookBefore {
+    pub margin_mode: i16,
     pub version: i64,
     pub cash_atoms: i64,
     pub equity_atoms: i64,
@@ -154,6 +157,7 @@ pub enum AdlPostResult {
 
 #[derive(sqlx::FromRow)]
 struct LedgerLeg {
+    margin_mode: i16,
     owner: i16,
     user_id: i64,
     version: String,
@@ -177,7 +181,8 @@ pub async fn apply_adl_leg(
     let ioc = key.ioc_order_id.to_string();
     let bankrupt = posting.leg == AdlLeg::Bankrupt;
     let row = sqlx::query_as::<_, LedgerLeg>(
-        "SELECT CASE WHEN $5 THEN bankrupt_owner ELSE counterparty_owner END AS owner,
+        "SELECT CASE WHEN $5 THEN bankrupt_mode ELSE counterparty_mode END AS margin_mode,
+                CASE WHEN $5 THEN bankrupt_owner ELSE counterparty_owner END AS owner,
                 CASE WHEN $5 THEN bankrupt_user_id ELSE counterparty_user_id END AS user_id,
                 (CASE WHEN $5 THEN bankrupt_version ELSE counterparty_version END)::text AS version,
                 (CASE WHEN $5 THEN bankrupt_applied_at ELSE counterparty_applied_at END) IS NOT NULL AS applied,
@@ -186,6 +191,7 @@ pub async fn apply_adl_leg(
            AND ioc_order_id=$4::text::numeric FOR UPDATE",
     ).bind(key.symbol).bind(key.bankrupt_user_id).bind(&bankrupt_epoch).bind(&ioc).bind(bankrupt)
         .fetch_optional(&mut *tx).await?.context("no such ADL case")?;
+    ensure!(row.margin_mode == posting.before.margin_mode, "ADL leg mode mismatch");
     ensure!(row.owner == i16::try_from(posting.owner)? && row.user_id == posting.user_id,
         "ADL leg belongs to another account owner");
     if row.applied {
@@ -223,16 +229,16 @@ pub async fn apply_adl_leg(
     ensure!(account == Some((Some(before.cash_atoms), before.equity_atoms, before.used_margin_atoms, 0, before.version)),
         "ADL account ledger baseline changed");
     let position = sqlx::query_as::<_, (String, i64, i64, i64, i64, i16)>(
-        "SELECT side,qty_lots,cost_atoms,used_margin_atoms,entry_price_ticks,leverage FROM positions WHERE user_id=$1 AND instrument_id=instrument_id_of($2) FOR UPDATE",
-    ).bind(posting.user_id).bind(key.symbol).fetch_optional(&mut *tx).await?;
+        "SELECT side,qty_lots,cost_atoms,used_margin_atoms,entry_price_ticks,leverage FROM positions WHERE user_id=$1 AND instrument_id=instrument_id_of($2) AND margin_mode=$3 FOR UPDATE",
+    ).bind(posting.user_id).bind(key.symbol).bind(row.margin_mode).fetch_optional(&mut *tx).await?;
     ensure!(position.as_ref().is_some_and(|(side, qty, cost, margin, ..)|
         (side.as_str(), *qty, *cost, *margin) ==
         (before.side.as_db_str(), before.qty_lots, before.cost_atoms, before.position_margin_atoms)),
         "ADL position ledger baseline changed");
 
     if remaining_lots == 0 {
-        sqlx::query("DELETE FROM positions WHERE user_id=$1 AND instrument_id=instrument_id_of($2)")
-            .bind(posting.user_id).bind(key.symbol).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM positions WHERE user_id=$1 AND instrument_id=instrument_id_of($2) AND margin_mode=$3")
+            .bind(posting.user_id).bind(key.symbol).bind(row.margin_mode).execute(&mut *tx).await?;
     } else {
         use lightning_domain::{risk::calc, symbol_rules::SymbolRules};
         let (_, _, _, _, entry, leverage) = position.context("missing ADL position")?;
@@ -244,9 +250,9 @@ pub async fn apply_adl_leg(
         sqlx::query(
             "UPDATE positions SET qty_lots=$3,cost_atoms=$4,used_margin_atoms=$5,updated_at=NOW(),
                     maintenance_atoms=$6,bankruptcy_price_ticks=$7,remainder_order_id=0,remainder_qty_lots=0
-             WHERE user_id=$1 AND instrument_id=instrument_id_of($2)",
+             WHERE user_id=$1 AND instrument_id=instrument_id_of($2) AND margin_mode=$8",
         ).bind(posting.user_id).bind(key.symbol).bind(remaining_lots).bind(remaining_cost).bind(remaining_margin)
-            .bind(maintenance).bind(bankruptcy)
+            .bind(maintenance).bind(bankruptcy).bind(row.margin_mode)
             .execute(&mut *tx).await?;
     }
     sqlx::query(

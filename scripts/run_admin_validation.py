@@ -92,6 +92,12 @@ class Admin(Scenario):
                       ADMIN_FACTOR_KEY=secrets.token_hex(32), ADMIN_ADDR=f"127.0.0.1:{api}",
                       ADMIN_INSTANCES=str(inventory), ACCOUNT_ADMIN_ADDR=address,
                       ACCOUNT_ADMIN_TOKEN=token, ACCOUNT_ADMIN_PEER_ID="7", ACCOUNT_ADMIN_PEER_KEY=peer)
+        if self.args.mode == "check":
+            public, private = free_ports(2)
+            config.update(QUERY_ADMIN_ADDR=f"127.0.0.1:{private}", QUERY_ADMIN_TOKEN=secrets.token_hex(32))
+            self.start("query-service", QUERY_PORT=str(public), QUERY_ADMIN_ADDR=config["QUERY_ADMIN_ADDR"],
+                       QUERY_ADMIN_TOKEN=config["QUERY_ADMIN_TOKEN"])
+            wait_for(lambda: self.ready(private), "Query reports", children)
         seed = secrets.token_bytes(20)
         login = dict(name="validation", password=secrets.token_hex(22),
                      code=base64.b32encode(seed).decode())
@@ -136,6 +142,11 @@ class Admin(Scenario):
         assert len(read("/subsystems")["subsystems"]) == len(self.endpoints)
         print("Verified live balances, transfers, shard binding and health:", shards, "OMS")
         if self.args.mode == "check":
+            for report in ("adl", "insurance", "orders", "fills", "pnl"):
+                result = read(f"/reports/{report}?account=1000&from=2020-01-01T00:00:00Z&to=2099-01-01T00:00:00Z")
+                assert result["source"] == "query-service" and result["items"] == []
+            assert sql("SELECT count(*) FROM admin_audit_events WHERE business='risk' AND action='read'") == "5"
+            print("Verified five private Query reports and Admin audit")
             timings = []
             for _ in range(200):
                 start = time.monotonic_ns()

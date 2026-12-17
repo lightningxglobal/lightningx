@@ -64,7 +64,7 @@ describe('super-admin 看得到并能操作全部页面', () => {
     for (const i of NAV.flatMap((g) => g.items)) {
       const a = accessOf(i, s)
       expect(a, i.key).not.toBe('hidden')
-      if (i.features.length > 0) expect(a, i.key).toBe(['riskFund', 'audit', 'analytics'].includes(i.key) ? 'read' : 'write')
+      if (i.features.length > 0) expect(a, i.key).toBe(['liquidations', 'riskFund', 'audit', 'analytics'].includes(i.key) ? 'read' : 'write')
     }
   })
 })

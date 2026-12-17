@@ -24,6 +24,7 @@ mod orders;
 mod page;
 mod positions;
 mod revocation;
+mod reports;
 #[cfg(test)]
 mod tests;
 mod trading_account;
@@ -132,6 +133,7 @@ async fn main() -> anyhow::Result<()> {
     let acquire_timeout_ms = millis_env("QUERY_ACQUIRE_TIMEOUT_MS", DEFAULT_ACQUIRE_TIMEOUT_MS)?;
     let pool = connect(&database_url, statement_timeout_ms, acquire_timeout_ms).await?;
     let (_catalog, units) = catalog::start().await?;
+    reports::start(&pool).await?;
     let state = AppState {
         units,
         db: Arc::new(pool),

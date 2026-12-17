@@ -93,6 +93,7 @@ export const en: Messages = {
     pricing: 'Prices & settlement',
     funds: 'Adjustments & funds',
     analytics: 'Positions & PnL Analytics',
+    liquidations: 'Liquidations & ADL',
     riskFund: 'Insurance fund & reconciliation',
     subsystems: 'Subsystem status',
     pending: 'Pending intents',

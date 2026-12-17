@@ -44,6 +44,7 @@ export const NAV: readonly NavGroup[] = [
     items: [
       { key: 'pricing', icon: 'tag', path: '/pricing', permissions: ['state.read'], features: ['mark', 'mark.override', 'settlement'] },
       { key: 'funds', icon: 'wallet', path: '/funds', permissions: ['state.read'], features: ['funds.adjust', 'funds.release', 'funds.close', 'risk.view'] },
+      { key: 'liquidations', icon: 'shield', path: '/liquidations', permissions: ['risk.read'], features: ['risk.view'] },
       { key: 'riskFund', icon: 'shield', path: '/risk', permissions: ['risk.read', 'reconcile.read'], features: ['risk.view', 'reconcile.view'] },
     ],
   },

@@ -21,6 +21,7 @@ const children: RouteRecordRaw[] = NAV.flatMap((g) =>
       path: i.path,
       name: i.key,
       component: () =>
+        i.key === 'liquidations' ? import('../features/risk/LiquidationsPage.vue') :
         i.key === 'admission' ? import('../features/admission/AdmissionPage.vue') :
         i.key === 'overview'
           ? import('../features/overview/OverviewPage.vue')

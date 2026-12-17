@@ -9,6 +9,7 @@ mod intents;
 mod monitor;
 mod oms;
 mod operations;
+mod reports;
 mod roles;
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,7 @@ struct Backend {
     monitor: monitor::Cache,
     trusted_proxy: Option<std::net::IpAddr>,
     catalog_grpc: Option<std::net::SocketAddr>,
+    reports: Option<operations::Destination>,
     account: Option<operations::Destination>,
     catalog: Option<operations::Destination>,
     db: PgPool,
@@ -96,6 +98,7 @@ fn router(app: App) -> Router {
         .route("/session/login", post(auth::login))
         .route("/session/logout", post(auth::logout))
         .route("/whoami", get(auth::whoami))
+        .route("/reports/:name", get(reports::read))
         .route("/state", get(state))
         .route("/subsystems", get(monitor::list))
         .route(
@@ -161,6 +164,7 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .map(|a| lightning_catalog::internal_addr(&a))
             .transpose()?,
+        reports: operations::Destination::configured("QUERY_ADMIN", "internal/v1/reports")?,
         account: operations::Destination::configured("ACCOUNT_ADMIN", "internal/v1/account")?,
         catalog: operations::Destination::configured("DATA_MGMT", "api/pri/v1/admin")?,
         db,

@@ -91,6 +91,7 @@ export const zhCN = {
     pricing: '价格与结算',
     funds: '调账与资金',
     analytics: '仓位与盈亏分析',
+    liquidations: '强平与 ADL',
     riskFund: '保险基金与对账',
     subsystems: '子系统状态',
     pending: '待办与意图',

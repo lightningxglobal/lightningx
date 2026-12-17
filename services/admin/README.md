@@ -70,3 +70,11 @@ ADMIN_INSTANCES 指向仅管理进程可读的 JSON 文件。以下为配置示�
 在 ADMIN_INSTANCES 中为每个可查询的 OMS 条目增加数字字段 shard，例如 `{"id":"oms-0","service":"oms","addr":"127.0.0.1:4050","shard":0,"token_env":"OMS_MGMT_TOKEN"}`。每个分片只能配置一台提供查询的 OMS，Account 和 OMS 的 OMS_SHARD_COUNT 必须一致。只读探测无需 shard。
 
 风险页按交易账户 ID 查看 OMS 实时资金、逐仓和全仓仓位及最近 50 笔划转。GET /api/pri/v1/admin/accounts/{id}/live、/positions 和 /transfers 都要求 risk.read。管理后台从 Account 查询所属分片，OMS 再校验一次。as_of 是管理后台读取时间。划转流水来自 OMS 的数据库，资金和持仓来自内存，两者独立读取。标记价缺失时禁止将未完成的估值当作可用权益。
+
+### 风险和账户历史
+
+在 query-service 和 admin 各配置同一组 `QUERY_ADMIN_ADDR`（回环或私网的独立监听地址）与 `QUERY_ADMIN_TOKEN`（至少 32 字符，通过密钥管理注入）。仅允许 admin 访问该端口。未配置时不开放查询，不影响现有用户查询端口。管理网内部跨主机通信需使用受保护的网络或加密隧道。
+
+管理员进入 `/liquidations`，需 `risk.read` 权限。浏览器调用 `GET /api/pri/v1/admin/reports/{adl,insurance,orders,fills,pnl}`，参数 `from`、`to` 为带时区的起止时间，左闭右开。`symbol` 可选，订单、成交、每日已实现盈亏必须指定 `account`。每次读取前记录审计。超过 200 行显示截断提示，可缩短时间范围。
+
+ADL 区分两个分片的落账时间和账本回执，单边完成显示 pending。查询只反映已落库投影，queried_at 是查询时间，watermark 为空表示无法确认写入进度。按 UTC 日汇总的成交盈亏和手续费分列，未计入资金费和未实现盈亏。没有在线风险排名和组合保证金数据。

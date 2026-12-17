@@ -246,6 +246,12 @@ try {
   const denied = await viewer.request.post(url + '/assets', { headers: { Origin: origin, 'X-CSRF-Token': csrfViewer }, data: command })
   assert.equal(denied.status(), 403)
   assert.equal((await viewer.request.get(url + '/audit/records')).status(), 200)
+  const adlPath = url + '/reports/adl?from=2020-01-01T00:00:00Z&to=2099-01-01T00:00:00Z'
+  assert.equal((await viewer.request.get(adlPath)).status(), 403)
+  assert.equal((await client.get(adlPath)).status(), 501)
+  await page.goto(origin + '/liquidations')
+  await page.locator('fieldset button[type=submit]').click()
+  await page.locator('section p[role=alert]').waitFor()
   const userPath = url + '/users/90001'
   assert.equal((await viewer.request.get(userPath + '/status')).status(), 403)
   await page.goto(origin + '/accounts')

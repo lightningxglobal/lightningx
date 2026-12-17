@@ -165,7 +165,8 @@ class Halt:
                 batch = await exchange(ws, type="place_orders", batch_id="halt", orders=[order, order])
                 assert rejected_batch(batch), batch
             assert sql("SELECT count(*) FROM orders WHERE status=2") == "2"
-            assert await exchange(maker, type="batch_cancel", order_ids=[cancel]) == bytes([11,1,0,0,0,0,0])
+            reply = await exchange(maker, type="batch_cancel", order_ids=[cancel])
+            assert reply == bytes([11, 1, 0, 0, 0]), reply
             persisted(cancel,5)
             persisted(keep,2)
             assert sql("SELECT count(*) FROM fills") == "0"

@@ -93,9 +93,9 @@ pub(crate) fn run_order_send(
     let local_replies_lost = AtomicU64::new(0);
     // Register in the live cache first. A concurrent close will either see the
     // order there or already own the lots when the sender checks the account.
-    let conflicts = |uid: i64, symbol: &[u8; 16], side: Side| {
+    let conflicts = |uid: i64, symbol: &[u8; 16], mode, side: Side| {
         risk_engine_send.accounts.get(&uid).is_some_and(|account| account.has_closes()
-            && account.conflicts_with_close(lightning_transport::wire::instruments::id_of(symbol), side))
+            && account.conflicts_with_close_for(lightning_transport::wire::instruments::id_of(symbol), mode, side))
     };
     let submit_local =
         |req: &lightning_transport::wire::sbe::NewOrderRequest,
@@ -117,7 +117,11 @@ pub(crate) fn run_order_send(
                         Side::Buy => rules.ticks_to_price(req.price_ticks),
                         Side::Sell => 0.0,
                     };
+                    let Some(mode) = pending_meta.get(&coid).and_then(|m| m.terms.flags.margin_mode()) else {
+                        break 'publish OrderReason::InvalidOrderType;
+                    };
                     remember_runtime_order(
+                        mode,
                         &order_meta_cache,
                         coid,
                         uid as i64,
@@ -135,7 +139,7 @@ pub(crate) fn run_order_send(
                         if let Some(mut m) = order_meta_cache.get_mut(&coid) {
                             m.reduce_only = true;
                         }
-                    } else if conflicts(uid as i64, &req.symbol, side) {
+                    } else if conflicts(uid as i64, &req.symbol, mode, side) {
                         break 'publish OrderReason::ReduceOnlyWouldIncrease;
                     }
                     // A failed claim has not entered matching. Refuse it locally
@@ -243,8 +247,10 @@ pub(crate) fn run_order_send(
                 // A position always belongs to a listed symbol. The admission
                 // task registers its liquidation price before publishing the request.
                 let sym_rules = lightning_domain::symbol_rules::SymbolRules::for_symbol(sym);
-                let liq_ticks = pending_meta.get(&order_id).map_or(0, |m| m.liq_price_ticks);
+                let Some((liq_ticks, mode)) = pending_meta.get(&order_id)
+                    .and_then(|m| Some((m.liq_price_ticks, m.terms.flags.margin_mode()?))) else { continue };
                 remember_runtime_order(
+                    mode,
                     &order_meta_cache,
                     order_id,
                     participant_id as i64,
@@ -256,7 +262,7 @@ pub(crate) fn run_order_send(
                     lightning_model::TimeInForce::IOC,
                     None, // system order
                 );
-                if liq_ticks == 0 && conflicts(participant_id as i64, &symbol, side) {
+                if liq_ticks == 0 && conflicts(participant_id as i64, &symbol, mode, side) {
                     refuse_unpublished_order(order_id, &pending_meta, &order_meta_cache, &risk_engine_send,
                         &persist_local_rejection, OrderReason::ReduceOnlyWouldIncrease);
                     continue;
@@ -336,6 +342,8 @@ pub(crate) fn run_order_send(
                         .unwrap_or("")
                         .trim_end_matches('\0');
                     let initial_margin_atoms = meta.initial_margin_atoms;
+                    // The owner still selects the mode for the legacy counter API.
+                    let mode = risk_engine_send.legacy_key(user_id, lightning_transport::wire::instruments::id_of(&symbol)).2;
                     // The order got its id at the ingress desk: a refusal is
                     // its final ORDER_UPDATE.
                     let forwarded_coid = meta.client_order_id();
@@ -367,13 +375,14 @@ pub(crate) fn run_order_send(
                         reject(OrderReason::InvalidSide);
                         continue;
                     };
-                    let Some(row_meta) = order_meta_from_forward(meta, side) else {
+                    let Some(mut row_meta) = order_meta_from_forward(meta, side) else {
                         count_forward_refusal_without_row(order_id, "invalid order type");
                         reject(OrderReason::InvalidOrderType);
                         continue;
                     };
                     // The order got its id at the ingress desk: every refusal
                     // here records it in the order's row (D7).
+                    row_meta.terms.flags = row_meta.terms.flags.with_margin_mode(mode);
                     let refuse_row = |reason: OrderReason| {
                         publish_frame(
                             &persist_local_rejection,
@@ -461,6 +470,7 @@ pub(crate) fn run_order_send(
                         continue;
                     }
                     remember_runtime_order(
+                        mode,
                         &order_meta_cache,
                         order_id,
                         user_id,
@@ -474,7 +484,7 @@ pub(crate) fn run_order_send(
                     );
                     pending_meta.insert(order_id, row_meta);
                     forward_origin_send.insert(order_id, ingress_desk_id);
-                    let refused = if conflicts(user_id, &symbol, side) {
+                    let refused = if conflicts(user_id, &symbol, mode, side) {
                         Some(OrderReason::ReduceOnlyWouldIncrease)
                     } else { match order_pubs
                         .get_mut(sym)

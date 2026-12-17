@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 /// In-memory copy of an untriggered row (what firing needs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTrigger {
+    pub margin_mode: lightning_model::MarginKind,
     pub id: i64,
     pub user_id: i64,
     pub side: Side,
@@ -168,6 +169,7 @@ mod tests {
 
     fn t(id: i64, trigger: i64) -> PendingTrigger {
         PendingTrigger {
+            margin_mode: lightning_model::MarginKind::Cross,
             id,
             user_id: 1,
             side: Side::Sell,

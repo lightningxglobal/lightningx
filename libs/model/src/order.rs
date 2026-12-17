@@ -164,6 +164,14 @@ pub struct OrderFlags(pub u8);
 impl OrderFlags {
     pub const REDUCE_ONLY: u8 = 0x01;
 
+    pub fn with_margin_mode(self, mode: crate::MarginKind) -> Self {
+        Self((self.0 & !0x06) | ((mode as u8) << 1))
+    }
+
+    pub fn margin_mode(self) -> Option<crate::MarginKind> {
+        crate::MarginKind::from_code((self.0 >> 1) & 3)
+    }
+
     pub fn reduce_only(self) -> bool {
         self.0 & Self::REDUCE_ONLY != 0
     }
@@ -403,6 +411,13 @@ mod tests {
     #[test]
     fn order_flags_and_terms() {
         assert_eq!(OrderFlags::REDUCE_ONLY, 0x01);
+        for mode in crate::MarginKind::ALL {
+            let flags = OrderFlags(OrderFlags::REDUCE_ONLY).with_margin_mode(mode);
+            assert_eq!(flags.margin_mode(), Some(mode));
+            assert!(flags.reduce_only());
+        }
+        assert_eq!(OrderFlags(0).margin_mode(), None);
+        assert_eq!(OrderFlags(6).margin_mode(), None);
         assert!(OrderFlags(OrderFlags::REDUCE_ONLY).reduce_only());
         assert!(OrderFlags(0xFF).reduce_only());
         assert!(!OrderFlags(0).reduce_only());

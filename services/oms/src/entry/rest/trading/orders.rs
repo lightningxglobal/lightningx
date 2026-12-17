@@ -352,7 +352,7 @@ fn prepare_order(
         return Err(reason);
     }
     let engine_side = order.side;
-    let terms = order.terms;
+    let mut terms = order.terms;
     let tif = terms.time_in_force;
 
     // Listed: check_order above rejected unlisted symbols.
@@ -408,6 +408,7 @@ fn prepare_order(
     }
     let sym16 = lightning_transport::pack_str16(&req.symbol);
     let instrument = lightning_transport::wire::instruments::id_of(&sym16);
+    terms.flags = terms.flags.with_margin_mode(s.risk_engine.legacy_key(user_id, instrument).2);
     let _close_guard = req.reduce_only.then(|| {
         crate::gateway_link::user_state_lock(&s.transfers.locks, user_id)
             .state.lock().unwrap_or_else(|p| p.into_inner())

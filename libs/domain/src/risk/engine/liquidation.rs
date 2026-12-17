@@ -723,6 +723,7 @@ impl RiskEngine {
                 .map(|e| super::super::types::LiquidationEvent {
                     user_id: e.key().0,
                     instrument_id: e.key().1,
+                    margin_mode: e.key().2,
                     side: e.value().side,
                     qty_lots: e.value().qty_lots,
                     liq_price_ticks: e.value().liquidation_price_ticks,

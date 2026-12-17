@@ -246,6 +246,7 @@ impl AppState {
     pub(crate) fn seed_cancel_order(&self, user: i64, id: u64, symbol: &str) -> u16 {
         let symbol = lightning_transport::wire::persist_event::pack_str(symbol);
         crate::runtime::remember_runtime_order(
+            lightning_model::MarginKind::Cross,
             &self.live_orders, id, user, 0.0, 1.0, lightning_model::Side::Buy,
             symbol, 0, lightning_model::TimeInForce::GTC, None,
         );

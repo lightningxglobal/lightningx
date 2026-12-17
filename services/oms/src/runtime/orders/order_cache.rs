@@ -30,6 +30,7 @@ pub(crate) struct OrderRuntimeMeta {
     /// An interrupted trigger child restored as pending can still be retired
     /// by its owner's recovery cancel when the engine never received it.
     pub(crate) recovered_pending_trigger: bool,
+    pub(crate) margin_mode: lightning_model::MarginKind,
     pub(crate) reduce_only: bool,
     /// Narrows the engine's coarse "not filled" reject code when the
     /// placement metadata is gone (see `engine_reject_reason`).
@@ -43,6 +44,7 @@ pub(crate) struct OrderRuntimeMeta {
 /// order id already recorded when `client_order_id` is `None`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn remember_runtime_order(
+    margin_mode: lightning_model::MarginKind,
     cache: &DashMap<u64, OrderRuntimeMeta>,
     order_id: u64,
     user_id: i64,
@@ -66,6 +68,7 @@ pub(crate) fn remember_runtime_order(
         remaining_margin_atoms: initial_margin_atoms,
         cancel_reason,
         recovered_pending_trigger: false,
+        margin_mode,
         reduce_only: false,
         time_in_force,
         client_order_id,
@@ -217,14 +220,14 @@ pub(crate) async fn preload_open_orders(
         f64,
         f64,
         Option<String>,
-        bool,
+        i16,
         bool,
     )> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, time_in_force,
                 price_atoms::float8 / 1e8::float8 AS freeze_price,
                 quantity_atoms::float8 / 1e8::float8 AS quantity,
                 filled_atoms::float8 / 1e8::float8 AS filled,
-                client_order_id, (flags & 1) <> 0, status = 1 AND source = 3
+                client_order_id, flags, status = 1 AND source = 3
                     AND EXISTS (SELECT 1 FROM orders p WHERE p.id = o.parent_order_id
                                 AND p.status = 5 AND p.reason = 9)
                     AND NOT EXISTS (SELECT 1 FROM orders_active a WHERE a.user_id = o.user_id
@@ -268,7 +271,7 @@ pub(crate) async fn preload_open_orders(
         quantity,
         filled,
         coid,
-        reduce_only,
+        raw_flags,
         recovered_pending_trigger,
     ) in rows
     {
@@ -296,6 +299,9 @@ pub(crate) async fn preload_open_orders(
         // no margin after the restart: a PG-seeded engine boot closes it,
         // pending or open, with a CANCELED update.
         use lightning_model::{OrderType, TimeInForce as ModelTif};
+        let flags = lightning_model::OrderFlags(u8::try_from(raw_flags)?);
+        let margin_mode = flags.margin_mode().ok_or_else(|| anyhow::anyhow!("open order {id} missing valid margin mode"))?;
+        let reduce_only = flags.reduce_only();
         let market = order_type == i16::from(OrderType::Market.code());
         let immediate = [ModelTif::IOC, ModelTif::FOK]
             .iter()
@@ -334,6 +340,7 @@ pub(crate) async fn preload_open_orders(
                 remaining_margin_atoms,
                 cancel_reason: None,
                 recovered_pending_trigger,
+                margin_mode,
                 reduce_only,
                 time_in_force: u8::try_from(time_in_force)
                     .ok()

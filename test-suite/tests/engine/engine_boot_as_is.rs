@@ -283,8 +283,8 @@ async fn pg_seed_boot_closes_through_the_oms_and_halts_a_crossed_book() {
     for (i, (side, order_type, tif, status, price)) in rows.iter().enumerate() {
         sqlx::query(
             "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source, status,
-                                 price_atoms, quantity_atoms, filled_atoms)
-             VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, 1, $7, $8, $9, 0)",
+                                 price_atoms, quantity_atoms, filled_atoms, flags)
+             VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, 1, $7, $8, $9, 0, 2)",
         )
         .bind(base + i as i64)
         .bind(user)

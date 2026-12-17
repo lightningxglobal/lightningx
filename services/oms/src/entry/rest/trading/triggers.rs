@@ -105,6 +105,8 @@ pub(crate) async fn handle_place_trigger(
 
         let id = s.next_order_id.take().ok_or(OrderReason::SystemBusy)? as i64;
         let pending = crate::risk::trigger::PendingTrigger {
+            margin_mode: s.risk_engine.legacy_key(user_id, lightning_transport::wire::instruments::id_of(
+                &lightning_transport::pack_str16(&req.symbol))).2,
             id, user_id, side, is_market, trigger_price_ticks: trigger_ticks, price_ticks, qty_lots,
         };
         Ok((req.symbol, rules, direction, pending))
@@ -122,8 +124,8 @@ pub(crate) async fn handle_place_trigger(
     if let Err(e) = sqlx::query(
         "INSERT INTO orders_active
             (id, user_id, instrument_id, side, order_type, time_in_force, source, price_atoms,
-             quantity_atoms, trigger_price_atoms, trigger_direction, status)
-         VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, $7, $8, $9, $10, $11, 7)",
+             quantity_atoms, trigger_price_atoms, trigger_direction, status, flags)
+         VALUES ($1, $2, instrument_id_of($3), $4, $5, $6, $7, $8, $9, $10, $11, 7, $12)",
     )
     .bind(id)
     .bind(user_id)
@@ -136,6 +138,7 @@ pub(crate) async fn handle_place_trigger(
     .bind(pending.qty_lots * rules.quantity_step_atoms)
     .bind(pending.trigger_price_ticks * rules.price_tick_atoms)
     .bind(i16::from(direction.code()))
+    .bind(i16::from(lightning_model::OrderFlags::default().with_margin_mode(pending.margin_mode).0))
     .execute(s.db.as_ref())
     .await
     {

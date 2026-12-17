@@ -106,6 +106,7 @@ fn settle_staged(
         // on_fill_reserved takes the rest of the fill's margin from available.
         let consumed = fill_margin.max(0).min(meta.remaining_margin_atoms);
         meta.remaining_margin_atoms -= consumed;
+        let mode = meta.margin_mode;
         let reduce_only = meta.reduce_only;
         let complete = filled_lots >= total_lots;
         let client_order_id = meta.client_order_id;
@@ -142,10 +143,10 @@ fn settle_staged(
         }
 
         let previous =
-            crate::risk::account_push::previous_side(user_tx, risk_engine, e.maker_uid, &e.symbol);
-        let realized = risk_engine.on_fill_reserved(
-            e.maker_uid,
-            lightning_transport::wire::instruments::id_of(&e.symbol),
+            crate::risk::account_push::previous_side(user_tx, risk_engine, e.maker_uid, &e.symbol, mode);
+        let key = (e.maker_uid, lightning_transport::wire::instruments::id_of(&e.symbol), mode);
+        let realized = risk_engine.on_fill_for(
+            key,
             maker_side,
             fp_ticks,
             fq_lots,
@@ -183,7 +184,7 @@ fn settle_staged(
             now_ms(),
         );
         publish_frame(persist_pub, &PersistFrame::fill_insert(fill));
-        crate::risk::account_push::settled_fill(user_tx, risk_engine, e.symbol, previous, &fill);
+        crate::risk::account_push::settled_fill(user_tx, risk_engine, e.symbol, mode, previous, &fill);
         if let Some(meta) = runtime_meta(runtime_meta_cache, e.maker_id as u64) {
             if meta.filled >= meta.quantity {
                 if meta.remaining_margin_atoms > 0 {
@@ -194,7 +195,7 @@ fn settle_staged(
         }
         risk_engine.charge_fee(e.maker_uid, maker_fee);
         for frame in
-            crate::risk::risk_persist::margin_state_frames(risk_engine, e.maker_uid, &e.symbol)
+            crate::risk::risk_persist::margin_state_frames_for(risk_engine, key)
         {
             publish_frame(persist_pub, &frame);
         }

@@ -92,7 +92,8 @@ pub(super) async fn submit(s: &AppState, user: i64, symbol: &str, close_side: Si
             terms: lightning_model::OrderTerms {
                 order_type: lightning_model::OrderType::Market,
                 time_in_force: TimeInForce::IOC,
-                flags: lightning_model::OrderFlags(lightning_model::OrderFlags::REDUCE_ONLY),
+                flags: lightning_model::OrderFlags(lightning_model::OrderFlags::REDUCE_ONLY)
+                    .with_margin_mode(s.risk_engine.legacy_key(user, id_of(&sym16)).2),
                 source: lightning_model::OrderSource::Admin,
             },
             created_at_ms: received_ms,

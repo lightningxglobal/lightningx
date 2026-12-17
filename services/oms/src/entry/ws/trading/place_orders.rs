@@ -171,7 +171,11 @@ pub(super) async fn ws_place_orders(
             user_id,
             symbol: sym_bytes,
             side: engine_side,
-            terms,
+            terms: lightning_model::OrderTerms {
+                    flags: terms.flags.with_margin_mode(state.risk_engine.legacy_key(user_id,
+                        lightning_transport::wire::instruments::id_of(&sym_bytes)).2),
+                    ..terms
+                },
             created_at_ms: received_ms,
             parent_order_id: None,
             // The price sent to the engine: the limit, or a market

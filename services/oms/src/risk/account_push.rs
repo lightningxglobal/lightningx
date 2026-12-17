@@ -171,7 +171,7 @@ pub(crate) fn previous_side(
     tx: &UserTxRegistry,
     engine: &RiskEngine,
     user: i64,
-    symbol: &[u8; 16],
+    symbol: &[u8; 16], mode: lightning_model::MarginKind,
 ) -> Option<u8> {
     if tx.channels(user) & POSITIONS == 0 {
         return None;
@@ -179,7 +179,7 @@ pub(crate) fn previous_side(
     let instrument = lightning_transport::wire::instruments::id_of(symbol);
     engine
         .positions
-        .get(&engine.legacy_key(user, instrument))
+        .get(&(user, instrument, mode))
         .map(|p| p.side.to_u8())
 }
 
@@ -187,6 +187,7 @@ pub(crate) fn settled_fill(
     registry: &UserTxRegistry,
     engine: &RiskEngine,
     symbol: [u8; 16],
+    mode: lightning_model::MarginKind,
     previous: Option<u8>,
     fill: &lightning_transport::wire::persist_event::FillInsertPayload,
 ) {
@@ -212,7 +213,7 @@ pub(crate) fn settled_fill(
         .map_or(0, |a| a.version.load(std::sync::atomic::Ordering::Acquire));
     let current = engine
         .positions
-        .get(&engine.legacy_key(user, fill.instrument_id))
+        .get(&(user, fill.instrument_id, mode))
         .map(|p| PerpPositionUpdate {
             symbol,
             side: p.side.to_u8(),
@@ -353,10 +354,10 @@ fn private_fill_does_not_advance_the_account_version() {
     };
     let before = version();
     let symbol = *b"BTC_USDT\0\0\0\0\0\0\0\0";
-    settled_fill(&registry, &engine, symbol, Some(0), &fill);
+    settled_fill(&registry, &engine, symbol, lightning_model::MarginKind::Cross, Some(0), &fill);
     assert!(rx.try_recv().is_err());
     registry.set_channels(7, TRADES | POSITIONS);
-    settled_fill(&registry, &engine, symbol, Some(0), &fill);
+    settled_fill(&registry, &engine, symbol, lightning_model::MarginKind::Cross, Some(0), &fill);
     assert_eq!(version(), before);
     assert_eq!(rx.try_recv().unwrap().0[0], 18);
     assert_eq!(rx.try_recv().unwrap().0[18..26], [0; 8]);

@@ -182,9 +182,10 @@ pub(crate) async fn load_untriggered(
         i64,
         Option<i64>,
         Option<i16>,
+        i16,
     )> = sqlx::query_as(
         "SELECT id, user_id, symbol, side, order_type, price_atoms, quantity_atoms,
-                trigger_price_atoms, trigger_direction
+                trigger_price_atoms, trigger_direction, flags
            FROM orders_active_readable WHERE status = 7 AND mod(user_id, $1::bigint) = $2",
     )
     .bind(i64::from(count))
@@ -192,7 +193,7 @@ pub(crate) async fn load_untriggered(
     .fetch_all(pool)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
-    for (id, user_id, symbol, side, order_type, price, qty, trigger, direction) in rows {
+    for (id, user_id, symbol, side, order_type, price, qty, trigger, direction, flags) in rows {
         let Some(rules) = lightning_domain::symbol_rules::SymbolRules::try_for_symbol(&symbol)
         else {
             lightning_domain::symbol_rules::log_skipped_unlisted_symbol("trigger hydrate", &symbol);
@@ -212,6 +213,8 @@ pub(crate) async fn load_untriggered(
             symbol,
             direction,
             crate::risk::trigger::PendingTrigger {
+                margin_mode: u8::try_from(flags).ok().and_then(|raw| lightning_model::OrderFlags(raw).margin_mode())
+                    .ok_or_else(|| sqlx::Error::Protocol(format!("trigger {id} missing valid margin mode")))?,
                 id,
                 user_id,
                 side,
@@ -311,6 +314,7 @@ pub(crate) async fn note_interrupted_children(
 /// untriggered in PG, and the caller puts the trigger back in its book.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn inject_trigger_order(
+    mode: lightning_model::MarginKind,
     catalog: &crate::catalog::View,
     tiers: &crate::catalog::LeverageLimits,
     pool: &std::sync::Arc<sqlx::PgPool>,
@@ -391,7 +395,7 @@ pub(crate) async fn inject_trigger_order(
         return false;
     }
     engine.ensure_account(user_id);
-    match engine.reserve_order(user_id, margin, rules.default_leverage, Some((lightning_transport::wire::instruments::id_of(&sym16), side))) {
+    match engine.reserve_order_for(user_id, margin, rules.default_leverage, Some((lightning_transport::wire::instruments::id_of(&sym16), mode, side))) {
         Ok(_) => {}
         Err(OrderReason::AccountRestricted) => return true,
         Err(reason) => {
@@ -417,7 +421,7 @@ pub(crate) async fn inject_trigger_order(
     let terms = OrderTerms {
         order_type,
         time_in_force: tif,
-        flags: OrderFlags::default(),
+        flags: OrderFlags::default().with_margin_mode(mode),
         source: OrderSource::Trigger,
     };
     // Exactly-once anchor and the durable child row BEFORE the publish.
@@ -472,6 +476,7 @@ pub(crate) async fn inject_trigger_order(
     // order's first fill settles with uid 0 and the trades row is
     // silently dropped (caught live by the S5 drill).
     remember_runtime_order(
+        mode,
         runtime_meta_cache,
         order_id as u64,
         user_id,
@@ -533,6 +538,7 @@ mod due_tests {
         book.insert(
             TriggerDirection::Rising,
             PendingTrigger {
+                margin_mode: lightning_model::MarginKind::Cross,
                 id: 1,
                 user_id: 7,
                 side: Side::Buy,
@@ -624,8 +630,8 @@ mod pg_tests {
         };
         sqlx::query(
             "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
-                                 price_atoms, quantity_atoms, trigger_price_atoms, trigger_direction, status)
-             VALUES ($1, $2, instrument_id_of($3), 1, $4, $5, 1, $6, $7, $8, 1, 7)",
+                                 price_atoms, quantity_atoms, trigger_price_atoms, trigger_direction, status, flags)
+             VALUES ($1, $2, instrument_id_of($3), 1, $4, $5, 1, $6, $7, $8, 1, 7, 2)",
         )
         .bind(id)
         .bind(user)
@@ -649,7 +655,7 @@ mod pg_tests {
             terms: OrderTerms {
                 order_type: OrderType::Limit,
                 time_in_force: TimeInForce::GTC,
-                flags: OrderFlags::default(),
+                flags: OrderFlags::default().with_margin_mode(lightning_model::MarginKind::Cross),
                 source: OrderSource::Trigger,
             },
             price_atoms: 50_000 * ONE_USDT,
@@ -753,8 +759,8 @@ mod pg_tests {
         // Another order already holds the child's id (open, not a child).
         sqlx::query(
             "INSERT INTO orders (id, user_id, instrument_id, side, order_type, time_in_force, source,
-                                 price_atoms, quantity_atoms, status)
-             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 2, 1, 1, 1, $3, $4, 2)",
+                                 price_atoms, quantity_atoms, status, flags)
+             VALUES ($1, $2, instrument_id_of('BTC_USDT'), 2, 1, 1, 1, $3, $4, 2, 2)",
         )
         .bind(taken)
         .bind(user)
@@ -773,6 +779,7 @@ mod pg_tests {
         let rules = btc();
         let pending = Arc::new(DashMap::new());
         let back_to_book = inject_trigger_order(
+            lightning_model::MarginKind::Cross,
             &crate::catalog::View::Standalone,
             &crate::catalog::LeverageLimits::Desk(Vec::new()),
             &Arc::new(pg.clone()),
@@ -834,6 +841,7 @@ mod pg_tests {
         engine.initialize_account(user, 1_000 * ONE_USDT);
         let rules = btc();
         inject_trigger_order(
+            lightning_model::MarginKind::Cross,
             &catalog,
             &crate::catalog::LeverageLimits::Desk(Vec::new()),
             &Arc::new(pg.clone()),
@@ -892,6 +900,7 @@ mod pg_tests {
         // The protection price implies 475, but the mark implies 500.
         let limits = crate::catalog::LeverageLimits::Desk(vec![(480 * ONE_USDT, 10), (i64::MAX, 0)]);
         inject_trigger_order(
+            lightning_model::MarginKind::Cross,
             &crate::catalog::View::Standalone, &limits, &Arc::new(pg.clone()),
             &engine, &None, &Arc::new(DashMap::new()), &DashMap::new(),
             0, trigger, order, user, "BTC_USDT", Side::Sell, true, None, 10_000,

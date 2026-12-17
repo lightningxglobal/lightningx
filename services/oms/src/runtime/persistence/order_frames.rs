@@ -183,7 +183,7 @@ pub(crate) fn liquidation_order_meta(
         terms: OrderTerms {
             order_type: OrderType::Market,
             time_in_force: TimeInForce::IOC,
-            flags: lightning_model::OrderFlags::default(),
+            flags: lightning_model::OrderFlags::default().with_margin_mode(lightning_model::MarginKind::Cross),
             source: lightning_model::OrderSource::Liquidation,
         },
         created_at_ms: now_ms(),
@@ -216,7 +216,7 @@ mod tests {
             terms: OrderTerms {
                 order_type: OrderType::Limit,
                 time_in_force: TimeInForce::GTC,
-                flags: OrderFlags::default(),
+                flags: OrderFlags::default().with_margin_mode(lightning_model::MarginKind::Cross),
                 source: OrderSource::ApiWs,
             },
             created_at_ms: 1_700_000_000_123,
@@ -427,6 +427,7 @@ mod tests {
         let cache = DashMap::new();
         let coid = lightning_model::ClientOrderId::parse("k-1").ok();
         remember_runtime_order(
+            lightning_model::MarginKind::Cross,
             &cache,
             5,
             7,
@@ -440,6 +441,7 @@ mod tests {
         );
         note_cancel_reason(&cache, 5, OrderReason::LiquidationCanceled);
         remember_runtime_order(
+            lightning_model::MarginKind::Cross,
             &cache,
             5,
             7,
@@ -484,6 +486,7 @@ mod tests {
     fn cancel_uses_requested_reason() {
         let cache = DashMap::new();
         remember_runtime_order(
+            lightning_model::MarginKind::Cross,
             &cache,
             5,
             7,
@@ -499,6 +502,7 @@ mod tests {
         note_cancel_reason(&cache, 5, OrderReason::LiquidationCanceled);
         // The engine's ACCEPTED re-records the order: the reason survives.
         remember_runtime_order(
+            lightning_model::MarginKind::Cross,
             &cache,
             5,
             7,
@@ -536,6 +540,7 @@ mod tests {
         // Without a recorded reason, a cancel is the user's.
         let plain = DashMap::new();
         remember_runtime_order(
+            lightning_model::MarginKind::Cross,
             &plain,
             6,
             7,

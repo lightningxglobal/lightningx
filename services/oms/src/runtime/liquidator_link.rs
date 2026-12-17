@@ -198,10 +198,8 @@ impl CommandInput {
         let qty_lots = LiquidationCommand { account_version, ..*cmd }
             .rechecked_lots(&current, self.decision_epoch)?;
         let instrument = lightning_transport::wire::instruments::id_of(&cmd.symbol);
-        // Until IOC order metadata carries the mode, never route to a different leg.
-        if engine.legacy_key(cmd.user_id, instrument).2 != cmd.mode { return None; }
         let position = engine.positions.get(&(cmd.user_id, instrument, cmd.mode))?;
-        Some(lightning_domain::risk::LiquidationEvent { user_id: cmd.user_id, instrument_id: lightning_transport::wire::instruments::id_of(&cmd.symbol),
+        Some(lightning_domain::risk::LiquidationEvent { margin_mode: cmd.mode, user_id: cmd.user_id, instrument_id: lightning_transport::wire::instruments::id_of(&cmd.symbol),
             side: position.side, qty_lots, liq_price_ticks: position.liquidation_price_ticks })
     }
 

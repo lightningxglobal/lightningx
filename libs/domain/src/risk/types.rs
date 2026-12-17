@@ -252,6 +252,7 @@ pub struct AdlEvent {
 /// Emitted by run_risk_tick() when a position should be liquidated.
 #[derive(Debug, Clone)]
 pub struct LiquidationEvent {
+    pub margin_mode: lightning_model::MarginKind,
     pub user_id: i64,
     pub instrument_id: u16,
     pub side: PositionSide,

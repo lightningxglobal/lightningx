@@ -310,7 +310,7 @@ pub(crate) async fn hydrate_with_pending_transfers(
         let filled = if m.filled == 0.0 { 0 } else { rules.quantity_to_lots(m.filled).map_err(anyhow::Error::msg)? };
         let lots = ordered - filled;
         anyhow::ensure!(lots > 0, "invalid outstanding close quantity for order {}", m.key());
-        engine.restore_close(m.user_id, *m.key(), lightning_transport::wire::instruments::id_of(&m.symbol), m.side, lots);
+        engine.restore_close_for((m.user_id, lightning_transport::wire::instruments::id_of(&m.symbol), m.margin_mode), *m.key(), m.side, lots);
     }
     super::adl_reservation::restore_committed(&mut tx, engine, shard, external_adl, open_orders).await?;
     let pending = TransferRepository::pending_for_shard_on(

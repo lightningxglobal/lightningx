@@ -384,6 +384,7 @@ pub(crate) fn run_return_recv(
                         // releases use the right amount. side/symbol/qty
                         // unchanged.
                         remember_runtime_order(
+                            meta_ref.terms.flags.margin_mode().expect("admitted order mode"),
                             &order_meta_cache,
                             order_id,
                             meta_ref.user_id,
@@ -496,6 +497,7 @@ pub(crate) fn run_return_recv(
                         liq_price_ticks: m.liq_price_ticks,
                         cancel_reason: None,
                         recovered_pending_trigger: false,
+                        margin_mode: m.terms.flags.margin_mode().expect("admitted order mode"),
                         reduce_only: m.terms.flags.reduce_only(),
                         time_in_force: m.terms.time_in_force,
                         client_order_id: m.client_order_id,
@@ -953,11 +955,11 @@ pub(crate) fn run_return_recv(
                                 &user_tx,
                                 &risk_engine,
                                 meta.user_id,
-                                &meta.symbol,
+                                &meta.symbol, meta.margin_mode,
                             );
-                            let realized = risk_engine.on_fill_reserved(
-                                meta.user_id,
-                                lightning_transport::wire::instruments::id_of(&meta.symbol),
+                            let key = (meta.user_id, lightning_transport::wire::instruments::id_of(&meta.symbol), meta.margin_mode);
+                            let realized = risk_engine.on_fill_for(
+                                key,
                                 meta.side,
                                 fp_ticks,
                                 fq_lots,
@@ -1005,7 +1007,7 @@ pub(crate) fn run_return_recv(
                                         &user_tx,
                                         &risk_engine,
                                         meta.symbol,
-                                        previous,
+                                        meta.margin_mode, previous,
                                         &fill,
                                     );
                                     if maker_order_id != 0 {
@@ -1040,10 +1042,8 @@ pub(crate) fn run_return_recv(
                             // same journaled persist stream as orders/
                             // trades — pg-writer applies them in the
                             // same exactly-once transaction.
-                            for frame in crate::risk::risk_persist::margin_state_frames(
-                                &risk_engine,
-                                meta.user_id,
-                                &meta.symbol,
+                            for frame in crate::risk::risk_persist::margin_state_frames_for(
+                                &risk_engine, key,
                             ) {
                                 publish_frame(&persist_pub, &frame);
                             }
@@ -1091,15 +1091,16 @@ pub(crate) fn run_return_recv(
                                     rules.quantity_to_lots(ws_update.filled_qty)
                                 };
                                 if let (Ok(ordered), Ok(filled)) = (rules.quantity_to_lots(meta.quantity), filled) {
-                                    risk_engine.record_liquidation_remainder(
-                                        meta.user_id, lightning_transport::wire::instruments::id_of(&meta.symbol), side,
+                                    let key = (meta.user_id, lightning_transport::wire::instruments::id_of(&meta.symbol), meta.margin_mode);
+                                    risk_engine.record_remainder_for(
+                                        key, side,
                                         lightning_domain::risk::LiquidationRemainder {
                                             order_id: forced_id, qty_lots: ordered - filled,
                                         },
                                     );
                                     // The liquidator learns the remainder from the persist stream.
-                                    for frame in crate::risk::risk_persist::margin_state_frames(
-                                        &risk_engine, meta.user_id, &meta.symbol,
+                                    for frame in crate::risk::risk_persist::margin_state_frames_for(
+                                        &risk_engine, key,
                                     ) {
                                         publish_frame(&persist_pub, &frame);
                                     }

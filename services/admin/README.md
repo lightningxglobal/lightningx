@@ -11,3 +11,11 @@ ADMIN_FACTOR_KEY 从独立密钥管理系统注入，格式为 32 个随机字�
 首次初始化在受控终端执行 `admin bootstrap`，标准输入提供单个 JSON 对象。name 为管理员名，password 为至少 12 字节的密码，code 为已安全配置到验证器的随机种子（至少 20 字节，Base32 大写无填充）。不要通过命令行参数或版本库传递秘密。存在管理员时拒绝重复初始化。登录使用 6 位动态码。
 
 启动 admin 时设置 ADMIN_ADDR 为内网监听地址，ADMIN_ORIGIN 为浏览器访问的完整 HTTPS 来源，不带路径和尾斜杠。仅本地回环测试允许 HTTP。管理入口转发 /api/pri/v1/admin/ 并保留 Origin。管理会话 15 分钟过期。不得设置 LIMIT_IMPORT 或 LIMIT_LISTEN，这些变量供独立策略任务使用。
+
+## 目录写入与回执
+
+在管理库继续执行 `services/admin/migrations/002_operations.sql`。lightning-data 升级时在自己的数据库应用 `migrations/094_catalog_receipts.sql`。先升级后者，再配置 admin 的 DATA_MGMT_ADDR 和 DATA_MGMT_TOKEN。未配置地址时不开放目录写入。
+
+沿用 lightning-data 的目录路径和 HTTP 方法，管理入口请求体使用 `{"version":12,"reason":"调整显示精度","ref":"OPS-42","body":{"name":"Example","display_scale":4,"active":true}}`。version 来自最近一次完整目录读取。请求头带 Idempotency-Key、X-CSRF-Token 和新的 X-Admin-TOTP。幂等键在同一操作的所有重试中保持一致。查询结果使用 GET /api/pri/v1/admin/operations/{operation_id}。pending 和 unknown 都不能作为成功处理。后台只查询回执，不重新投递。
+
+本地隔离联测需 Docker Desktop、postgres:16-alpine、Chromium。先构建 admin 与 lightning-data 到同一目录。在 admin-web 下运行 `ADMIN_TEST_BINARY=/absolute/path/to/admin node scripts/test-rust.mjs`。脚本使用临时 PostgreSQL 容器及两个独立数据库。

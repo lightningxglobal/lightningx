@@ -119,3 +119,18 @@ fn unsupported_products_and_disabled_assets_cannot_list() {
     i.matcher_instance_id = None;
     assert!(transition(&mut i, "list").is_err());
 }
+
+#[test]
+fn catalog_operation_id_and_version_are_paired() {
+    let mut h = axum::http::HeaderMap::new();
+    assert!(receipt::identity(&h).unwrap().is_none());
+    h.insert("x-operation-id", "bad".parse().unwrap());
+    assert!(receipt::identity(&h).is_err());
+    h.insert(
+        "x-operation-id",
+        "1234567890abcdef1234567890abcdef".parse().unwrap(),
+    );
+    assert!(receipt::identity(&h).is_err());
+    h.insert("x-catalog-version", "3".parse().unwrap());
+    assert_eq!(receipt::identity(&h).unwrap().unwrap().1, 3);
+}

@@ -1,3 +1,6 @@
+mod receipt;
+use axum::Extension;
+use receipt::Operation;
 mod outbox;
 use lightning_catalog::{CatalogEventType as Kind, catalog_event::Payload};
 pub(super) use outbox::{Config, publish};
@@ -88,6 +91,8 @@ pub(super) fn router(db: PgPool, token: String) -> Router {
         .route("/instruments", post(create))
         .route("/instruments/:id", put(update))
         .route("/instruments/:id/:action", post(action).put(section))
+        .route("/operations/:id", axum::routing::get(receipt::read))
+        .layer(middleware::from_fn(receipt::attach))
         .layer(middleware::from_fn_with_state(expected, authorize))
         .with_state(db)
 }
@@ -99,12 +104,19 @@ pub(super) async fn init(db: &PgPool) -> anyhow::Result<()> {
 }
 pub(super) use grpc::serve;
 
-async fn create_asset(State(db): State<PgPool>, Json(mut a): Json<Asset>) -> Result<Json<Value>> {
+async fn create_asset(
+    State(db): State<PgPool>,
+    Extension(operation): Extension<Operation>,
+    Json(mut a): Json<Asset>,
+) -> Result<Json<Value>> {
     validate::asset(&a)?;
     if a.asset_id != 0 || !a.created_at.is_empty() {
         return Err(Error::Conflict("asset identity is assigned by the server"));
     }
     let mut tx = db.begin().await?;
+    if let Some(replay) = operation.replay(&mut tx).await? {
+        return Ok(replay);
+    }
     let v = store::next(&mut tx).await?;
     let assets = store::assets(&mut tx, v).await?;
     if assets.iter().any(|other| other.code == a.code) {
@@ -117,8 +129,7 @@ async fn create_asset(State(db): State<PgPool>, Json(mut a): Json<Asset>) -> Res
     a.created_at = now();
     store::save_asset(&mut tx, v, &a).await?;
     outbox::append(&mut tx, v, Kind::AssetCreated, Payload::Asset(a.clone())).await?;
-    tx.commit().await?;
-    Ok(Json(json!({"version":v,"asset":a})))
+    operation.commit(tx, json!({"version":v,"asset":a})).await
 }
 
 #[derive(Deserialize)]
@@ -131,10 +142,14 @@ struct AssetEdit {
 
 async fn update_asset(
     State(db): State<PgPool>,
+    Extension(operation): Extension<Operation>,
     Path(id): Path<u16>,
     Json(edit): Json<AssetEdit>,
 ) -> Result<Json<Value>> {
     let mut tx = db.begin().await?;
+    if let Some(replay) = operation.replay(&mut tx).await? {
+        return Ok(replay);
+    }
     let v = store::next(&mut tx).await?;
     let mut a = store::assets(&mut tx, v)
         .await?
@@ -164,11 +179,14 @@ async fn update_asset(
         Payload::Asset(a.clone()),
     )
     .await?;
-    tx.commit().await?;
-    Ok(Json(json!({"version":v,"asset":a})))
+    operation.commit(tx, json!({"version":v,"asset":a})).await
 }
 
-async fn create(State(db): State<PgPool>, Json(mut i): Json<Instrument>) -> Result<Json<Value>> {
+async fn create(
+    State(db): State<PgPool>,
+    Extension(operation): Extension<Operation>,
+    Json(mut i): Json<Instrument>,
+) -> Result<Json<Value>> {
     if i.instrument_id != 0
         || i.current_revision != 0
         || !i.lifecycle.is_empty()
@@ -183,6 +201,9 @@ async fn create(State(db): State<PgPool>, Json(mut i): Json<Instrument>) -> Resu
         ));
     }
     let mut tx = db.begin().await?;
+    if let Some(replay) = operation.replay(&mut tx).await? {
+        return Ok(replay);
+    }
     let v = store::next(&mut tx).await?;
     let assets = store::assets(&mut tx, v).await?;
     validate::definition(&i, &assets)?;
@@ -200,11 +221,12 @@ async fn create(State(db): State<PgPool>, Json(mut i): Json<Instrument>) -> Resu
     i.lifecycle = "PRELISTED".into();
     i.trading_mode = "HALTED".into();
     i.created_at = now();
-    persist(tx, v, i, Kind::InstrumentCreated).await
+    persist(tx, operation, v, i, Kind::InstrumentCreated).await
 }
 
 async fn persist(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    operation: Operation,
     v: i64,
     mut i: Instrument,
     kind: Kind,
@@ -216,8 +238,9 @@ async fn persist(
     i.effective_at = now();
     store::save(&mut tx, v, &i).await?;
     outbox::append(&mut tx, v, kind, Payload::Instrument(i.clone())).await?;
-    tx.commit().await?;
-    Ok(Json(json!({"version":v,"instrument":i})))
+    operation
+        .commit(tx, json!({"version":v,"instrument":i}))
+        .await
 }
 
 #[derive(Deserialize)]
@@ -237,21 +260,24 @@ enum Change {
 
 async fn update(
     State(db): State<PgPool>,
+    Extension(operation): Extension<Operation>,
     Path(id): Path<u16>,
     Json(edit): Json<Edit>,
 ) -> Result<Json<Value>> {
-    change(db, id, Change::Edit(edit)).await
+    change(db, operation, id, Change::Edit(edit)).await
 }
 
 async fn action(
     State(db): State<PgPool>,
+    Extension(operation): Extension<Operation>,
     Path((id, op)): Path<(u16, String)>,
 ) -> Result<Json<Value>> {
-    change(db, id, Change::Action(op)).await
+    change(db, operation, id, Change::Action(op)).await
 }
 
 async fn section(
     State(db): State<PgPool>,
+    Extension(operation): Extension<Operation>,
     Path((id, op)): Path<(u16, String)>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
@@ -262,11 +288,14 @@ async fn section(
         "funding" => Change::Funding(serde_json::from_value(body).map_err(invalid)?),
         _ => return Err(Error::Missing),
     };
-    change(db, id, edit).await
+    change(db, operation, id, edit).await
 }
 
-async fn change(db: PgPool, id: u16, edit: Change) -> Result<Json<Value>> {
+async fn change(db: PgPool, operation: Operation, id: u16, edit: Change) -> Result<Json<Value>> {
     let mut tx = db.begin().await?;
+    if let Some(replay) = operation.replay(&mut tx).await? {
+        return Ok(replay);
+    }
     let v = store::next(&mut tx).await?;
     let DbJson(mut i) = sqlx::query_scalar::<_, DbJson<Instrument>>(
         "SELECT definition FROM instruments WHERE instrument_id=$1 ORDER BY version DESC LIMIT 1",
@@ -334,7 +363,7 @@ async fn change(db: PgPool, id: u16, edit: Change) -> Result<Json<Value>> {
     {
         validate::rules(&i)?;
     }
-    persist(tx, v, i, kind).await
+    persist(tx, operation, v, i, kind).await
 }
 
 fn transition(i: &mut Instrument, op: &str) -> Result<()> {

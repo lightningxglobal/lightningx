@@ -25,7 +25,9 @@ fn built_in_roles_use_valid_tiers() {
         roles::effective(std::slice::from_ref(grants)).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
-use crate::catalog::allowed;
+fn allowed(method: &Method, path: &str) -> bool {
+    catalog::permission(method, path).is_some()
+}
 use axum::http::Method;
 #[test]
 fn admin_only_forwards_catalog_writes() {

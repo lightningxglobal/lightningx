@@ -1,6 +1,7 @@
 // Isolated browser test. Neither the developer database nor a deployed admin is used.
 import { execFileSync, spawn } from 'node:child_process'
 import { createHmac, randomBytes } from 'node:crypto'
+import { dirname, join } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -17,9 +18,9 @@ const secret = randomBytes(20)
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
 const bits = [...secret].map(b => b.toString(2).padStart(8, '0')).join('')
 const seed = bits.match(/.{5}/g).map(group => alphabet[parseInt(group, 2)]).join('')
-function code() {
+function code(offset = 0) {
   const step = Buffer.alloc(8)
-  step.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)))
+  step.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000) + offset))
   const mac = createHmac('sha1', secret).update(step).digest()
   return String((mac.readUInt32BE(mac[19] & 15) & 0x7fffffff) % 1000000).padStart(6, '0')
 }
@@ -39,7 +40,7 @@ async function ready(fn) {
 }
 const dbPassword = randomBytes(24).toString('hex')
 const db = docker('run', '--rm', '-d', '-e', 'POSTGRES_PASSWORD=' + dbPassword, '-p', '127.0.0.1::5432', 'postgres:16-alpine')
-let api, server, browser
+let api, server, browser, data
 try {
   await ready(() => {
     try { return docker('exec', db, 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres').includes('accepting') }
@@ -47,6 +48,9 @@ try {
   })
   const sql = input => execFileSync('docker', ['exec', '-i', db, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-At'], { input, encoding: 'utf8' }).trim()
   sql(readFileSync('../services/admin/migrations/001_console.sql'))
+  sql(readFileSync('../services/admin/migrations/002_operations.sql'))
+  sql('CREATE DATABASE catalog')
+  const catalogSql = input => execFileSync('docker', ['exec', '-i', db, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', '-d', 'catalog', '-At'], { input, encoding: 'utf8' }).trim()
   const dbPort = docker('port', db, '5432/tcp').split(':').pop()
   const apiAddress = '127.0.0.1:' + await port()
   const base = 'http://' + apiAddress
@@ -54,9 +58,17 @@ try {
   const origin = 'http://127.0.0.1:' + webPort
   const env = {
     PATH: process.env.PATH,
+    DATA_MGMT_ADDR: '127.0.0.1:' + await port(), DATA_MGMT_TOKEN: randomBytes(32).toString('hex'),
     ADMIN_ADDR: apiAddress, ADMIN_ORIGIN: origin, ADMIN_FACTOR_KEY: randomBytes(32).toString('hex'),
     ADMIN_DATABASE_URL: 'postgres://postgres:' + dbPassword + '@127.0.0.1:' + dbPort + '/postgres',
   }
+  data = spawn(join(dirname(binary), 'lightning-data'), [], {
+    env: { PATH: env.PATH, DATA_ADDR: '127.0.0.1:' + await port(), DATA_MGMT_ADDR: env.DATA_MGMT_ADDR,
+      DATA_MGMT_TOKEN: env.DATA_MGMT_TOKEN, DATABASE_URL: env.ADMIN_DATABASE_URL.replace(/postgres$/, 'catalog') },
+    stdio: ['ignore', 'ignore', 'inherit'],
+  })
+  const internal = 'http://' + env.DATA_MGMT_ADDR + '/api/pri/v1/admin'
+  await ready(() => fetch(internal + '/operations/missing').then(r => r.status === 401, () => false))
   execFileSync(binary, ['bootstrap'], { input: JSON.stringify({ name: 'test-admin', password, code: seed }), env })
   api = spawn(binary, [], { env, stdio: ['ignore', 'inherit', 'inherit'] })
   const prefix = '/api/pri/v1/admin'
@@ -92,6 +104,37 @@ try {
   assert(cookies.find(c => c.name === '__Host-admin').httpOnly)
   const headers = { Origin: origin, 'X-CSRF-Token': csrf }
   assert.equal((await client.post(url + '/session/logout', { data: {}, headers: { ...headers, Origin: 'https://invalid.test' } })).status(), 403)
+  const version = Number(catalogSql('SELECT version FROM instrument_catalog_head'))
+  const body = { code: 'TSTX', name: 'Sandbox', scale: 8, display_scale: 4, active: true }
+  const command = { reason: 'test registration', version, body }
+  const writeHeaders = { ...headers, 'Idempotency-Key': 'register-1', 'X-Admin-TOTP': code(1) }
+  const write = payload => client.post(url + '/assets', { data: payload, headers: writeHeaders })
+  sql('ALTER TABLE admin_audit_events RENAME TO unavailable_audit')
+  assert.equal((await write(command)).status(), 503)
+  assert.equal(Number(catalogSql('SELECT version FROM instrument_catalog_head')), version)
+  sql('ALTER TABLE unavailable_audit RENAME TO admin_audit_events')
+  const responses = await Promise.all([write(command), write(command)])
+  const records = await Promise.all(responses.map(r => r.json()))
+  const first = records.find(r => r.replayed === false)
+  assert.equal(first?.result, 'applied')
+  assert.equal(first.receipt.asset.code, 'TSTX')
+  assert.equal(records.find(r => r.replayed)?.operation_id, first.operation_id)
+  assert.equal((await write({ ...command, reason: 'changed' })).status(), 409)
+  assert.equal((await write(command)).status(), 200)
+  const direct = { Authorization: 'Bearer ' + env.DATA_MGMT_TOKEN, 'X-Operation-Id': first.operation_id, 'X-Catalog-Version': String(version) }
+  assert.equal((await client.post(internal + '/assets', { data: body, headers: direct })).status(), 200)
+  assert.equal((await client.post(internal + '/assets', { data: { ...body, name: 'different' }, headers: direct })).status(), 409)
+  assert.equal((await client.post(internal + '/assets', { data: { ...body, code: 'TSTY' }, headers: { ...direct, 'X-Operation-Id': randomBytes(32).toString('hex') } })).status(), 409)
+  assert.equal(Number(catalogSql('SELECT version FROM instrument_catalog_head')), version + 1)
+  assert.equal(catalogSql('SELECT count(*) FROM catalog_operation_receipts'), '1')
+  assert.equal(sql('SELECT count(*) FROM admin_operations'), '1')
+  sql("UPDATE admin_operations SET state='unknown',receipt=NULL")
+  const restored = await (await client.get(url + '/operations/' + first.operation_id)).json()
+  assert.deepEqual(restored.receipt, first.receipt)
+  const history = await (await client.get(url + '/me/history')).json()
+  assert.equal(history.items[0].result, 'applied')
+  assert.equal(history.items.at(-1).result, 'pending')
+  console.log('Catalog commit, audit outage, concurrent replay, stale version and receipt recovery passed')
   sql("UPDATE admin_operators SET enabled=false WHERE name='test-admin'")
   assert.equal((await client.get(url + '/whoami')).status(), 401)
   sql("UPDATE admin_operators SET enabled=true WHERE name='test-admin'")
@@ -107,9 +150,10 @@ try {
 } finally {
   await browser?.close()
   await server?.close()
-  if (api && api.exitCode === null && api.signalCode === null) {
-    const exit = once(api, 'exit')
-    api.kill()
+  for (const child of [api, data]) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) continue
+    const exit = once(child, 'exit')
+    child.kill()
     await exit
   }
   docker('stop', '-t', '2', db)

@@ -2,6 +2,7 @@
 mod auth;
 mod catalog;
 mod credentials;
+mod operations;
 mod roles;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,7 @@ use sqlx::PgPool;
 use std::{env, sync::Arc};
 
 struct Backend {
+    catalog: Option<operations::Destination>,
     db: PgPool,
     origin: String,
     key: [u8; 32],
@@ -32,6 +34,9 @@ enum Error {
     Auth,
     Denied,
     Busy,
+    Invalid,
+    Conflict,
+    Unavailable,
 }
 impl From<sqlx::Error> for Error {
     fn from(_: sqlx::Error) -> Self {
@@ -48,6 +53,13 @@ impl IntoResponse for Error {
         let (status, code, msg) = match self {
             Error::Auth => (StatusCode::UNAUTHORIZED, 2013, "Authentication failed"),
             Error::Denied => (StatusCode::FORBIDDEN, 2014, "Access denied"),
+            Error::Unavailable => (StatusCode::NOT_IMPLEMENTED, 9001, "Service not connected"),
+            Error::Invalid => (StatusCode::BAD_REQUEST, 1001, "Invalid parameters"),
+            Error::Conflict => (
+                StatusCode::CONFLICT,
+                4090,
+                "Idempotency key reused with different parameters",
+            ),
             Error::Busy => (StatusCode::SERVICE_UNAVAILABLE, 9000, "Unavailable"),
         };
         (status, Json(json!({"err_code":code,"err_msg":msg}))).into_response()
@@ -62,23 +74,6 @@ async fn state(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>
     ))
 }
 
-async fn unavailable(
-    State(app): State<App>,
-    headers: HeaderMap,
-    method: axum::http::Method,
-    axum::extract::Path(path): axum::extract::Path<String>,
-) -> Result<Response> {
-    let actor = auth::session(&app, &headers, method != axum::http::Method::GET).await?;
-    if catalog::allowed(&method, &path) {
-        actor.require("instrument.register")?;
-    }
-    Ok((
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({"err_code":9001,"err_msg":"Service not connected"})),
-    )
-        .into_response())
-}
-
 fn router(app: App) -> Router {
     let api = Router::new()
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
@@ -90,7 +85,10 @@ fn router(app: App) -> Router {
         .route("/session/logout", post(auth::logout))
         .route("/whoami", get(auth::whoami))
         .route("/state", get(state))
-        .route("/*path", axum::routing::any(unavailable))
+        .route("/operations/:id", get(operations::read))
+        .route("/me/history", get(operations::history))
+        .route("/audit/records", get(operations::history))
+        .route("/*path", axum::routing::any(operations::write))
         .with_state(app);
     Router::new().nest("/api/pri/v1/admin", api)
 }
@@ -120,11 +118,15 @@ async fn main() -> anyhow::Result<()> {
         "invalid admin origin"
     );
     let app = Arc::new(Backend {
+        catalog: operations::Destination::configured()?,
         db,
         key,
         origin,
         hashing: Arc::new(tokio::sync::Semaphore::new(4)),
     });
+    if app.catalog.is_some() {
+        tokio::spawn(operations::recover(app.clone()));
+    }
     axum::serve(tokio::net::TcpListener::bind(addr).await?, router(app)).await?;
     Ok(())
 }

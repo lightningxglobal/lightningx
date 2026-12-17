@@ -203,3 +203,28 @@ pub async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Respon
         .await?;
     Ok(cookies("", 0))
 }
+
+pub async fn step_up(
+    app: &App,
+    actor: &Actor,
+    headers: &HeaderMap,
+    tx: &mut sqlx::PgConnection,
+) -> Result<()> {
+    let code = headers
+        .get("x-admin-totp")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(Error::Denied)?;
+    let (factor,last)=sqlx::query_as::<_,(Vec<u8>,i64)>("UPDATE admin_operators SET
+        attempts=CASE WHEN window_start<=now()-interval '1 minute' THEN 1 ELSE attempts+1 END,
+        window_start=CASE WHEN window_start<=now()-interval '1 minute' THEN now() ELSE window_start END
+        WHERE name=$1 AND enabled AND (attempts<5 OR window_start<=now()-interval '1 minute')
+        RETURNING factor,last_step")
+        .bind(&actor.name).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
+    let seed = credentials::open(&app.key, &actor.name, &factor)?;
+    let step = matching_step(&seed, code, chrono::Utc::now().timestamp() / 30, last)
+        .ok_or(Error::Denied)?;
+    if sqlx::query("UPDATE admin_operators SET last_step=$1, attempts=0 WHERE name=$2 AND last_step<$1 AND factor=$3 AND enabled
+        AND EXISTS(SELECT FROM admin_sessions WHERE token_hash=$4 AND expires_at>now())")
+        .bind(step).bind(&actor.name).bind(factor).bind(&actor.token_hash).execute(tx).await?.rows_affected()!=1{return Err(Error::Denied)}
+    Ok(())
+}

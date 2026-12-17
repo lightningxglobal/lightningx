@@ -672,6 +672,8 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/092_admin_margin.sql")).await?;
     apply_migration(conn,"093_fill_margin",
         include_str!("../../../migrations/093_fill_margin.sql")).await?;
+    apply_migration(conn,"094_catalog_receipts",
+        include_str!("../../../migrations/094_catalog_receipts.sql")).await?;
     Ok(())
 }
 

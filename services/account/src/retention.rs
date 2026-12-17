@@ -75,6 +75,14 @@ async fn prepare(db: &PgPool) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    // A busy or oversized repair must not roll back tomorrow's partitions.
+    let mut tx = db.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout='250ms'").execute(&mut *tx).await?;
+    sqlx::query("SET LOCAL statement_timeout='2s'").execute(&mut *tx).await?;
+    sqlx::query("SELECT repair_account_day()")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 

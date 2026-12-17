@@ -654,6 +654,8 @@ async fn apply_all_migrations(conn: &mut PoolConnection<Postgres>) -> Result<(),
         include_str!("../../../migrations/083_account_maintenance.sql")).await?;
     apply_migration(conn,"084_account_events",
         include_str!("../../../migrations/084_account_events.sql")).await?;
+    apply_migration(conn,"085_account_governance",
+        include_str!("../../../migrations/085_account_governance.sql")).await?;
     Ok(())
 }
 

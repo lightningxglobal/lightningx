@@ -133,6 +133,9 @@ pub async fn write(
 ) -> Result<Response> {
     let actor = auth::session(&app, &headers, method != Method::GET).await?;
     if method == Method::GET {
+        if path == "admission/instances" {
+            return admission::instances(&app, &actor).await;
+        }
         if path == "admission" {
             return admission::read(&app, &actor).await;
         }

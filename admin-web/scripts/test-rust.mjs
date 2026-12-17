@@ -61,6 +61,7 @@ try {
   const origin = 'http://127.0.0.1:' + webPort
   const env = {
     PATH: process.env.PATH,
+    ADMISSION_INSTANCES: JSON.stringify({ PRIVATE: ['expected-gateway'] }),
     ACCOUNT_ADMIN_ADDR: '127.0.0.1:' + await port(), ACCOUNT_ADMIN_TOKEN: randomBytes(32).toString('hex'),
     ACCOUNT_ADMIN_PEER_ID: '7', ACCOUNT_ADMIN_PEER_KEY: randomBytes(32).toString('hex'),
     DATA_CATALOG_GRPC_ADDR: '127.0.0.1:' + await port(),
@@ -277,7 +278,12 @@ try {
   assert.deepEqual(globalPolicy.body.order_rate_limit, order)
   assert.equal(globalPolicy.body.users, undefined)
   assert.equal(globalPolicy.sent, false)
+  catalogSql("INSERT INTO admission_instances(kind,instance,version,received_at,loaded_at,refreshed_at) VALUES ('OMS','expired',2,now()-interval '2 minutes',1,1),('PUBLIC','old',1,now(),1,1)")
+  const samples = await (await client.get(url + '/admission/instances')).json()
+  assert.deepEqual(samples.items.map(r => r.status), ['stale', 'behind', 'missing'])
+  assert.equal(samples.items[0].denied_10s, null)
   await page.goto(origin + '/admission')
+  await page.getByTestId('admission-instances').getByText('missing').waitFor()
   await page.getByLabel('Policy JSON').waitFor()
   assert.deepEqual(JSON.parse(await page.getByLabel('Policy JSON').inputValue()), globalPolicy.body)
   const stale = await operator('policy.stale')

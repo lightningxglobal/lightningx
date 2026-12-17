@@ -1,6 +1,20 @@
 syntax = "proto3";
 package limits;
-service Rules { rpc Snapshot (Cursor) returns (Document); }
+service Rules {
+  rpc Snapshot (Cursor) returns (Document);
+  rpc Report (Sample) returns (Empty);
+}
 enum Reader { PUBLIC = 0; PRIVATE = 1; OMS = 2; }
 message Cursor { uint64 version = 1; Reader reader = 2; }
 message Document { bytes json = 1; }
+message Empty {}
+message Sample {
+  string instance = 1;
+  Reader reader = 2;
+  int64 version = 3;
+  int64 loaded_at = 4;
+  int64 refreshed_at = 5;
+  optional int64 denied_ip = 6;
+  optional int64 denied_short = 7;
+  optional int64 denied_long = 8;
+}

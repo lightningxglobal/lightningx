@@ -29,6 +29,7 @@ struct Backend {
     catalog: Option<operations::Destination>,
     db: PgPool,
     policy: Option<PgPool>,
+    expected: std::collections::BTreeMap<String, Vec<String>>,
     origin: String,
     key: [u8; 32],
     hashing: Arc<tokio::sync::Semaphore>,
@@ -138,6 +139,9 @@ async fn main() -> anyhow::Result<()> {
         "invalid admin origin"
     );
     let app = Arc::new(Backend {
+        expected: serde_json::from_str(
+            &env::var("ADMISSION_INSTANCES").unwrap_or_else(|_| "{}".into()),
+        )?,
         policy: match env::var("ADMISSION_DATABASE_URL") {
             Ok(url) => Some(PgPool::connect(&url).await?),
             Err(_) => None,

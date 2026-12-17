@@ -27,3 +27,52 @@ pub async fn apply(
     tx.commit().await?;
     Ok(("applied", Some(json!({"version":version}))))
 }
+
+#[test]
+fn status_distinguishes_missing_stale_and_behind() {
+    assert_eq!(status(None, false, 8), "missing");
+    assert_eq!(status(Some(8), true, 8), "stale");
+    assert_eq!(status(Some(7), false, 8), "behind");
+    assert_eq!(status(Some(8), false, 8), "loaded");
+    assert_eq!(status(Some(9), false, 8), "mismatch");
+}
+
+fn status(version: Option<i64>, stale: bool, target: i64) -> &'static str {
+    match version {
+        None => "missing",
+        Some(_) if stale => "stale",
+        Some(v) if v < target => "behind",
+        Some(v) if v > target => "mismatch",
+        _ => "loaded",
+    }
+}
+
+pub async fn instances(app: &App, actor: &auth::Actor) -> Result<Response> {
+    if !actor.feature("admission") && !actor.feature("admission.account") {
+        return Err(Error::Denied);
+    }
+    let pool = app.policy.as_ref().ok_or(Error::Unavailable)?;
+    let target: i64 = sqlx::query_scalar("SELECT coalesce(max(version),0) FROM admission_policies")
+        .fetch_one(pool)
+        .await?;
+    let mut items:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(i) || jsonb_build_object('stale',received_at<now()-interval '75 seconds') FROM admission_instances i ORDER BY kind,instance")
+      .fetch_all(pool).await?;
+    for (kind, names) in &app.expected {
+        for name in names {
+            if !items
+                .iter()
+                .any(|v| v["kind"] == kind.as_str() && v["instance"] == name.as_str())
+            {
+                items.push(json!({"kind":kind,"instance":name}));
+            }
+        }
+    }
+    for item in &mut items {
+        item["status"] = json!(status(
+            item["version"].as_i64(),
+            item["stale"] == true,
+            target
+        ));
+    }
+    Ok(Json(json!({"version":target,"items":items})).into_response())
+}

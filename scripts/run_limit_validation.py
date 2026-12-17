@@ -139,6 +139,8 @@ class Scenario:
                     return reply.status == 200
             for port in ports:
                 wait_for(lambda: ready(port), f"gateway {port} OMS roundtrip", children)
+            wait_for(lambda: sql("SELECT count(*) FROM admission_instances WHERE version > 0") == "6",
+                     "three private gateways, public gateway and both OMS reporting policies", children)
             if self.args.nginx:
                 self.nginx(ports, credentials, children)
             asyncio.run(self.check(ports, credentials, sql, children))

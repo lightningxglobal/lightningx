@@ -12,6 +12,7 @@ mod rpc {
     tonic::include_proto!("limits");
 }
 pub use rpc::Reader;
+pub(crate) use rpc::Sample;
 use rpc::{
     Cursor, Document,
     rules_server::{Rules, RulesServer},
@@ -58,12 +59,39 @@ pub(crate) async fn download(url: String, version: u64, reader: Reader) -> Resul
         client.snapshot(req).await?.into_inner().json,
     )?)
 }
+pub(crate) async fn report(url:&str, sample:Sample)->Result<()> {
+    let channel=tonic::transport::Endpoint::from_shared(url.to_owned())?
+        .connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(2)).connect().await?;
+    let mut request=Request::new(sample);
+    request.metadata_mut().insert("authorization",token()?.parse()?);
+    rpc::rules_client::RulesClient::new(channel).report(request).await?;
+    Ok(())
+}
+
 struct Service {
     db: PgPool,
     token: String,
 }
 #[tonic::async_trait]
 impl Rules for Service {
+    async fn report(&self, r:Request<Sample>)->Result<Response<rpc::Empty>, Status>{
+        if r.metadata().get("authorization").and_then(|v|v.to_str().ok())!=Some(&self.token) {
+            return Err(Status::unauthenticated("denied"));
+        }
+        let s=r.into_inner();
+        let kind=Reader::try_from(s.reader).map_err(|_|Status::invalid_argument("reader"))?.as_str_name();
+        if s.instance.is_empty() || s.instance.len()>128 || s.version<=0 {
+            return Err(Status::invalid_argument("invalid instance or version"));
+        }
+        sqlx::query("INSERT INTO admission_instances(kind,instance,version,loaded_at,refreshed_at,denied_ip,denied_10s,denied_60s)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(kind,instance) DO UPDATE SET
+            version=$3,loaded_at=$4,refreshed_at=$5,denied_ip=$6,denied_10s=$7,denied_60s=$8,received_at=now()")
+            .bind(kind).bind(s.instance).bind(s.version).bind(s.loaded_at).bind(s.refreshed_at)
+            .bind(s.denied_ip).bind(s.denied_short).bind(s.denied_long)
+            .execute(&self.db).await.map_err(|_|Status::unavailable("report unavailable"))?;
+        Ok(Response::new(rpc::Empty{}))
+    }
+
     async fn snapshot(&self, r: Request<Cursor>) -> Result<Response<Document>, Status> {
         if r.metadata()
             .get("authorization")

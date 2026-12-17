@@ -76,6 +76,7 @@ struct Inner {
     version: AtomicU64,
     changed: watch::Sender<u64>,
     last_refresh: AtomicU64,
+    loaded_at: AtomicU64,
 }
 impl Live {
     pub fn version(&self) -> u64 {
@@ -98,6 +99,7 @@ impl Live {
                 }
             });
         }
+        self.0.loaded_at.store(chrono_seconds(), Ordering::Relaxed);
         self.0.version.store(version, Ordering::Release);
         self.0.changed.send_replace(version);
         tracing::info!(version, "admission policy loaded");
@@ -124,6 +126,7 @@ impl Live {
         } else {
             None
         };
+        let reporting = url.clone();
         let refresh = move |live: Self| {
             let file = file.clone();
             let url = url.clone();
@@ -150,20 +153,35 @@ impl Live {
         let background = live.clone();
         let metrics = live.clone();
         tokio::spawn(async move {
+            let mut interval=tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let instance=std::env::var("LIMIT_INSTANCE").unwrap_or_default();
+            let mut initial=true;
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let ip = IP_DENIED.swap(0, Ordering::Relaxed);
-                let short = SHORT_DENIED.swap(0, Ordering::Relaxed);
-                let long = LONG_DENIED.swap(0, Ordering::Relaxed);
-                tracing::info!(
-                    instance = std::env::var("LIMIT_INSTANCE").unwrap_or_default(),
-                    last_refresh_unix = metrics.0.last_refresh.load(Ordering::Relaxed),
-                    version = metrics.version(),
-                    ip,
-                    short,
-                    long,
-                    "admission status and refusals in last 30s"
-                );
+                interval.tick().await;
+                let version=metrics.version();
+                let last_refresh_unix=metrics.0.last_refresh.load(Ordering::Relaxed);
+                let mut sample=control::Sample {
+                    instance:instance.clone(),reader:reader as i32,version:version as i64,
+                    loaded_at:metrics.0.loaded_at.load(Ordering::Relaxed) as i64,
+                    refreshed_at:last_refresh_unix as i64,..Default::default()
+                };
+                if !initial {
+                    let ip=IP_DENIED.swap(0,Ordering::Relaxed);
+                    let short=SHORT_DENIED.swap(0,Ordering::Relaxed);
+                    let long=LONG_DENIED.swap(0,Ordering::Relaxed);
+                    tracing::info!(instance,last_refresh_unix,version,ip,short,long,"admission status and refusals in last 30s");
+                    if reader==control::Reader::Oms {
+                        sample.denied_short=Some(short as i64);
+                        sample.denied_long=Some(long as i64);
+                    }else{
+                        sample.denied_ip=Some(ip as i64);
+                    }
+                }
+                initial=false;
+                if let Some(url)=&reporting && control::report(url,sample).await.is_err() {
+                    tracing::warn!("admission instance report unavailable");
+                }
             }
         });
         tokio::spawn(async move {

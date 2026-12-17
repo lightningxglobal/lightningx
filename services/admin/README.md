@@ -47,3 +47,5 @@ ADMIN_FACTOR_KEY 从独立密钥管理系统注入，格式为 32 个随机字�
 网关准入页按权限选择 Admin 或 Account。Admin 管理 deny、trusted_proxies、connections、order_rate_limit、cancel_rate_limit 和 cancel_all_rate_limit。每个限额分别指定 enabled、default 下的 orders_10s 和 orders_60s，可配置 tiers 及 overrides。Account 管理 users、keys 和 user_tiers。keys 的索引为 API Key 的小写 SHA-256，禁止输入原始密钥。空白名单拒绝所有来源，删除某个白名单条目才解除其限制。
 
 GET /api/pri/v1/admin/admission 和 /api/pri/v1/admin/admission/account 返回各自可见的字段。修改时向对应路径追加 /changes，POST 提交 version、reason 和 body。仅替换提交的完整顶层字段。并发版本冲突须重读、重新确认。sent 表示通知发送状态，不能作为实例生效依据。
+
+应用 migrations/096_admission_instances.sql 后，可配置 ADMISSION_INSTANCES 为 JSON，例如 `{"PRIVATE":["gateway-1"],"PUBLIC":["public"],"OMS":["oms-0"]}`。实例名与各服务的 LIMIT_INSTANCE 一致。使用 gRPC 策略源的实例启动后上报一次，随后每 30 秒上报。状态基于策略库接收时间，超过 75 秒标为过期。首个样本无拒绝计数。加载版本表示实例已装入策略，OMS Worker 在处理业务时读取。单机文件模式不向管理后台上报。

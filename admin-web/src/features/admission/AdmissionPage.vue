@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import InstanceTable from './InstanceTable.vue'
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useSessionStore } from '../../stores/session.ts'
@@ -20,6 +21,7 @@ const reason = ref('')
 const code = ref('')
 const key = ref('')
 const busy = ref(false)
+const refreshId = ref(0)
 const message = ref('')
 const current = computed(() => JSON.stringify(snapshot.value?.body, null, 2))
 const changes = computed(() => {
@@ -62,6 +64,7 @@ async function submit() {
       : requestJson('POST', endpoint.value + '/changes', { ...headers, 'X-Admin-TOTP': proof },
         { version: snapshot.value.version, reason: reason.value, body: Object.fromEntries(changes.value ?? []) })) as { result: string; receipt?: { version: number } }
     if (result.result === 'applied' && result.receipt) {
+      refreshId.value++
       message.value = (cn.value ? '已保存版本 ' : 'Saved version ') + result.receipt.version
       key.value = ''
       snapshot.value = undefined
@@ -90,7 +93,7 @@ onMounted(() => load(owner.value))
     <p role="status">
       {{ message }}
     </p>
-    <p>{{ cn ? '实例生效状态未知，保存后请核对各网关和 OMS。' : 'Instance status unknown. Verify gateway and OMS versions after saving.' }}</p>
+    <InstanceTable :key="refreshId" />
     <template v-if="snapshot">
       <h3>{{ owner }} · v{{ snapshot.version }} · {{ snapshot.sent ? (cn ? '已通知' : 'Notification sent') : (cn ? '尚未通知' : 'Not notified') }}</h3>
       <p>{{ owner === 'admission' ? 'deny · trusted_proxies · connections · order_rate_limit · cancel_rate_limit · cancel_all_rate_limit' : 'users · keys (SHA-256) · user_tiers' }}</p>

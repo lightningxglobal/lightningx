@@ -56,13 +56,26 @@ pub fn login(raw: &str) -> Result<String> {
     Ok(name)
 }
 
+// Match the entire normalized stem, never a substring of a longer passphrase.
+fn common_password(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let stem = lower.trim_matches(|c: char| c.is_ascii_digit() || c.is_ascii_punctuation() || c == ' ');
+    let normalized = stem.replace('@', "a").replace('0', "o").replace('$', "s");
+    matches!(normalized.as_str(), "password" | "passwd" | "passcode" | "changeme" |
+        "qwerty" | "qwertyuiop" | "qweasd" | "asdfgh" | "zxcvbn" | "qazwsx" | "qwe" |
+        "abc" | "abc123xyz" | "admin" | "administrator" | "letmein" | "welcome" | "iloveyou" |
+        "monkey" | "dragon" | "master" | "sunshine" | "football" | "baseball" | "superman" |
+        "princess" | "trustno" | "default" | "secret" | "login" | "test" | "guest" | "root" |
+        "bitcoin" | "ethereum" | "binance" | "lightningx" | "lightning" | "exchange")
+}
+
 pub fn acceptable(value: &str) -> bool {
     value.len() <= 128 && value.chars().count() >= 8
         && value.bytes().any(|c| c.is_ascii_uppercase())
         && value.bytes().any(|c| c.is_ascii_lowercase())
         && value.bytes().any(|c| c.is_ascii_digit())
         && value.bytes().any(|c| c.is_ascii_punctuation())
-        && !value.eq_ignore_ascii_case("p@ssw0rd")
+        && !common_password(value)
 }
 
 async fn bounded<T: Send + 'static>(
@@ -181,6 +194,9 @@ mod tests {
             assert!(!acceptable(weak), "{weak}");
         }
         assert!(acceptable("Abcdef1!"));
+        for weak in ["Password123!", "P@ssw0rd!", "Qwerty1!", "LightningX2026!", "Welcome#2025"] {
+            assert!(!acceptable(weak));
+        }
     }
 
     #[tokio::test]

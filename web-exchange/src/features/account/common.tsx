@@ -20,10 +20,14 @@ export function useScenario(): (e: unknown) => string | undefined {
 export const OTP_RE = /^\d{6}$/
 export const RECOVERY_RE = /^[A-Za-z0-9]{5}-?[A-Za-z0-9]{5}$/
 
+const commonStems = new Set('password passwd passcode changeme qwerty qwertyuiop qweasd asdfgh zxcvbn qazwsx qwe abc abc123xyz admin administrator letmein welcome iloveyou monkey dragon master sunshine football baseball superman princess trustno default secret login test guest root bitcoin ethereum binance lightningx lightning exchange'.split(' '))
+
 /** New passwords count Unicode characters for the minimum and UTF-8 bytes for the maximum. */
 export function strongPassword(p: string): boolean {
+  const stem = p.replace(/^[ -@[-`{-~]+|[ -@[-`{-~]+$/g, '').toLowerCase()
+    .replaceAll('@', 'a').replaceAll('0', 'o').replaceAll('$', 's')
   return [...p].length >= 8 && passwordBytes(p) <= 128 && /[A-Z]/.test(p) && /[a-z]/.test(p)
-    && /[0-9]/.test(p) && /[!-/:-@[-`{-~]/.test(p) && p.toLowerCase() !== 'p@ssw0rd'
+    && /[0-9]/.test(p) && /[!-/:-@[-`{-~]/.test(p) && !commonStems.has(stem)
 }
 
 export function passwordBytes(p: string): number {

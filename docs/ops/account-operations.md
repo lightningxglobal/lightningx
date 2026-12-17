@@ -1,6 +1,6 @@
 # Account 上线与值班手册
 
-先备份数据库和密钥，执行迁移 082 至 084。保留旧 audit_log。升级账户服务后再按网关逐台启用 SDK。首次升级旧版服务时旧进程没有持久维护协议，先由负载均衡摘流并排空。新部署要求每个账户副本有独立、固定的 instance_id，每个私有网关有独立 ID。不要复用同一 ID 并行启动两个进程。
+先备份数据库和密钥，执行迁移 082 至 085。保留旧 audit_log。升级账户服务后再按网关逐台启用 SDK。首次升级旧版服务时旧进程没有持久维护协议，先由负载均衡摘流并排空。新部署要求每个账户副本有独立、固定的 instance_id，每个私有网关有独立 ID。不要复用同一 ID 并行启动两个进程。
 
 ## 授权同步
 
@@ -41,11 +41,26 @@ ACCOUNT_MAINTENANCE_CONFIG 示例为 `{"instance_id":"account-a","paused":false}
 
 ## 分区与归档
 
-账户服务预建 UTC 日分区。默认分区有数据时先查缺失日期和 DDL 锁等待，安排受控迁移，禁止直接清空。资金和管理员审计保留原表。
+账户服务启动及每小时预建 UTC 日分区，另开事务整理默认分区中最早的一个已结束 UTC 日。事务内临时分离默认分区，迁移当天全部记录，再重新挂载，失败整体回滚。整理会短暂锁定安全事件表，等锁上限 250 ms，整理语句上限 2 秒。超时下一轮再处理。连续超时需安排低峰维护。当天数据和已有归档清单日期的迟到事件留在默认分区，后者需人工核对，禁止直接清空。资金和管理员审计保留原表。
 
 用受限 PGHOST、PGDATABASE、PGUSER 和 PGPASSFILE，配置每天执行 `python3 -B scripts/account_archive.py /secure/archive.json`。示例 `{"directory":"/archive/account","retention_days":365}`。提前创建独立加密磁盘目录，权限 0700。使用 psql 和 PostgreSQL 二进制 COPY，保留兼容的数据库版本、表结构和 account_archive_manifest 备份。脚本校验压缩文件摘要并读回逐行比对，失败检查退出码、空间、清单和源分区。
 
 恢复演练在隔离数据库副本上用同一工具和 `{"directory":"/archive/account","restore_day":"2025-01-01"}`，检查 recovered_20250101 的行数、时间范围、匿名事件和指定用户记录。恢复表不自动并入在线历史。默认保留源分区。业务批准保留期且异地备份和恢复通过后，才可同时设置 remove_verified 和 restore_drill_confirmed 为 true，后续轮次重新校验后才移除已归档分区。
+
+### 保留策略
+
+- retention_days 控制在线日分区何时开始归档，默认 365 天。达到期限先归档，未开启源分区移除时仍在线。首次校验成功的分区最早下一轮才会被移除。
+- archive_retention_days 按源分区实际移除时间起算，控制文件额外保留的天数。默认永久保留。只有同时启用上述两个开关、明确设置正整数天数并启用 remove_expired_archives 才会删除文件。到期再次校验摘要，记录 purge_started_at 后删除，并保留清单及 purged_at。恢复演练要在文件到期前完成。
+- 示例为在线 30 天后开始归档，移除源分区后文件再留至少 335 天。示例保留所有删除开关为关闭，正式开启前须完成前述审批和演练。
+
+```json
+{"directory":"/archive/account","retention_days":30,"archive_retention_days":335,
+ "remove_verified":false,"restore_drill_confirmed":false,"remove_expired_archives":false}
+```
+
+每个数据库只配置一个归档目录，调度和恢复共用支持 flock 的私有目录，重复启动会被拒绝。归档 I/O 或数据库调用失败后间隔 1 秒、2 秒重试，完整性校验失败立即退出。恢复操作不重试。任务失败触发 AccountArchiveFailed，下一次成功运行清除。超过一小时未结束触发 AccountArchiveStuck，曾成功但超过两天未成功触发 AccountArchiveLate。首次未启动、数据库完全不可达时依靠外部调度器监控启动、退出码和超时。通知接收端启用恢复通知。
+
+在 Linux 隔离环境运行 `python3 -B scripts/account_ops_test.py` 和 `python3 -B scripts/account_archive_pg_test.py`。后者使用一次性 postgres:16 容器。
 
 ## 监控
 

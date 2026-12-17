@@ -28,7 +28,7 @@ export const FEATURES: Readonly<Record<FeatureId, FeatureDef>> = {
   'tier.pin': { group: 'accounts', read: ['state.read'], write: ['tier.pin'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: true },
   'instrument.manage': { group: 'accounts', read: ['state.read'], write: ['instrument.bootstrap', 'instrument.asset.register', 'instrument.register', 'instrument.list', 'instrument.update', 'instrument.delist'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: true },
   'instrument.endpoints': { group: 'accounts', read: ['state.read'], write: ['instrument.endpoints'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: true },
-  'user.freeze': { group: 'accounts', read: ['state.read'], write: ['user.freeze', 'user.unfreeze'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: false },
+  'user.freeze': { group: 'accounts', read: ['state.read'], write: ['user.freeze', 'user.kyc', 'user.unfreeze'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: false },
   'funds.adjust': { group: 'funds-risk', read: ['state.read'], write: ['ledger.adjust', 'insurance.fund'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: false },
   'funds.release': { group: 'funds-risk', read: ['state.read'], write: ['ledger.release_restricted'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: false },
   'funds.close': { group: 'funds-risk', read: ['state.read'], write: ['funds.close'], readOnly: false, writeOnly: false, noGrant: false, compiledOnly: false },

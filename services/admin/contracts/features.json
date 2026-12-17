@@ -172,6 +172,7 @@
       ],
       "write": [
         "user.freeze",
+        "user.kyc",
         "user.unfreeze"
       ],
       "readOnly": false,

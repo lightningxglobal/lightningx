@@ -18,7 +18,7 @@ ADMIN_FACTOR_KEY 从独立密钥管理系统注入，格式为 32 个随机字�
 
 沿用 lightning-data 的目录路径和 HTTP 方法，管理入口请求体使用 `{"version":12,"reason":"调整显示精度","ref":"OPS-42","body":{"name":"Example","display_scale":4,"active":true}}`。version 来自最近一次完整目录读取。请求头带 Idempotency-Key、X-CSRF-Token 和新的 X-Admin-TOTP。幂等键在同一操作的所有重试中保持一致。查询结果使用 GET /api/pri/v1/admin/operations/{operation_id}。pending 和 unknown 都不能作为成功处理。后台只查询回执，不重新投递。
 
-本地隔离联测需 Docker Desktop、postgres:16-alpine、Chromium。先构建 admin 与 lightning-data 到同一目录。在 admin-web 下运行 `ADMIN_TEST_BINARY=/absolute/path/to/admin node scripts/test-rust.mjs`。脚本使用临时 PostgreSQL 容器及两个独立数据库。
+本地隔离联测需 Docker Desktop、postgres:16-alpine、Chromium。先构建 admin、account-service 与 lightning-data 到同一目录。在 admin-web 下运行 `ADMIN_TEST_BINARY=/absolute/path/to/admin node scripts/test-rust.mjs`。脚本使用临时 PostgreSQL 容器及两个独立数据库。
 
 ## 管理目录
 
@@ -33,3 +33,9 @@ ADMIN_FACTOR_KEY 从独立密钥管理系统注入，格式为 32 个随机字�
 1. 在受控终端为新管理员配置独立验证器。执行 `admin enroll`，标准输入传入 JSON，字段 name 为管理员名，seed 为该管理员独有的 Base32 种子。种子加密保存，30 分钟内创建管理员时只消费一次。勿将种子、密码或动态码写入工单。
 2. 在 Admins 页面填同名管理员、角色、允许访问的来源和原因。确认目标，输入当前操作员的新动态码。密码只在成功创建时显示，重复提交、操作历史和审计中不包含密码。使用独立安全渠道交付。遗失时由其他管理员重置。
 3. 来源按实际 TCP 对端校验。经 Nginx 时，配置 ADMIN_TRUSTED_PROXY 为直连的反向代理 IP。该代理须覆盖请求的 X-Real-IP 为真实来源，限制管理端口只接受代理连接。未受信来源的请求头不参与判断。修改来源、权限、密码或停用都会撤销已有会话。
+
+## Account 接入
+
+在 admin 设置 ACCOUNT_ADMIN_ADDR（内网 IP 和端口）、ACCOUNT_ADMIN_TOKEN（与 Account 一致，至少 32 字节）、ACCOUNT_ADMIN_PEER_ID 和 ACCOUNT_ADMIN_PEER_KEY。在 Account 的 ACCOUNT_GATEWAY_CONFIG 里给 admin 单独分配一个未使用的编号，指向存放 64 位十六进制随机密钥的环境变量名。两个密钥独立，浏览器均不可见。Account 的 ACCOUNT_ADMIN_ACTOR 为固定正整数服务身份。所有副本保持该值一致，按 operation_id 关联 account_admin_changes 与管理库 admin_operations.operator 查询实际操作员。
+
+用户状态、名下账户、邮件投递和 KYC 在账户页查询。用户解冻只解除管理冻结，保留自冻结。风险页的佣金来自成交手续费汇总，不代表可划转余额。账户快照保留来源和时间，实时权益应由 OMS 提供。更改内置功能权限后须核对现有自定义角色，user.freeze 写权限包含 KYC。

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AccountRecords from '../accounts/AccountRecords.vue'
 import { useRoute } from 'vue-router'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -35,6 +36,7 @@ import { useReconcile, type ReconcileLookup } from './useReconcile.ts'
 // 状态面板只读 state；账户标志只能经 reconcile（要 risk.read），没有这项权限的角色（如 account-admin）显示原因、不阻塞提交。
 // 账户查询（账户→用户、账户→风控组）来自账户服务读口；查到的值只有操作员点「填入下方表单」才会带进表单，绝不自动填。读口没提供时目标组照常手选（docs/specs/admin-web.md §5.2）。
 const { t } = useI18n()
+const { canRead: useRecords } = useFeatureTier('user.freeze')
 const state = useStateSource()
 // 持仓与手工平仓：面板只在持有 position.close 功能项（独立功能项，仅编译角色 position-closer 与超管有）时显示；读档只读时没有平仓按钮。
 const positions = usePositions()
@@ -199,6 +201,7 @@ function clearFlags(): void {
       {{ t('accounts.gap') }}
     </Banner>
 
+    <AccountRecords v-if="useRecords" />
     <Card pad="lg">
       <StatusPanel :source="state" />
     </Card>

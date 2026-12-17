@@ -64,6 +64,7 @@ import type { StateResponse, Whoami } from './types.ts'
 
 // 写请求选项：幂等键必须由调用方给（1–64 字节）。客户端不自己生成键，也不自动重试写。
 export interface WriteOpts {
+  proof?: string
   idempotencyKey: string
   signal?: AbortSignal
 }

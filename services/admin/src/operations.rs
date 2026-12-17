@@ -15,15 +15,16 @@ pub fn fingerprint(method: &str, target: &str, request: &Value) -> Vec<u8> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
-    reason: String,
+    pub reason: String,
     #[serde(default, rename = "ref")]
-    ticket: String,
-    version: i64,
-    body: Value,
+    pub ticket: String,
+    pub version: i64,
+    pub body: Value,
 }
 
 #[derive(sqlx::FromRow)]
 struct Record {
+    target: String,
     operation_id: String,
     fingerprint: Vec<u8>,
     state: String,
@@ -41,33 +42,54 @@ impl Record {
 }
 
 pub struct Destination {
+    prefix: &'static str,
     address: std::net::SocketAddr,
     token: String,
     client: reqwest::Client,
 }
 impl Destination {
-    pub fn configured() -> anyhow::Result<Option<Self>> {
-        let Ok(address) = env::var("DATA_MGMT_ADDR") else {
+    pub fn configured(name: &str, prefix: &'static str) -> anyhow::Result<Option<Self>> {
+        let Ok(address) = env::var(format!("{name}_ADDR")) else {
             return Ok(None);
         };
-        let token = env::var("DATA_MGMT_TOKEN")?;
-        anyhow::ensure!(!token.trim().is_empty(), "missing catalog credentials");
+        let token = env::var(format!("{name}_TOKEN"))?;
+        anyhow::ensure!(
+            !token.trim().is_empty() && (name != "ACCOUNT_ADMIN" || token.len() >= 32),
+            "invalid {name} credentials"
+        );
+        let mut headers = HeaderMap::new();
+        if name == "ACCOUNT_ADMIN" {
+            let id = env::var("ACCOUNT_ADMIN_PEER_ID")?.parse::<u16>()?;
+            let credential = env::var("ACCOUNT_ADMIN_PEER_KEY")?;
+            anyhow::ensure!(
+                credential.len() == 64
+                    && credential.bytes().all(|b| b.is_ascii_hexdigit())
+                    && credential != token,
+                "invalid account peer credential"
+            );
+            let mut key = header::HeaderValue::from_str(&credential)?;
+            key.set_sensitive(true);
+            headers.insert("x-lx-gateway", id.into());
+            headers.insert("x-lx-credential", key);
+        }
         let client = reqwest::Client::builder()
+            .default_headers(headers)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(5))
             .build()?;
         Ok(Some(Self {
+            prefix,
             address: lightning_catalog::internal_addr(&address)?,
             token,
             client,
         }))
     }
-    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+    pub fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         self.client
             .request(
                 method,
-                format!("http://{}/api/pri/v1/admin/{path}", self.address),
+                format!("http://{}/{}/{path}", self.address, self.prefix),
             )
             .bearer_auth(&self.token)
     }
@@ -88,7 +110,7 @@ async fn finish(
         record.state = state.into();
         record.receipt = receipt;
     } else {
-        *record=sqlx::query_as("SELECT operation_id,fingerprint,state,receipt FROM admin_operations WHERE operation_id=$1").bind(&record.operation_id).fetch_one(&mut *tx).await?;
+        *record=sqlx::query_as("SELECT target,operation_id,fingerprint,state,receipt FROM admin_operations WHERE operation_id=$1").bind(&record.operation_id).fetch_one(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -96,7 +118,7 @@ async fn finish(
 
 pub async fn audit(tx: &mut sqlx::PgConnection, id: &str) -> Result<()> {
     sqlx::query("INSERT INTO admin_audit_events(operation_id,operator,business,action,target,result,ticket)
-     SELECT operation_id,operator,CASE WHEN target LIKE 'iam/%' THEN 'iam' ELSE 'instrument' END,action,target,state,ticket FROM admin_operations WHERE operation_id=$1")
+     SELECT operation_id,operator,CASE WHEN target LIKE 'iam/%' THEN 'iam' WHEN target LIKE 'assets%' OR target LIKE 'instruments%' THEN 'instrument' ELSE 'account' END,action,target,state,ticket FROM admin_operations WHERE operation_id=$1")
         .bind(id).execute(tx).await?;
     Ok(())
 }
@@ -106,15 +128,30 @@ pub async fn write(
     headers: HeaderMap,
     method: Method,
     Path(path): Path<String>,
+    Query(page): Query<account::Page>,
     body: axum::body::Bytes,
 ) -> Result<Response> {
     let actor = auth::session(&app, &headers, method != Method::GET).await?;
-    let Some(permission) = catalog::permission(&method, &path) else {
-        return Err(Error::Unavailable);
+    if method == Method::GET {
+        return account::read(&app, &actor, &path, page).await;
+    }
+    let is_account = method == Method::POST && account::action(&path).is_some();
+    let (permission, dest, target, cmd) = if is_account {
+        let action = account::action(&path).ok_or(Error::Unavailable)?;
+        actor.require(action)?;
+        let (target, cmd) = account::command(&path, &body)?;
+        (action, app.account.as_ref(), target, cmd)
+    } else {
+        let action = catalog::permission(&method, &path).ok_or(Error::Unavailable)?;
+        actor.require(action)?;
+        (
+            action,
+            app.catalog.as_ref(),
+            path.clone(),
+            serde_json::from_slice(&body).map_err(|_| Error::Invalid)?,
+        )
     };
-    actor.require(permission)?;
-    let dest = app.catalog.as_ref().ok_or(Error::Unavailable)?;
-    let cmd: Command = serde_json::from_slice(&body).map_err(|_| Error::Invalid)?;
+    let dest = dest.ok_or(Error::Unavailable)?;
     let key = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -140,7 +177,7 @@ pub async fn write(
         .bind(&actor.name)
         .fetch_one(&mut *tx)
         .await?;
-    let previous:Option<Record>=sqlx::query_as("SELECT operation_id,fingerprint,state,receipt FROM admin_operations WHERE operator=$1 AND idem_key=$2")
+    let previous:Option<Record>=sqlx::query_as("SELECT target,operation_id,fingerprint,state,receipt FROM admin_operations WHERE operator=$1 AND idem_key=$2")
         .bind(&actor.name).bind(key).fetch_optional(&mut *tx).await?;
     if let Some(record) = previous {
         if record.fingerprint != hash {
@@ -151,8 +188,8 @@ pub async fn write(
     match auth::step_up(&app, &actor, &headers, &mut tx).await {
         Ok(()) => {}
         Err(Error::Denied) => {
-            sqlx::query("INSERT INTO admin_audit_events(operator,business,action,target,result) VALUES($1,'instrument',$2,$3,'failed')")
-                .bind(&actor.name).bind(permission).bind(&path).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO admin_audit_events(operator,business,action,target,result) VALUES($1,$4,$2,$3,'failed')")
+                .bind(&actor.name).bind(permission).bind(&path).bind(if is_account{"account"}else{"instrument"}).execute(&mut *tx).await?;
             tx.commit().await?;
             return Err(Error::Denied);
         }
@@ -165,13 +202,15 @@ pub async fn write(
     audit(&mut tx, &id).await?;
     tx.commit().await?;
     let mut record = Record {
+        target: path,
         operation_id: id,
         fingerprint: hash,
         state: "pending".into(),
         receipt: None,
     };
     let response = dest
-        .request(method, &path)
+        .request(method, &target)
+        .header("idempotency-key", &record.operation_id)
         .header("x-operation-id", &record.operation_id)
         .header("x-catalog-version", cmd.version)
         .json(&cmd.body)
@@ -179,7 +218,7 @@ pub async fn write(
         .await;
     let (state, receipt) = match response {
         Ok(r) if r.status().is_success() => match r.json::<Value>().await {
-            Ok(v) if v["version"].is_i64() => ("applied", Some(v)),
+            Ok(v) if valid_receipt(&record.target, &v) => ("applied", Some(v)),
             _ => ("unknown", None),
         },
         Ok(r) if r.status().is_client_error() => {
@@ -202,10 +241,10 @@ pub async fn read(
             .get("idempotency-key")
             .and_then(|v| v.to_str().ok())
             .ok_or(Error::Invalid)?;
-        sqlx::query_as("SELECT operation_id,fingerprint,state,receipt FROM admin_operations WHERE idem_key=$1 AND operator=$2")
+        sqlx::query_as("SELECT target,operation_id,fingerprint,state,receipt FROM admin_operations WHERE idem_key=$1 AND operator=$2")
             .bind(key).bind(&actor.name).fetch_optional(&app.db).await?
     } else {
-        sqlx::query_as("SELECT operation_id,fingerprint,state,receipt FROM admin_operations WHERE operation_id=$1 AND (operator=$2 OR $3)")
+        sqlx::query_as("SELECT target,operation_id,fingerprint,state,receipt FROM admin_operations WHERE operation_id=$1 AND (operator=$2 OR $3)")
         .bind(id).bind(&actor.name).bind(actor.require("audit.read").is_ok()).fetch_optional(&app.db).await?
     };
     let Some(mut record) = record else {
@@ -222,14 +261,19 @@ pub async fn read(
 }
 
 async fn reconcile(app: &App, record: &mut Record) -> Result<()> {
-    if let Some(dest) = &app.catalog
+    let destination = if account::action(&record.target).is_some() {
+        &app.account
+    } else {
+        &app.catalog
+    };
+    if let Some(dest) = destination
         && let Ok(response) = dest
             .request(Method::GET, &format!("operations/{}", record.operation_id))
             .send()
             .await
         && response.status().is_success()
         && let Ok(value) = response.json::<Value>().await
-        && value["version"].is_i64()
+        && valid_receipt(&record.target, &value)
     {
         finish(&app.db, record, "applied", Some(value)).await?;
     }
@@ -282,7 +326,7 @@ pub async fn recover(app: App) {
     let mut cursor = String::new();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        let records=sqlx::query_as::<_,Record>("SELECT operation_id,fingerprint,state,receipt FROM admin_operations
+        let records=sqlx::query_as::<_,Record>("SELECT target,operation_id,fingerprint,state,receipt FROM admin_operations
           WHERE state IN ('pending','unknown') AND created_at<now()-interval '10 seconds' AND operation_id>$1
           ORDER BY operation_id LIMIT 50").bind(&cursor).fetch_all(&app.db).await;
         if let Ok(rows) = records {
@@ -307,7 +351,26 @@ pub async fn create_instrument(
         headers,
         Method::POST,
         Path("instruments".into()),
+        Query(account::Page::default()),
         body,
     )
     .await
+}
+
+fn valid_receipt(target: &str, value: &Value) -> bool {
+    match account::action(target) {
+        Some("user.freeze" | "user.unfreeze") => {
+            value["user_id"].as_str() == target.split('/').nth(1)
+                && value["admin_frozen"] == target.ends_with("/freeze")
+        }
+        Some("user.kyc") => {
+            value["user_id"].as_str() == target.split('/').nth(1) && value["kyc_level"].is_i64()
+        }
+        Some("tier.pin") => {
+            value["owner_id"].is_string() && value["pinned"] == target.ends_with("/pin")
+        }
+        Some("system.account.open") => value["account_id"].is_string(),
+        Some(_) => false,
+        None => value["version"].is_i64(),
+    }
 }

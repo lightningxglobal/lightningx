@@ -160,6 +160,10 @@ pub struct Actor {
     token_hash: Vec<u8>,
 }
 impl Actor {
+    pub fn feature(&self, name: &str) -> bool {
+        self.grants.features.iter().any(|f| f["id"] == name)
+    }
+
     pub fn require(&self, permission: &str) -> Result<()> {
         if !self.grants.permissions.contains(permission) {
             return Err(Error::Denied);

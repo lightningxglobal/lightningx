@@ -1,4 +1,5 @@
 //! Private administration API. Exchange credentials are never accepted here.
+mod account;
 mod auth;
 mod catalog;
 mod credentials;
@@ -23,6 +24,7 @@ use std::{env, sync::Arc};
 struct Backend {
     trusted_proxy: Option<std::net::IpAddr>,
     catalog_grpc: Option<std::net::SocketAddr>,
+    account: Option<operations::Destination>,
     catalog: Option<operations::Destination>,
     db: PgPool,
     origin: String,
@@ -142,13 +144,14 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .map(|a| lightning_catalog::internal_addr(&a))
             .transpose()?,
-        catalog: operations::Destination::configured()?,
+        account: operations::Destination::configured("ACCOUNT_ADMIN", "internal/v1/account")?,
+        catalog: operations::Destination::configured("DATA_MGMT", "api/pri/v1/admin")?,
         db,
         key,
         origin,
         hashing: Arc::new(tokio::sync::Semaphore::new(4)),
     });
-    if app.catalog.is_some() {
+    if app.catalog.is_some() || app.account.is_some() {
         tokio::spawn(operations::recover(app.clone()));
     }
     axum::serve(

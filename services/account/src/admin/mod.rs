@@ -13,6 +13,7 @@ mod tiers;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/operations/:id", get(receipt))
         .route("/maintenance",get(maintenance::status).post(maintenance::set))
         .route("/users/:id/mail", get(delivery::list))
         .route("/mail/:id/retry", post(delivery::retry))
@@ -62,6 +63,15 @@ async fn authenticate(mut req: Request, next: Next) -> Response {
     }
     req.extensions_mut().insert(Operator(actor));
     next.run(req).await
+}
+
+async fn receipt(
+    State(s): State<AppState>,
+    Extension(Operator(actor)): Extension<Operator>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    sqlx::query_scalar("SELECT result FROM account_admin_changes WHERE operator_id=$1 AND operation_id=$2")
+        .bind(actor).bind(id).fetch_optional(&*s.db).await?.map(Json).ok_or(Failure::NotFound)
 }
 
 async fn status(State(s): State<AppState>, Path(id): Path<i64>) -> Result<Json<Value>> {

@@ -1,8 +1,9 @@
 // Isolated browser test. Neither the developer database nor a deployed admin is used.
 import { execFileSync, spawn } from 'node:child_process'
 import { createHmac, randomBytes } from 'node:crypto'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { once } from 'node:events'
@@ -40,7 +41,7 @@ async function ready(fn) {
 }
 const dbPassword = randomBytes(24).toString('hex')
 const db = docker('run', '--rm', '-d', '-e', 'POSTGRES_PASSWORD=' + dbPassword, '-p', '127.0.0.1::5432', 'postgres:16-alpine')
-let api, server, browser, data
+let api, server, browser, data, account, scratch
 try {
   await ready(() => {
     try { return docker('exec', db, 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres').includes('accepting') }
@@ -59,6 +60,8 @@ try {
   const origin = 'http://127.0.0.1:' + webPort
   const env = {
     PATH: process.env.PATH,
+    ACCOUNT_ADMIN_ADDR: '127.0.0.1:' + await port(), ACCOUNT_ADMIN_TOKEN: randomBytes(32).toString('hex'),
+    ACCOUNT_ADMIN_PEER_ID: '7', ACCOUNT_ADMIN_PEER_KEY: randomBytes(32).toString('hex'),
     DATA_CATALOG_GRPC_ADDR: '127.0.0.1:' + await port(),
     DATA_MGMT_ADDR: '127.0.0.1:' + await port(), DATA_MGMT_TOKEN: randomBytes(32).toString('hex'),
     ADMIN_ADDR: apiAddress, ADMIN_ORIGIN: origin, ADMIN_FACTOR_KEY: randomBytes(32).toString('hex'),
@@ -71,6 +74,19 @@ try {
   })
   const internal = 'http://' + env.DATA_MGMT_ADDR + '/api/pri/v1/admin'
   await ready(() => fetch(internal + '/operations/missing').then(r => r.status === 401, () => false))
+  scratch = mkdtempSync(join(tmpdir(), 'admin-account-'))
+  const trust = join(scratch, 'peers.json')
+  writeFileSync(trust, JSON.stringify({ 7: 'ACCOUNT_ADMIN_PEER_KEY' }))
+  account = spawn(join(dirname(binary), 'account-service'), [], {
+    env: { PATH: env.PATH, ACCOUNT_GATEWAY_CONFIG: trust, ACCOUNT_ADMIN_PEER_KEY: env.ACCOUNT_ADMIN_PEER_KEY,
+      ACCOUNT_PORT: env.ACCOUNT_ADMIN_ADDR.split(':')[1], ACCOUNT_HOST: '127.0.0.1', REDIS_URL: '', EXCHANGE_ENV: 'test',
+      EXCHANGE_JWT_SECRET: randomBytes(32).toString('hex'), ACCOUNT_ADMIN_ACTOR: '1', ACCOUNT_ADMIN_TOKEN: env.ACCOUNT_ADMIN_TOKEN,
+      DATABASE_URL: env.ADMIN_DATABASE_URL.replace(/postgres$/, 'catalog') },
+    stdio: ['ignore', 'ignore', 'inherit'],
+  })
+  await ready(() => fetch('http://' + env.ACCOUNT_ADMIN_ADDR + '/internal/v1/account/system-accounts',
+    { headers: { Authorization: 'Bearer ' + env.ACCOUNT_ADMIN_TOKEN } }).then(r => r.status === 403, () => false))
+  catalogSql("INSERT INTO users(id,email,password_hash,self_frozen) VALUES(90001,'fixture@example.invalid','disabled',true)")
   execFileSync(binary, ['bootstrap'], { input: JSON.stringify({ name: 'test-admin', password, code: seed }), env })
   api = spawn(binary, [], { env, stdio: ['ignore', 'inherit', 'inherit'] })
   const prefix = '/api/pri/v1/admin'
@@ -198,6 +214,55 @@ try {
   const denied = await viewer.request.post(url + '/assets', { headers: { Origin: origin, 'X-CSRF-Token': csrfViewer }, data: command })
   assert.equal(denied.status(), 403)
   assert.equal((await viewer.request.get(url + '/audit/records')).status(), 200)
+  const userPath = url + '/users/90001'
+  assert.equal((await viewer.request.get(userPath + '/status')).status(), 403)
+  await page.goto(origin + '/accounts')
+  await page.getByTestId('account-user-id').fill('90001')
+  await page.getByTestId('account-query').click()
+  await page.getByText('self_frozen', { exact: true }).waitFor()
+  for (const path of ['users/90001/accounts', 'users/90001/mail', 'accounts/90001', 'accounts/90001/tier',
+    'system-accounts', 'insurance-ledger', 'commission-balances', 'fund-requests?kind=transfer']) {
+    assert.equal((await client.get(url + '/' + path)).status(), 200, path)
+  }
+  async function operator(name) {
+    enroll(name)
+    sql(`WITH enrollment AS (DELETE FROM admin_enrollments WHERE name='${name}' RETURNING factor)
+       INSERT INTO admin_operators(name,password_hash,factor)
+       SELECT '${name}',password_hash,enrollment.factor FROM admin_operators, enrollment WHERE name='test-admin';
+       INSERT INTO admin_memberships VALUES ('${name}','super-admin')`)
+    const tab = await browser.newPage()
+    const r = await tab.request.post(url + '/session/login', { headers: { Origin: origin }, data: { name, password, code: code(-1) } })
+    assert.equal(r.status(), 200)
+    const csrfToken = (await tab.context().cookies()).find(c => c.name === '__Host-admin-csrf').value
+    let offset = 0
+    return async (path, fields = {}) => {
+      const options = { headers: { Origin: origin, 'X-CSRF-Token': csrfToken, 'Idempotency-Key': path, 'X-Admin-TOTP': code(offset++) },
+        data: { ...fields, reason: 'isolated verification' } }
+      const result = await tab.request.post(url + '/' + path, options)
+      assert.equal(result.status(), 200, path)
+      const applied = await result.json()
+      assert.equal(applied.result, 'applied')
+      assert.equal((await (await tab.request.post(url + '/' + path, options)).json()).replayed, true)
+      sql(`UPDATE admin_operations SET state='unknown',receipt=NULL WHERE operation_id='${applied.operation_id}'`)
+      const recovered = await (await tab.request.get(url + '/operations/' + applied.operation_id)).json()
+      assert.deepEqual(recovered.receipt, applied.receipt)
+      return applied.receipt
+    }
+  }
+  const freeze = await operator('freeze.admin')
+  assert.equal((await freeze('users/90001/freeze')).admin_frozen, true)
+  const thaw = await freeze('users/90001/unfreeze')
+  assert.equal(thaw.admin_frozen, false)
+  assert.equal(thaw.frozen, true)
+  const tier = await operator('tier.admin')
+  assert.equal((await tier('accounts/90001/tier/pin', { tier: '2' })).tier, 2)
+  assert.equal((await tier('accounts/90001/tier/unpin')).pinned, false)
+  const manage = await operator('manage.admin')
+  assert.equal((await manage('users/90001/kyc', { level: 3 })).kyc_level, 3)
+  await manage('system-accounts', { kind: 'insurance_fund', purpose: 'insurance', risk_group: 1, label: 'Insurance' })
+  assert.equal(catalogSql('SELECT count(*) FROM account_admin_changes'), '6')
+  assert.equal(catalogSql('SELECT count(*) FROM system_identities'), '1')
+  console.log('Account peer authentication, user lookup, freeze, self-freeze, tier, KYC, system identity and receipt recovery passed')
   sql("UPDATE admin_operators SET allowed_sources=ARRAY['10.0.0.1/32'] WHERE name='new.hire'")
   const forged = await viewer.request.post(url + '/session/login', {
     headers: { Origin: origin, 'X-Real-IP': '10.0.0.1' }, data: { name: 'new.hire', password: issued, code: code(1) },
@@ -219,12 +284,13 @@ try {
 } finally {
   await browser?.close()
   await server?.close()
-  for (const child of [api, data]) {
+  for (const child of [api, data, account]) {
     if (!child || child.exitCode !== null || child.signalCode !== null) continue
     const exit = once(child, 'exit')
     child.kill()
     await exit
   }
+  if (scratch) rmSync(scratch, { recursive: true })
   docker('stop', '-t', '2', db)
   assert.equal(docker('ps', '-aq', '--filter', 'id=' + db), '')
 }

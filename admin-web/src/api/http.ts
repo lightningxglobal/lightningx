@@ -182,12 +182,35 @@ export const createHttpApi: ApiFactory = (getOperator, base: string = ADMIN_BASE
     const actor = extra?.['Idempotency-Key'] ? getOperator() : null
     return { Accept: 'application/json', ...extra, ...(actor ? { 'X-Admin-Operator': actor } : {}) }
   }
-  function read(id: OperationId, args?: Record<string, string>, query?: string, signal?: AbortSignal): Promise<unknown> {
-    return requestJson('GET', `${base}${opPath(id, args)}${query ?? ''}`, headers(), undefined, signal)
+  async function read(id: OperationId, args?: Record<string, string>, query?: string, signal?: AbortSignal): Promise<unknown> {
+    const v = await requestJson('GET', `${base}${opPath(id, args)}${query ?? ''}`, headers(), undefined, signal)
+    if (!isObj(v) || 'status' in v) return v
+    if (id === 'getAccount' && v['account_id']) {
+      return { ...v, status: 'ok', account: v['account_id'], user_id: v['owner_id'] ?? undefined, group: String(v['oms_shard']), balances: v['wallet'] ?? [] }
+    }
+    if (id === 'getAccountTier' && v['owner_id']) {
+      return { ...v, account: args?.['account'], status: 'ok', tier: v['effective_tier'] == null ? undefined : String(v['effective_tier']),
+        computed_tier: v['computed_tier'] == null ? undefined : String(v['computed_tier']) }
+    }
+    if (id === 'listSystemAccounts' && Array.isArray(v['accounts'])) {
+      return { status: 'ok', items: v['accounts'].filter(isObj).map(r => ({ ...r, risk_group: String(r['risk_group']) })) }
+    }
+    return v
   }
-  function write(id: OperationId, args: Record<string, string>, body: unknown, o: WriteOpts): Promise<unknown> {
+  async function write(id: OperationId, args: Record<string, string>, body: unknown, o: WriteOpts): Promise<unknown> {
     if (o.idempotencyKey.length === 0) throw new RangeError('idempotencyKey is required')
-    return requestJson(OPERATIONS[id].method, `${base}${opPath(id, args)}`, headers({ 'Idempotency-Key': o.idempotencyKey }), body, o.signal)
+    const extra: Record<string, string> = o.proof ? { 'X-Admin-TOTP': o.proof } : {}
+    const v = await requestJson(OPERATIONS[id].method, `${base}${opPath(id, args)}`, headers({ 'Idempotency-Key': o.idempotencyKey, ...extra }), body, o.signal)
+    if (!isObj(v) || !('operation_id' in v)) return v
+    const receipt = v['receipt']
+    if (v['result'] !== 'applied' || !isObj(receipt)) throw new BadResponseError(202, 'pending operation')
+    const common = { replayed: v['replayed'], derived_request_id: v['operation_id'], ref: isObj(body) ? body['ref'] : '' }
+    if (id === 'freezeUser') return { ...common, audit_degraded: false, results: [
+      { group: 'account-service', intent_id: v['operation_id'], outcome: 'applied', attempts: '', elapsed_ms: '' },
+    ] }
+    if (id === 'unfreezeUser') return { ...common, user: receipt['user_id'], frozen: receipt['frozen'] }
+    if (id === 'openSystemAccount') return { ...receipt, account_group_id: '', risk_group: String(receipt['risk_group']) }
+    return { ...common, applied: true, result: v['result'], pinned: receipt['pinned'], tier: receipt['tier'] == null ? undefined : String(receipt['tier']) }
   }
   const readList = async (id: OperationId, args: Record<string, string>, query: Record<string, string | undefined>, signal?: AbortSignal): Promise<ReadListResponse> => {
     const qs = new URLSearchParams()

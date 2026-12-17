@@ -29,7 +29,7 @@ const session = useSessionStore()
 
 const a = props.action
 const proof = ref('')
-const stepUp = computed(() => session.whoami?.step_up && a.spec.value?.iam === true)
+const stepUp = computed(() => session.whoami?.step_up && (a.spec.value?.iam === true || ['freezeUser', 'unfreezeUser', 'pinTier', 'unpinTier', 'openSystemAccount'].includes(a.spec.value?.id ?? '')))
 watch(a.open, () => { proof.value = '' })
 function submitWithFactor() {
   const value = proof.value

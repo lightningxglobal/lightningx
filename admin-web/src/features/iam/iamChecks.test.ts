@@ -11,7 +11,7 @@ const ctx: CheckCtx = { operator: 'me', roles: [role('stop', ['trading.halt']), 
 describe('iamRules', () => {
   it('permissionsOf：read 授 R，write 授 R∪W，none 不授；未知功能项忽略', () => {
     expect(permissionsOf([{ id: 'user.freeze', tier: 'read' }])).toEqual(['state.read'])
-    expect(permissionsOf([{ id: 'user.freeze', tier: 'write' }])).toEqual(['state.read', 'user.freeze', 'user.unfreeze'])
+    expect(permissionsOf([{ id: 'user.freeze', tier: 'write' }])).toEqual(['state.read', 'user.freeze', 'user.kyc', 'user.unfreeze'])
     expect(permissionsOf([{ id: 'audit', tier: 'read' }])).toEqual(['audit.read'])
     expect(permissionsOf([{ id: 'user.freeze', tier: 'none' }, { id: 'zzz', tier: 'write' }])).toEqual([])
   })

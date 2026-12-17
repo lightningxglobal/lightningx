@@ -20,6 +20,7 @@
     "system.account.open",
     "user.freeze",
     "account.disposition.set",
+    "user.kyc",
     "user.unfreeze",
     "ledger.release_restricted",
     "funds.close",
@@ -65,6 +66,7 @@
       "account.disposition.set",
       "liquidation.retry",
       "user.freeze",
+      "user.kyc",
       "user.unfreeze",
       "state.read",
       "pending.cancel"
@@ -152,6 +154,7 @@
       "system.account.open",
       "user.freeze",
       "account.disposition.set",
+      "user.kyc",
       "user.unfreeze",
       "ledger.release_restricted",
       "funds.close",

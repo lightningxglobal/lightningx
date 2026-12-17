@@ -1,5 +1,6 @@
 """Use only the temporary database and processes owned by run_case."""
 import argparse
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -18,10 +19,35 @@ from run_limit_validation import Scenario
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def measured_reads(samples, end, duration):
+    # The probe reports elapsed_s without warmup. Count only observed changes.
+    stamps = [stamp for at, stamp in samples if end - duration <= at <= end]
+    return dict(reads=len(stamps), refreshes=sum(a != b for a, b in zip(stamps, stamps[1:])))
+
+
 class Admin(Scenario):
     def __init__(self, args, root):
         super().__init__(args, root, "on")
         self.endpoints = []
+        self.samples = []
+
+    async def pin_probe(self, pid):
+        await super().pin_probe(pid)
+        if self.args.mode == "load":
+            # run_case uses asyncio.run for the client lifetime, including cancellation on exit.
+            self.poller = asyncio.create_task(self.poll())
+
+    async def poll(self):
+        try:
+            while True:
+                await asyncio.to_thread(self.read, "/accounts/1000/live")
+                data = await asyncio.to_thread(self.read, "/subsystems")
+                oms = next(i for i in data["subsystems"] if i["id"] == "oms-0")
+                assert oms["health"]["status"] in ("ok", "degraded")
+                self.samples.append((time.monotonic(), oms["health"]["checked_at"]))
+                await asyncio.sleep(0.1)
+        finally:
+            self.end = time.monotonic()
 
     def configure(self, name, env):
         super().configure(name, env)
@@ -35,6 +61,8 @@ class Admin(Scenario):
         self.start, self.env, self.ready = start, env, ready
 
     def funded(self, ports, credentials, children, sql):
+        if self.args.mode == "baseline":
+            return super().funded(ports, credentials, children, sql)
         for file in sorted((ROOT / "services/admin/migrations").glob("*.sql")):
             sql(file.read_text())
         account, api = free_ports(2)
@@ -75,6 +103,7 @@ class Admin(Scenario):
             with urlopen(Request(url + path, headers={"Cookie": cookie}), timeout=5) as response:
                 return json.load(response)
 
+        self.read = read
         shards = int(self.env["OMS_SHARD_COUNT"])
         for uid in range(1000, 1000 + shards):
             path = f"/accounts/{uid}"
@@ -105,7 +134,7 @@ class Admin(Scenario):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["check", "perf"])
+    parser.add_argument("mode", choices=["check", "perf", "load", "baseline"])
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--aeronmd", type=Path, required=True)
     parser.add_argument("--interval", type=int, default=500)
@@ -113,11 +142,21 @@ def main():
     args = parser.parse_args()
     args.bin_dir = args.bin_dir.resolve()
     check = args.mode == "check"
-    case = Case("admin", 2 if check else 1, 4 if check else 8, args.interval, 40000,
+    samples = 40000
+    if args.mode in ("load", "baseline"):
+        samples = 240000 if args.interval else 600000
+    case = Case("admin", 2 if check else 1, 4 if check else 8, args.interval, samples,
                 not check, 1, 2 if check else 1)
     with tempfile.TemporaryDirectory(prefix="admin-check-") as tmp:
         root = Path(tmp)
-        stats = run_case(case, "split", args, root, root / "ipc", scenario=Admin(args, root))
+        scenario = Admin(args, root)
+        stats = run_case(case, "split", args, root, root / "ipc", scenario=scenario)
+        if args.mode == "load":
+            if not scenario.poller.cancelled():
+                scenario.poller.result()
+            collection = measured_reads(scenario.samples, scenario.end, float(stats["wire"]["elapsed_s"]))
+            stats["collection"] = collection
+            stats["passed"] &= collection["refreshes"] >= 2
         print(json.dumps(stats))
         assert stats["passed"]
 

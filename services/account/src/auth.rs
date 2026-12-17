@@ -150,7 +150,7 @@ pub async fn handle_login(
     .bind(uid).bind(upgrade)
     .execute(&mut *tx)
     .await?;
-    login_mfa::begin(tx, &h, &user).await
+    login_mfa::begin(&s.db, tx, &h, &user).await
 }
 
 pub async fn password_failed<T>(mut tx: Tx, uid: i64, h: Option<&HeaderMap>) -> Result<T> {

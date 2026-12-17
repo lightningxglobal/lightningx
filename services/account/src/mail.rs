@@ -86,6 +86,15 @@ impl Mail {
         })
     }
 
+    // Only delivery metadata is retained. A reporting failure must not resend accepted mail.
+    pub async fn report(&self, db:&PgPool, uid:i64, purpose:&str, notice:Option<i64>, ok:bool) {
+        let status = if !ok {"failed"} else if matches!(self,Self::Capture(_)) {"captured"} else {"accepted"};
+        if sqlx::query("INSERT INTO account_mail_delivery(user_id,purpose,notice_id,outcome) VALUES($1,$2,$3,$4)")
+            .bind(uid).bind(purpose).bind(notice).bind(status).execute(db).await.is_err() {
+            tracing::error!("mail status write failed");
+        }
+    }
+
     pub async fn send(&self, to: &str, subject: &str, text: &str, phrase: &str, notice: Option<i64>) -> Result<()> {
         let text = with_phrase(text, phrase);
         let result = self.deliver_message(to, subject, &text, notice).await;

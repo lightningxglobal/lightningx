@@ -298,7 +298,7 @@ pub async fn sign_in(
             .await?;
         user
     };
-    login_mfa::begin(tx, &h, &user).await
+    login_mfa::begin(&s.db, tx, &h, &user).await
 }
 
 pub async fn link(

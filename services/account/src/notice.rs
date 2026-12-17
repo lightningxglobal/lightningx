@@ -126,20 +126,29 @@ pub fn start(db: Arc<PgPool>) {
 }
 async fn deliver_one(db: &PgPool, mail: &email::Mail) -> Result<()> {
     let expired: i64 = sqlx::query_scalar("WITH removed AS (DELETE FROM account_notices
-        WHERE created_at<now()-interval '1 hour' RETURNING next_attempt)
-        SELECT count(*) FROM removed WHERE next_attempt<'infinity'").fetch_one(db).await?;
+        WHERE id IN (SELECT id FROM account_notices WHERE created_at<=now()-interval '1 hour'
+            ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED) RETURNING id,user_id,kind,next_attempt),
+        expired AS (INSERT INTO account_mail_delivery(user_id,notice_id,purpose,outcome)
+          SELECT user_id,id,kind,'expired' FROM removed WHERE next_attempt<'infinity' RETURNING id)
+        SELECT count(*) FROM expired").fetch_one(db).await?;
     metrics::EXPIRED.fetch_add(expired as u64, std::sync::atomic::Ordering::Relaxed);
-    let item:Option<(i64,String,String,String)>=sqlx::query_as("UPDATE account_notices SET attempts=attempts+1,next_attempt=now()+interval '1 minute'
-        WHERE id=(SELECT id FROM account_notices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 1 FOR UPDATE SKIP LOCKED)
-        RETURNING id,address,kind,phrase").fetch_optional(db).await?;
-    let Some((id, address, kind, phrase)) = item else {
+    let item:Option<(i64,i64,String,String,String)>=sqlx::query_as("UPDATE account_notices SET retryable=false,attempts=attempts+1,next_attempt=now()+interval '1 minute'
+        WHERE id=(SELECT id FROM account_notices WHERE next_attempt<=now() AND created_at>now()-interval '1 hour' ORDER BY next_attempt LIMIT 1 FOR UPDATE SKIP LOCKED)
+        RETURNING id,user_id,address,kind,phrase").fetch_optional(db).await?;
+    let Some((id, uid, address, kind, phrase)) = item else {
         return Ok(());
     };
     let text = format!(
         "LightningX security notice\n\n{}\n\nIf you did not authorize this action, freeze your account and contact support.",
         kind.replace('_', " ")
     );
-    mail.send(&address, "LightningX security notice", &text, &phrase, Some(id)).await?;
+    let result = mail.send(&address, "LightningX security notice", &text, &phrase, Some(id)).await;
+    mail.report(db, uid, &kind, Some(id), result.is_ok()).await;
+    if let Err(err) = result {
+        sqlx::query("UPDATE account_notices SET retryable=true WHERE id=$1 AND next_attempt<'infinity'")
+            .bind(id).execute(db).await?;
+        return Err(err);
+    }
     sqlx::query(
         "UPDATE account_notices SET address='',phrase='',next_attempt='infinity' WHERE id=$1",
     )

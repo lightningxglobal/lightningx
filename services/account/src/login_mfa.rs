@@ -27,7 +27,7 @@ async fn device_state(tx: &mut Tx, uid: i64, summary: &str, source: &str) -> Res
         .bind(uid).bind(summary).bind(source).fetch_one(&mut **tx).await?)
 }
 
-pub async fn begin(mut tx: Tx, h: &HeaderMap, user: &User) -> Result<Json<Value>> {
+pub async fn begin(db:&PgPool, mut tx: Tx, h: &HeaderMap, user: &User) -> Result<Json<Value>> {
     let uid = user.id;
     let summary = sessions::summary(h);
     let source = sessions::source(h);
@@ -53,13 +53,13 @@ pub async fn begin(mut tx: Tx, h: &HeaderMap, user: &User) -> Result<Json<Value>
     .execute(&mut *tx)
     .await?;
     if factor == "email" {
-        return challenge_email(tx, uid, &ticket, factor).await;
+        return challenge_email(db, tx, uid, &ticket, factor).await;
     }
     tx.commit().await?;
     Ok(Json(json!({"ticket":ticket,"factor":factor,"kind":"mfa"})))
 }
 
-async fn challenge_email(mut tx: Tx, uid: i64, ticket: &str, factor: &str) -> Result<Json<Value>> {
+async fn challenge_email(db:&PgPool, mut tx: Tx, uid: i64, ticket: &str, factor: &str) -> Result<Json<Value>> {
     let sender = email::Mail::configured().map_err(|_| Failure::LoginEmailUnavailable)?;
     let (address, code, phrase) = email::prepare(&mut tx, uid, "login").await?;
     email::consume(&mut tx, uid, "login").await?;
@@ -69,7 +69,7 @@ async fn challenge_email(mut tx: Tx, uid: i64, ticket: &str, factor: &str) -> Re
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    sender.deliver(&address, "login", &code, &phrase).await?;
+    sender.deliver(db, uid, &address, "login", &code, &phrase).await?;
     Ok(Json(json!({"ticket":ticket,"factor":factor,"kind":"mfa"})))
 }
 
@@ -113,7 +113,7 @@ pub async fn complete(
     if recovery && expected.is_none() {
         let (_, unfamiliar) = device_state(&mut tx, uid, &sessions::summary(&h), &sessions::source(&h)).await?;
         if unfamiliar {
-            return challenge_email(tx, uid, &req.ticket, "totp_email").await;
+            return challenge_email(&s.db, tx, uid, &req.ticket, "totp_email").await;
         }
     }
     if let Some(hash) = expected.filter(|_| !enabled || recovery) {

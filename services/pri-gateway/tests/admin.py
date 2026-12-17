@@ -23,6 +23,15 @@ def verify(base, secret, token, uid, sql, call, port):
     assert api('retention/run',{})['account_sessions'] >= 1
     assert sql("SELECT count(*) FROM account_sessions WHERE sid='old-fixture'") == '0'
     call('GET','user/profile',token=token)
+    route=f'users/{uid}/mail'
+    api(route,expected=403,key=token)
+    notice=sql(f"""INSERT INTO account_notices(user_id,address,kind,phrase,attempts,next_attempt,retryable)
+            VALUES({uid},'test@test.invalid','password_changed','hidden-footer',1,now()+interval '1 minute',true) RETURNING id""").splitlines()[0]
+    queue=api(route)['pending']
+    assert any(row['id']==notice for row in queue)
+    assert 'hidden-footer' not in str(queue) and '@' not in str(queue)
+    api(f'mail/{notice}/retry',{})
+    api(f'mail/{notice}/retry',{},409)
     user=f'users/{uid}/'
     api(user+'status',key=token,expected=403)
     api(user+'status',key=None,expected=403)

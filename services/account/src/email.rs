@@ -46,7 +46,7 @@ pub fn endpoint(url: &str, _path: &str) -> String {
 
 pub use super::mail::Mail;
 impl Mail {
-    pub async fn deliver(&self, to: &str, purpose: &str, code: &str, phrase: &str) -> Result<()> {
+    pub async fn deliver(&self, db: &PgPool, uid: i64, to: &str, purpose: &str, code: &str, phrase: &str) -> Result<()> {
         let (title, minutes) = match purpose {
             "passkey_add" => ("Add a passkey", 5),
             "passkey_remove" => ("Remove a passkey", 5),
@@ -62,7 +62,9 @@ impl Mail {
         let text = format!(
             "LightningX {title}\n\n{code}\n\nExpires in {minutes} minutes. Never share this code. Ignore this email if you did not request it."
         );
-        self.send(to, &format!("LightningX {title}"), &text, phrase, None).await
+        let result = self.send(to, &format!("LightningX {title}"), &text, phrase, None).await;
+        self.report(db,uid,purpose,None,result.is_ok()).await;
+        result
     }
 }
 
@@ -130,7 +132,7 @@ pub async fn send(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Value>
     let (actor, mut tx) = authorize(&s.db, &h).await?;
     let (address, code, phrase) = prepare(&mut tx, actor.uid, "verify").await?;
     tx.commit().await?;
-    mail.deliver(&address, "verify", &code, &phrase).await?;
+    mail.deliver(&s.db, actor.uid, &address, "verify", &code, &phrase).await?;
     Ok(Json(json!({"sent":true})))
 }
 
@@ -176,7 +178,7 @@ async fn dispatch(s: AppState, name: String, mail: Mail, purpose: &'static str) 
     }
     let (address, code, phrase) = prepare(&mut tx, uid, purpose).await?;
     tx.commit().await?;
-    mail.deliver(&address, purpose, &code, &phrase).await
+    mail.deliver(&s.db, uid, &address, purpose, &code, &phrase).await
 }
 pub async fn request_reset(
     State(s): State<AppState>,
@@ -317,6 +319,6 @@ pub async fn send_otp(
     }
     let (address, code, phrase) = prepare(&mut tx, actor.uid, &req.action).await?;
     tx.commit().await?;
-    mail.deliver(&address, &req.action, &code, &phrase).await?;
+    mail.deliver(&s.db, actor.uid, &address, &req.action, &code, &phrase).await?;
     Ok(Json(json!({"sent":true})))
 }

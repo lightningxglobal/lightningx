@@ -83,6 +83,7 @@ async fn sweep(db: &PgPool) -> Result<serde_json::Value> {
             "sent_at",
             "sent_at<=now()-interval '1 hour'",
         ),
+        ("account_mail_delivery","created_at","created_at<=now()-interval '30 days'"),
         ("account_signatures", "expires_at", "expires_at<=now()"),
     ] {
         let mut tx = db.begin().await?;

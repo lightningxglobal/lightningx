@@ -228,5 +228,5 @@ pub async fn login_finish(
         .ok_or(Failure::Unauthorized)?;
     sqlx::query("UPDATE account_passkeys SET credential=$2,last_used=now(),sign_count=$3 WHERE credential_id=$1")
         .bind(id).bind(key).bind(count).execute(&mut *tx).await?;
-    login_mfa::begin(tx, &h, &user).await
+    login_mfa::begin(&s.db, tx, &h, &user).await
 }

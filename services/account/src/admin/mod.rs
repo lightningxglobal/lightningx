@@ -6,11 +6,14 @@ use axum::{
     middleware::{self, Next},
 };
 use serde_json::Value;
+mod delivery;
 mod ledger;
 mod tiers;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/users/:id/mail", get(delivery::list))
+        .route("/mail/:id/retry", post(delivery::retry))
         .route("/retention/run",post(retention::run))
         .route("/users/:id/status", get(status))
         .route("/users/:id/accounts", get(accounts))

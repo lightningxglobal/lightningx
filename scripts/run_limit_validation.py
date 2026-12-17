@@ -19,6 +19,13 @@ from urllib.request import Request, urlopen
 from run_gateway_oms_baseline import Case, run_case, free_ports, wait_for
 
 
+def policy(limit):
+    return dict(order_rate_limit=rates(limit), cancel_rate_limit=rates(limit),
+                cancel_all_rate_limit=rates(limit),
+                connections=dict(login_timeout_secs=5, login_attempts=2,
+                                 public_changes_10s=50, private_changes_10s=5))
+
+
 def rates(limit):
     return {"enabled": True, "default": {"orders_10s": limit, "orders_60s": limit}}
 
@@ -28,7 +35,7 @@ class Scenario:
         self.args, self.root, self.mode = args, root, mode
         self.file = root / "limits.json"
         self.file.write_text(json.dumps({"version": 1, "deny": ["192.0.2.0/24"],
-                                         "order_rate_limit": rates(1000000)}))
+                                         **policy(1000000)}))
         self.remote = {}
 
     def configure(self, name, env):
@@ -44,9 +51,11 @@ class Scenario:
             if self.mode == "on":
                 env["LIMIT_POLICY_FILE"] = str(self.file)
             elif self.mode == "check":
-                env.update(self.remote, LIMIT_INSTANCE=name, OMS_WORKER_COUNT="2")
+                env.update(self.remote, LIMIT_INSTANCE=name, LIMIT_REQUIRED="true", OMS_WORKER_COUNT="2")
                 if name.startswith("oms-"):
-                    env["LIMIT_SAVE"] = str(self.root / "usage.json")
+                    env["LIMIT_SAVE"] = str(self.root / f"{name}-usage.json")
+                    if name != "oms-1":
+                        return
                     # Seed one prior submission in the current minute, on Worker 1.
                     if time.time() % 60 > 30:
                         time.sleep(60.1 - time.time() % 60)
@@ -70,7 +79,9 @@ class Scenario:
         self.env = env
         limits = rates(3)
         limits["overrides"] = [dict(user_id=1001, orders_10s=67, orders_60s=67)]
-        self.write("admin", {"order_rate_limit": limits})
+        initial = policy(1)
+        initial.update(order_rate_limit=limits, cancel_rate_limit=rates(2))
+        self.write("admin", initial)
         self.keys = [secrets.token_hex(12) for _ in range(2)]
         for key in self.keys:
             path = self.root / key
@@ -95,6 +106,31 @@ class Scenario:
         self.file.write_text(json.dumps(data))
         subprocess.run([self.args.bin_dir / owner], env=dict(self.env, LIMIT_IMPORT=str(self.file)), check=True)
 
+    def nginx(self, ports, credentials, children):
+        # Docker Desktop exposes host loopback listeners through host.docker.internal.
+        conf = (Path(__file__).resolve().parents[1] / "docs/ops/admission/nginx.conf").read_text()
+        for source, target in zip((4101,4102,4103,4010), [*ports,self.public]):
+            conf = conf.replace(f"127.0.0.1:{source}", f"host.docker.internal:{target}")
+        conf = conf.replace("listen 8080;", "listen 8080; add_header X-Upstream $upstream_addr always;")
+        config = self.root / "nginx.conf"
+        config.write_text(conf)
+        cid = subprocess.check_output(["docker","run","--pull=never","-d","--rm","-p","127.0.0.1::8080",
+            "-v",f"{config}:/etc/nginx/nginx.conf:ro","nginx:alpine"], text=True).strip()
+        try:
+            addr = subprocess.check_output(["docker","port",cid,"8080/tcp"],text=True).strip()
+            def request(path, i=0):
+                req = Request(f"http://{addr}/api/{path}", headers={
+                    "Authorization":"Bearer " + credentials[i][1], "X-Real-IP":"192.0.2.1"})
+                with urlopen(req, timeout=3) as r:
+                    assert r.status == 200
+                    return r.headers["X-Upstream"]
+            wait_for(lambda: request("pub/v1/assets"), "Nginx public API", children)
+            backends = {request("pri/v1/positions", i%2).rsplit(":",1)[1] for i in range(6)}
+            assert backends == set(map(str,ports)), backends
+            print("Verified Nginx public route and all three private upstreams")
+        finally:
+            subprocess.run(["docker","rm","-f",cid],check=True,stdout=subprocess.DEVNULL)
+
     def funded(self, ports, credentials, children, sql):
         if self.mode == "check":
             # TCP liveness and funding (management HTTP) do not exercise the Aeron reply stream.
@@ -105,13 +141,21 @@ class Scenario:
                     return reply.status == 200
             for port in ports:
                 wait_for(lambda: ready(port), f"gateway {port} OMS roundtrip", children)
-            asyncio.run(self.check(ports, credentials))
+            if self.args.nginx:
+                self.nginx(ports, credentials, children)
+            asyncio.run(self.check(ports, credentials, sql, children))
             wait_for(lambda: sql("SELECT count(*) FROM admission_policies WHERE NOT sent") == "0",
                      "outbox catch-up after broker resume", children)
-            oms = dict(children)["oms-0"]
-            oms.send_signal(2)
-            assert oms.wait(timeout=5) == 0
-            usage = json.loads((self.root / "usage.json").read_text())
+            wait_for(lambda: sql("SELECT count(*) FROM orders WHERE user_id=1000 AND status=5") == "3",
+                     "three cancels persisted", children)
+            usage = {}
+            for name in ("oms-0", "oms-1"):
+                oms = dict(children)[name]
+                oms.send_signal(2)
+                assert oms.wait(timeout=5) == 0
+                usage.update(json.loads((self.root / f"{name}-usage.json").read_text()))
+            assert usage["1000"]["cancel"]["b"] == 2 and usage["1000"]["cancel_all"]["b"] == 1
+            assert usage["1002"]["b"] == 2 and usage["1002"]["cancel"]["b"] == 2
             assert usage["1000"]["b"] == 3 and usage["1001"]["b"] == 67, usage
             assert sql("SELECT count(*) FROM orders WHERE user_id=1001") == "66"
             assert sql("SELECT count(*) FROM orders WHERE user_id=1000") == "3"
@@ -171,7 +215,7 @@ class Scenario:
                                        "-rawin", "-in", message])
         return dict(op="login", api_key=key, timestamp=stamp, sign=base64.b64encode(sig).decode())
 
-    async def check(self, ports, credentials):
+    async def check(self, ports, credentials, sql, children):
         import websockets
         jwt = credentials[0][1]
         order = dict(symbol="BTC_USDT", side="buy", price="100", quantity="1", margin_mode="cross", order_type="gtc")
@@ -238,6 +282,55 @@ class Scenario:
             oid = int.from_bytes(ack[1:9], "little")
             result = rest(ports[2], "DELETE", f"?order_id={oid}")
             assert result[0] == 202, result
+            second_id = int.from_bytes(other[1:9], "little")
+            for index in range(12):
+                await b.send(json.dumps(dict(type="subscribe", request_id=str(index), channels=[])))
+                sub = await asyncio.wait_for(b.recv(), 3)
+                if sub[0] == 13 and b"subscription rate limited" in sub:
+                    break
+                assert sub[0] == 19, sub
+            else:
+                raise AssertionError("subscription budget not applied")
+            # Two IDs cannot spend the remaining one. A single cancel still fits.
+            await c.send(json.dumps(dict(type="batch_cancel", order_ids=[oid, second_id])))
+            refused = await asyncio.wait_for(c.recv(), 3)
+            assert refused[0] == 13 and b"rate_limited" in refused, refused
+            await b.send(json.dumps(dict(type="cancel_order", order_id=second_id)))
+            assert (await asyncio.wait_for(b.recv(), 3))[0] == 7
+            assert rest(ports[0], "DELETE", f"?order_id={oid}")[0] == 429
+            code, result = rest(ports[1], "DELETE", "?symbol=BTC_USDT")
+            assert code == 202 and result["submitted_count"] >= 1, (code, result)
+            await c.send(json.dumps(dict(type="cancel_all")))
+            refused = await asyncio.wait_for(c.recv(), 3)
+            assert refused[0] == 13 and b"rate_limited" in refused, refused
+            print("Verified independent cancel quotas and atomic batch rejection")
+            # Both submitted IDs consume quota even when the first order already filled.
+            maker = await connect(0, token=credentials[2][1])
+            taker = await connect(1, token=credentials[3][1])
+
+            async def limit(ws, side, price):
+                await ws.send(json.dumps(dict(order, type="place_order", side=side, price=price)))
+                reply = await asyncio.wait_for(ws.recv(), 3)
+                assert reply[0] == 5, reply
+                return int.from_bytes(reply[1:9], "little")
+
+            async def persisted(oid, status):
+                await asyncio.to_thread(wait_for,
+                    lambda: sql(f"SELECT status FROM orders WHERE id={oid}") == str(status),
+                    f"order {oid} status {status}", children)
+
+            filled = await limit(maker, "sell", "101")
+            live = await limit(maker, "sell", "102")
+            await persisted(filled, 2)
+            await persisted(live, 2)
+            await limit(taker, "buy", "101")
+            await persisted(filled, 4)
+            await maker.send(json.dumps(dict(type="batch_cancel", order_ids=[filled, live])))
+            result = await asyncio.wait_for(maker.recv(), 3)
+            assert result == bytes([11, 1, 0, 0, 0, 0, 0]), result
+            await persisted(live, 5)
+            assert rest(ports[2], "DELETE", f"?order_id={live}", token=credentials[2][1])[0] == 429
+            print("Verified mixed batch cancel charged two IDs and canceled the live order")
             target = "/api/pri/v1/orders?status=open"
             signed = self.sign(self.keys[0], target)
             headers = {"X-Access-Key": signed["api_key"], "X-Access-Sign": signed["sign"],
@@ -250,6 +343,14 @@ class Scenario:
                     return error.code
             statuses = await asyncio.gather(*(asyncio.to_thread(signed_get, port) for port in ports[:2]))
             assert sorted(statuses) == [200, 401], statuses
+            async with websockets.connect(f"ws://127.0.0.1:{ports[0]}/api/pri/v1/ws", proxy=None) as retired:
+                for _ in range(2):
+                    await retired.send(json.dumps(dict(type="auth_key", api_key=self.keys[0])))
+                    assert (await asyncio.wait_for(retired.recv(), 3))[0] == 2
+                await retired.send(json.dumps(dict(type="auth", token=jwt)))
+                assert b"login rate limited" in await asyncio.wait_for(retired.recv(), 3)
+                await asyncio.wait_for(retired.wait_closed(), 3)
+            print("Verified retired login refusal and socket authentication budget")
             # A lost notification must not keep a banned session alive.
             subprocess.run(["docker", "pause", self.broker_id], check=True)
             try:
@@ -278,6 +379,7 @@ def main():
     parser.add_argument("mode", choices=["check", "base", "off", "on"])
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--aeronmd", type=Path, required=True)
+    parser.add_argument("--nginx", action="store_true", help="check local Docker Desktop Nginx routing")
     parser.add_argument("--interval", type=int, default=500)
     parser.set_defaults(client_timeout=90, ipc_term_length="64m")
     args = parser.parse_args()
@@ -286,7 +388,7 @@ def main():
         if key.startswith(("LIMIT_", "WS_RL_")):
             del os.environ[key]
     check = args.mode == "check"
-    case = Case("limits", 1, 2 if check else 8, args.interval, 40000, not check, 1, 3 if check else 1)
+    case = Case("limits", 2 if check else 1, 4 if check else 8, args.interval, 40000, not check, 1, 3 if check else 1)
     with tempfile.TemporaryDirectory(prefix="limit-check-") as tmp:
         root = Path(tmp)
         try:

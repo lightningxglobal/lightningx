@@ -1,4 +1,5 @@
 use super::*;
+use lightning_model::OrderReason;
 use crate::entry::rate_limit::{OpClass, SharedRateLimiter};
 use lightning_limits::{Book, Live, Policy};
 use std::{cell::RefCell, path::PathBuf};
@@ -48,6 +49,70 @@ pub(crate) fn admit(old: &SharedRateLimiter, user: i64, n: u32, ms: i64) -> bool
         .ok()
         .flatten()
         .unwrap_or_else(|| old.try_consume_many(user, OpClass::Place, n).is_ok())
+}
+
+pub(crate) fn cancel(state: &AppState, user: i64, n: u32, all: bool) -> Result<(), OrderReason> {
+    let owner = lightning_domain::counter_shard::account_owner(user);
+    let allowed = LOCAL.try_with(|(live, book)| {
+        let live = live.as_ref()?;
+        let mut local = book.borrow_mut();
+        let (policy, counters) = &mut *local;
+        if live.version() != policy.version {
+            *policy = Arc::clone(&live.policy());
+        }
+        counters.cancel(policy, owner, n, crate::runtime::now_ms() as u64 / 1000, all)
+    }).ok().flatten().unwrap_or_else(|| {
+        state.rate_limiter.try_consume_many(owner, OpClass::Cancel, n).is_ok()
+    });
+    if allowed { Ok(()) } else { Err(OrderReason::RateLimited) }
+}
+
+struct BulkGuard {
+    locks: Arc<[UserLock]>,
+    scope: (i64, Option<String>),
+}
+
+impl BulkGuard {
+    fn begin(locks: Arc<[UserLock]>, user: i64, symbol: Option<String>) -> Result<Self, OrderReason> {
+        let scope = (user, symbol);
+        if !user_state_lock(&locks, user).bulk.lock().unwrap().insert(scope.clone()) {
+            return Err(OrderReason::SystemBusy);
+        }
+        Ok(Self { locks, scope })
+    }
+}
+
+impl Drop for BulkGuard {
+    fn drop(&mut self) {
+        user_state_lock(&self.locks, self.scope.0).bulk.lock().unwrap().remove(&self.scope);
+    }
+}
+
+pub(crate) async fn cancel_all(state: &AppState, user: i64, symbol: Option<String>) -> Result<usize, OrderReason> {
+    // Reserve the scope before queuing REST work. Release after nonblocking enqueue, even on error.
+    let guard = BulkGuard::begin(state.transfers.locks.clone(), user, symbol)?;
+    prepare(state, user, move |s| {
+        cancel(s, user, 1, true)?;
+        let reqs = s.cancel_routes(user, guard.scope.1.as_deref());
+        let n = reqs.len();
+        if n != 0 {
+            s.aeron_cmd_tx.push(lightning_transport::AeronCmd::BatchCancel(reqs))
+                .map_err(|_| OrderReason::SystemBusy)?;
+        }
+        Ok(n)
+    }).await?
+}
+
+#[test]
+fn bulk_busy_only_for_same_account_and_scope() {
+    let locks = new_user_locks();
+    let begin = |user| BulkGuard::begin(locks.clone(), user, Some("BTC_USDT".into()));
+    let guard = begin(7).unwrap();
+    assert!(matches!(begin(7), Err(OrderReason::SystemBusy)));
+    assert!(begin(8).is_ok());
+    assert!(BulkGuard::begin(locks.clone(),7,None).is_ok());
+    drop(guard);
+    assert!(begin(7).is_ok());
 }
 
 // The job reserves and builds the order on its owner. Its continuation

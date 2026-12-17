@@ -79,9 +79,9 @@ flowchart LR
 | 撤单、批量撤单、查询、订阅 | 0 |
 | 系统强平、ADL、恢复重放 | 0，豁免只由可信内部入口决定 |
 
-计数键为认证后的 `user_id`，跨合约、网关、连接、JWT 和 API Key 汇总。限流落在认证、归属校验和请求结构解析之后，业务风控、订单号分配和保证金预留之前。无法解析的请求不扣额度。通过限流后即计入，后续风控拒绝或未成交不返还。触发单若纳入限额，按用户提交时计一次，系统触发时不重复扣。
+计数键为认证后经 `account_owner` 归一的主账户 ID，跨合约、网关、连接、JWT 和 API Key 汇总。限流落在认证、归属校验和请求结构解析之后，业务风控、订单号分配和保证金预留之前。无法解析的请求不扣额度。通过限流后即计入，后续风控拒绝或未成交不返还。触发单若纳入限额，按用户提交时计一次，系统触发时不重复扣。
 
-**下单额度耗尽不能阻止用户撤单。** 第一版不新增撤单限额，已有独立撤单策略与下单额度隔离。后续需要限制撤单时使用独立计数，批量按笔数计。
+**下单额度耗尽不能阻止用户撤单。** 单撤和批撤共用独立撤单额度，按提交的订单 ID 数计。按合约全撤与账户全撤共用第三套额度，每次请求计 1。主子账户共享计数，取单和撤单仍限定在指定交易账户内。
 
 ### 4.2 单写者与 REST 路由
 
@@ -94,7 +94,7 @@ REST 和 WS 统一归属之前，不允许给两个入口分别创建计数器�
 
 ### 4.3 双窗口算法
 
-每个用户的基础计数占 16 字节，100 万用户约 16 MB，另计用户索引、策略和容器开销。Worker 每轮处理一批命令前采样一次时间，批次跨边界时及时刷新。时间回拨不重复开启旧窗口。计数按需重置，无需定时扫描全部用户。
+每个用户三个窗口组各占 16 字节，100 万用户约 48 MB，另计用户索引、策略和容器开销。Worker 每轮处理一批命令前采样一次时间，批次跨边界时及时刷新。时间回拨不重复开启旧窗口。计数按需重置，无需定时扫描全部用户。
 
 ```rust
 #[derive(Default)]
@@ -130,7 +130,7 @@ impl OrderRateState {
 }
 ```
 
-调用方先验证批量长度合法且非零。若剩余 30 笔却提交 64 笔，整批拒绝，两个窗口都不扣额度。随后再提交 30 笔仍可通过。这条规则仅适用于批量下单的限流检查。批量撤单仍逐笔校验，已成交的订单不影响其他有效撤单。
+调用方先验证批量长度合法且非零。若剩余 30 笔却提交 64 笔，整批拒绝，两个窗口都不扣额度。随后再提交 30 笔仍可通过。批量撤单也采用整批检查。额度足够时先扣提交的 ID 数再逐笔校验，已成交项不退额度，也不影响其他有效撤单。
 
 ### 4.4 客户端响应
 
@@ -203,7 +203,9 @@ flowchart LR
 
 ## 8. 分拆部署的实现与运行
 
-以下为实际启动方式。私有网关、公共网关和 OMS 均使用 [libs/limits/src/lib.rs](../libs/limits/src/lib.rs)。没有配置策略来源时不启动订阅，原有 WS_RL_PLACE_*、WS_RL_CANCEL_* 保持原行为。新双窗口启用时取代旧下单桶，关闭或仅配置 IP 时回退到旧桶，撤单桶始终独立。撮合、内部强平和 ADL 不读取用户下单计数。此功能面向分拆部署，旧的单进程 desk-server 未接入新策略。
+以下为实际启动方式。私有网关、公共网关和 OMS 均使用 [libs/limits/src/lib.rs](../libs/limits/src/lib.rs)。没有配置策略来源时不启动订阅，原有 WS_RL_PLACE_*、WS_RL_CANCEL_* 保持原行为。下单、撤单和全撤分别启用双窗口，启用项不再扣旧桶。未启用的项沿用原下单或撤单桶。撮合、内部强平和 ADL 不读取用户下单计数。此功能面向分拆部署，旧的单进程 desk-server 未接入新策略。
+
+生产部署在每个网关和 OMS 显式设置 `LIMIT_REQUIRED=true`。缺少策略来源、首次加载失败、网关缺少 connections 或 OMS 未开启三类额度都会阻止启动。运行中无效更新保留上个可用版本。开发环境可显式设为 false，未设置时也为 false。
 
 ### 8.1 单机 JSON 模式
 
@@ -227,7 +229,7 @@ flowchart LR
 ```
 
 - 示例地址仅供测试。Nginx 必须覆盖 X-Real-IP，只把实际反向代理的源地址放进 trusted_proxies。变更代理信任关系后，受影响的 WS 需要重连。
-- 当前 api_keys 以 Key 本身为主键。keys 使用 API Key 原始字节的 SHA-256 小写十六进制摘要，值是允许的 IP 或 CIDR 数组。不要把原始 Key 写入配置。删除用户或 Key 条目解除对应限制，保留条目并设为空数组会拒绝全部地址。
+- 私有网关使用 Ed25519 公钥认证或 JWT。keys 使用 API Key 标识符原始字节的 SHA-256 小写十六进制摘要，值是允许的 IP 或 CIDR 数组。不要把原始 Key 写入配置。删除用户或 Key 条目解除对应限制，保留条目并设为空数组会拒绝全部地址。
 - 全局黑名单应用于网关对外路由，内部 BBO 与管理监听端口不在此范围。身份限制应用于已认证的私有操作，登录前的匿名请求只做全局检查。IP 封禁不会替用户撤单。
 
 ### 8.2 多实例统一分发
@@ -235,7 +237,7 @@ flowchart LR
 [libs/limits/src/control.rs](../libs/limits/src/control.rs) 实现规则入库、通知和快照读取。当前使用受控的 JSON 导入任务，无公网策略写接口。每次导入都是一个独立进程，成功提交后退出，不要在常驻服务中设置 LIMIT_IMPORT。
 
 1. 在同一 PostgreSQL 实例指定 DATABASE_URL。首次导入需要建表权限，表名为 admission_policies。每次提交生成新的完整版本，sent 字段记录通知是否已发出。导入前先确定用户等级和默认额度。
-2. 用 admin 导入含 deny、trusted_proxies 或 order_rate_limit 的 JSON 对象。order_rate_limit 不含 user_tiers。用 account-service 导入含 users、keys 或 user_tiers 的 JSON 对象。user_tiers 在 Account 导入文件顶层，先由 Admin 创建对应等级。两种文件均不带 version。未提供的顶层字段保持原值，提供的字段整体替换，更新单个用户前先保留其他用户的配置。
+2. 用 admin 导入 deny、trusted_proxies、connections、order_rate_limit、cancel_rate_limit 和 cancel_all_rate_limit，参见 [docs/ops/admission/admin.json](ops/admission/admin.json)。order_rate_limit 不含 user_tiers。用 account-service 导入含 users、keys 或 user_tiers 的 JSON 对象。user_tiers 在 Account 导入文件顶层，先由 Admin 创建对应等级。两种文件均不带 version。未提供的顶层字段保持原值，提供的字段整体替换，更新单个用户前先保留其他用户的配置。
 3. 创建独立 Redpanda topic。在常驻 admin 的原有配置之外设置 LIMIT_LISTEN 为受保护的内部 gRPC 监听地址，设置 LIMIT_BROKERS、LIMIT_TOPIC、LIMIT_TOKEN。令牌使用密钥管理注入，至少 32 字节。后台每 500 ms 检查未发送版本，按版本发布通知。消息只含版本号。
 4. 各网关和 OMS 配置相同的 LIMIT_BROKERS、LIMIT_TOPIC、LIMIT_TOKEN，另设置 LIMIT_POLICY_GRPC 和全局唯一的 LIMIT_INSTANCE。例如网关实例可用 pri-1、pri-2，OMS 可用 oms-0。gRPC 只部署在隔离网络内，跨不可信网络需要外部加密和访问控制。当前使用共享令牌，Reader 用于裁剪字段，不承担服务身份授权。
 5. [libs/limits/src/live.rs](../libs/limits/src/live.rs) 启动时拉取快照，收到通知后拉取最新版本，每 5 秒主动补查。不同实例生效时间可能不同。断流保留最后有效版本，故障恢复后自动追平。实例日志记录版本、刷新失败和每 30 秒拒绝数。历史策略行不会自动删除，应按数据保留要求管理。

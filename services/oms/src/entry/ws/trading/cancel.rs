@@ -1,21 +1,12 @@
 use super::*;
 
-/// Cancel all open orders for `user_id`, optionally filtered to a single symbol.
-/// Cancels each order. In Aeron mode, DB/funds/WS updates wait for
-/// engine-confirmed CANCELLED events.
-/// Returns the number of cancellations submitted.
-pub(crate) async fn bulk_cancel(
-    user_id: i64,
-    symbol: Option<&str>,
-    state: &AppState,
-) -> usize {
-    let reqs = state.cancel_routes(user_id, symbol);
-    let count = reqs.len();
-    if count != 0 && state.aeron_cmd_tx.push(lightning_transport::AeronCmd::BatchCancel(reqs)).is_ok() {
-        count
-    } else {
-        0
-    }
+use crate::gateway_link::admission;
+
+async fn bulk_reply(state: &AppState, user: i64, symbol: Option<String>) -> Option<Vec<u8>> {
+    Some(match admission::cancel_all(state, user, symbol).await {
+        Ok(n) => ws_sbe::encode_cancel_all_ok(n as u32),
+        Err(reason) => ws_sbe::encode_error(reason.name()),
+    })
 }
 
 pub(super) async fn ws_cancel_symbol(
@@ -33,12 +24,7 @@ pub(super) async fn ws_cancel_symbol(
             state.desk_id,
         )));
     }
-    let state2 = state.clone();
-    let sym2 = symbol.clone();
-    tokio::spawn(async move {
-        bulk_cancel(user_id, Some(&sym2), &state2).await;
-    });
-    Some(ws_sbe::encode_cancel_all_ok(0))
+    bulk_reply(state, user_id, Some(symbol)).await
 }
 
 pub(super) async fn ws_cancel_all(
@@ -55,8 +41,7 @@ pub(super) async fn ws_cancel_all(
             state.desk_id,
         )));
     }
-    let n = bulk_cancel(user_id, None, state).await;
-    Some(ws_sbe::encode_cancel_all_ok(n as u32))
+    bulk_reply(state, user_id, None).await
 }
 
 pub(super) async fn ws_cancel_order(
@@ -68,11 +53,8 @@ pub(super) async fn ws_cancel_order(
         Some(id) => id,
         None => return Some(ws_sbe::encode_error("Not authenticated")),
     };
-    if let Err(reason) = state
-        .rate_limiter
-        .try_consume(user_id, crate::entry::rate_limit::OpClass::Cancel)
-    {
-        return Some(ws_sbe::encode_error(reason));
+    if let Err(reason) = admission::cancel(state, user_id, 1, false) {
+        return Some(ws_sbe::encode_cancel_rejected(order_id as u64, reason));
     }
     let is_local_owner = is_user_owned_by_this_desk(state, user_id);
 
@@ -131,6 +113,9 @@ pub(super) async fn ws_batch_cancel(
     }
     if order_ids.is_empty() {
         return Some(ws_sbe::encode_batch_cancel_ok(0));
+    }
+    if let Err(reason) = admission::cancel(state, user_id, order_ids.len() as u32, false) {
+        return Some(ws_sbe::encode_error(reason.name()));
     }
     let mut rejected = Vec::new();
     let mut reqs = smallvec::SmallVec::new();

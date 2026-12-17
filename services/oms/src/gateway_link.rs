@@ -107,6 +107,7 @@ pub struct UserLock {
     pub control: tokio::sync::Mutex<std::collections::HashMap<i64, String>>,
     pub state: Mutex<()>,
     pub replies: Mutex<()>,
+    bulk: Mutex<std::collections::HashSet<(i64, Option<String>)>>,
 }
 
 /// The per-user lock table. Split mode shares one with its workers; a

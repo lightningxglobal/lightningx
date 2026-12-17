@@ -688,23 +688,17 @@ pub(crate) async fn handle_delete_orders(
         (Some(Some(_)), Some(_)) => return bad_request("order_id and symbol cannot be combined"),
         (Some(Some(id)), None) => id,
     };
-    if let Err(reason) = s
-        .rate_limiter
-        .try_consume(user_id, crate::entry::rate_limit::OpClass::Cancel)
-    {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"error": reason})),
-        )
-            .into_response();
-    }
     if let Err(e) = ensure_user_owned_by_this_desk(user_id, s.desk_id) {
         return e.into_response();
     }
-    // A different gateway can cancel as soon as the order is admitted.
-    // The pending and live maps can both precede the PostgreSQL projection.
-    if let Some(request) = s.cancel_route(user_id, order_id) {
-        return submit_live_cancel(&s, request);
+    use crate::gateway_link::admission;
+    match admission::prepare(&s, user_id, move |s| {
+        admission::cancel(s, user_id, 1, false)?;
+        Ok(s.cancel_route(user_id, order_id))
+    }).await {
+        Err(reason) | Ok(Err(reason)) => return order_refused(reason),
+        Ok(Ok(Some(request))) => return submit_live_cancel(&s, request),
+        Ok(Ok(None)) => {}
     }
     let status: Result<Option<i16>, sqlx::Error> =
         sqlx::query_scalar("SELECT status FROM orders WHERE id = $1 AND user_id = $2")
@@ -758,24 +752,11 @@ async fn cancel_all_orders(
         return e.into_response();
     }
 
-    let aeron_cmd_tx = &s.aeron_cmd_tx;
-    let reqs = s.cancel_routes(user_id, symbol_filter.as_deref());
-    if reqs.is_empty() {
-        return (StatusCode::OK, Json(json!({"canceled_count": 0}))).into_response();
+    match crate::gateway_link::admission::cancel_all(s, user_id, symbol_filter).await {
+        Ok(0) => (StatusCode::OK, Json(json!({"canceled_count": 0}))).into_response(),
+        Ok(count) => (StatusCode::ACCEPTED, Json(json!({"submitted_count": count}))).into_response(),
+        Err(reason) => order_refused(reason),
     }
-    let count = reqs.len();
-    if aeron_cmd_tx.push(AeronCmd::BatchCancel(reqs)).is_ok() {
-        return (
-            StatusCode::ACCEPTED,
-            Json(json!({"submitted_count": count})),
-        )
-            .into_response();
-    }
-    (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({"error": "Aeron channel closed"})),
-    )
-        .into_response()
 }
 
 #[cfg(test)]

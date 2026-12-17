@@ -227,8 +227,8 @@ export function BottomPanel({ sym }: { sym: SymbolInfo }) {
   const actionRequest = useRef<AbortController | null>(null)
   useLayoutEffect(() => () => actionRequest.current?.abort(), [token, sym.symbol])
   const canPositionAction = (target: SymbolInfo, reverse: boolean) =>
-    token !== '' && !paused && !commandOff && conn !== 'reconnecting' &&
-    (target.symbol !== sym.symbol || (data.riskParams.state.kind === 'ready' && acct.risk?.marketOrder?.qtyStep.scale === target.qtyScale)) &&
+    token !== '' && !paused && (rust ? !reverse : !commandOff) && conn !== 'reconnecting' &&
+    (rust || target.symbol !== sym.symbol || (data.riskParams.state.kind === 'ready' && acct.risk?.marketOrder?.qtyStep.scale === target.qtyScale)) &&
     (target.tradingState === 'TRADING' || (!reverse && target.tradingState === 'CLOSE_ONLY'))
   const activeAction = useRef<(accountToken: string, chartSymbol: string, targetSymbol: string, reverse: boolean) => boolean>(() => false)
   activeAction.current = (accountToken, chartSymbol, targetSymbol, reverse) => {
@@ -376,10 +376,10 @@ export function BottomPanel({ sym }: { sym: SymbolInfo }) {
       render: (p) => {
         const target = symbolOf(p.symbol)
         if (!target) return null
-        const inactive = rust || positionBusy || positionsState.kind !== 'ready' || data.positions.data?.stale === true
+        const inactive = (rust && p.mode !== 'cross' && p.mode !== 'isolated') || positionBusy || positionsState.kind !== 'ready' || data.positions.data?.stale === true
         return (
           <span className="trade-actions">
-            {p.mode === 'isolated' && <Button size="sm" variant="ghost" disabled={paused || commandOff || positionBusy} onClick={() => setMarginFor(p)}>{t('positions.margin')}</Button>}
+            {p.mode === 'isolated' && <Button size="sm" variant="ghost" disabled={rust || paused || commandOff || positionBusy} onClick={() => setMarginFor(p)}>{t('positions.margin')}</Button>}
             <Button size="sm" variant="ghost" disabled={inactive || !canPositionAction(target, false)} onClick={() => setPositionAction({ position: p, reverse: false })}>{t('positions.close')}</Button>
             <Button size="sm" variant="ghost" disabled={inactive || !canPositionAction(target, true)} onClick={() => setPositionAction({ position: p, reverse: true })}>{t('positions.reverse')}</Button>
           </span>
@@ -477,6 +477,7 @@ export function BottomPanel({ sym }: { sym: SymbolInfo }) {
           danger
           onConfirm={() => void submitPosition()}
         >
+          {rust && <p>{t(positionAction.position.mode === 'isolated' ? 'mode.isolated' : 'mode.cross')}</p>}
           <p>{t('positions.actionSize', {
             symbol: positionAction.position.symbol,
             side: t(positionAction.position.net.value > 0n ? 'positions.long' : 'positions.short'),

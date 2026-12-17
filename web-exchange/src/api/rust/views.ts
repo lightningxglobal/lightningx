@@ -292,7 +292,7 @@ export async function positions(token: string, signal?: AbortSignal): Promise<Po
           net,
           cost: p.cost ? dec(p.cost) : money(0n),
           realized: money(0n),
-          isolatedMargin: money(0n),
+          isolatedMargin: p.margin_mode === 'isolated' ? dec(p.used_margin) : money(0n),
           mark: t.mark_available ? dec(p.mark_price) : null,
           markUpl: t.mark_available ? dec(p.unrealized_pnl) : null,
           funding: null,

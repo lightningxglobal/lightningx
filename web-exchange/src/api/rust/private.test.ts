@@ -40,6 +40,22 @@ it('includes orders missing from PG in cancel-all and refuses an overlapping can
     await expect(session.cancel(14n)).rejects.toBeInstanceOf(Refused)
     sockets[0]!.onmessage({ data: new Uint8Array([11, 1, 0, 0, 0]).buffer })
     expect(await sent).toMatchObject({ accepted: 1n, failed: 0n })
+    const order = {
+      clientOrderId: 'web-1234567890123456789012345678', symbol: 'BTC_USDT', side: 'SIDE_SELL',
+      type: 'ORDER_TYPE_MARKET', tif: 'TIME_IN_FORCE_IOC', price: null, qty: 1000000n,
+      priceScale: 2, qtyScale: 6, reduceOnly: true, marginMode: 'isolated',
+    } as const
+    const close = session.place(order)
+    const placed = expect(close).resolves.toMatchObject({ exchOrderId: 14n })
+    const request = JSON.parse(sockets[0]!.send.mock.calls.at(-1)![0] as string)
+    expect(request.orders[0]).toMatchObject({ margin_mode: 'isolated', reduce_only: true, side: 'sell' })
+    const ack = new Uint8Array(49)
+    ack[0] = 14
+    ack.set(new TextEncoder().encode(request.batch_id), 1)
+    ack[17] = 1
+    ack[33] = 14
+    sockets[0]!.onmessage({ data: ack.buffer })
+    await placed
   } finally {
     stop()
     vi.unstubAllGlobals()

@@ -90,6 +90,7 @@ class PrivateFeed {
             break
           case 16:
           case 17:
+          case 18:
           case 8:
           case 9:
             notify()
@@ -148,7 +149,7 @@ class PrivateFeed {
     })
   }
   async place(o: PlaceOrderInput) {
-    if (o.reduceOnly || o.clientOrderId.length > 32) throw new Error('Unsupported order')
+    if (!o.marginMode || o.clientOrderId.length > 32) throw new Error('Unsupported order')
     const batch = crypto.randomUUID().replaceAll('-', '').slice(0, 16)
     const live = this.live
     live.begin()
@@ -160,6 +161,8 @@ class PrivateFeed {
           {
             client_order_id: o.clientOrderId,
             symbol: o.symbol,
+            margin_mode: o.marginMode,
+            reduce_only: o.reduceOnly === true,
             side: o.side === 'SIDE_BUY' ? 'buy' : 'sell',
             price: o.price === null ? undefined : formatFixed(o.price, o.priceScale),
             qty: formatFixed(o.qty, o.qtyScale),

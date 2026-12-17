@@ -7,6 +7,7 @@ import { request, strField } from './client'
 import type { OrderType, Side, TimeInForce } from './types'
 
 export interface PlaceOrderInput {
+  marginMode?: 'cross' | 'isolated'
   clientOrderId: string
   symbol: string
   side: Side

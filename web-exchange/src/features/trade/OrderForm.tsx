@@ -44,6 +44,7 @@ const clientOrderIdOf = (key: string) => rust ? 'web-'+key.replaceAll('-','').sl
 type OrderScope = { token: string | null; symbol: string }
 
 interface Submission {
+  marginMode: 'cross' | 'isolated'
   clientOrderId: string
   scope: OrderScope
   type: OrderType
@@ -60,7 +61,8 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
   const toast = useToast()
   const data = useTradeData()
   const { picked, sideIntent } = useTradePage()
-  const acct = useSymbolAccount(sym)
+  const [marginMode, setMarginMode] = useState<'cross' | 'isolated'>('cross')
+  const acct = useSymbolAccount(sym, rust ? marginMode : undefined)
   const platform = usePlatformStatus()
   const conn = useConnectionStatus()
   const confirmPref = usePref('confirmOrder')
@@ -145,7 +147,7 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
   const paused = platform === 'PAUSED'
   const stale = conn === 'reconnecting'
   const online=useSyncExternalStore(onChange,connected)
-  const blocked = halted || paused || stale || (rust && (!online || closeOnly))
+  const blocked = halted || paused || stale || (rust && !online)
   const buy = values.side === 'SIDE_BUY'
   const reduceOnly = values.reduceOnly || closeOnly
 
@@ -207,7 +209,8 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
       : t('form.summary', { ...fields, price: formatFixed(price, sym.priceScale), quote: acct.quote })
   }
   const sameScope = (sub: Submission) => sub.scope === activeScope.current
-  const canSend = (sub: Submission) => !blocked && sameScope(sub) && (sub.type !== 'ORDER_TYPE_MARKET' || marketAvailable)
+  const canSend = (sub: Submission) => !blocked && sameScope(sub) &&
+    (!rust || (sub.marginMode === marginMode && (!closeOnly || sub.reduceOnly))) && (sub.type !== 'ORDER_TYPE_MARKET' || marketAvailable)
   const needsOrderCheck = failed !== null && sameScope(failed) && (codeOf(failure) === CODE.outcomeUnconfirmed || hasUnknownWriteOutcome(failure))
   const [checkOrder, checkingOrder] = useAsyncAction(async (sub: Submission) => {
     const { token, symbol } = sub.scope
@@ -234,6 +237,7 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
     if (token === null || !canSend(sub)) return
     try {
       const r = await placeOrder(token, {
+        ...(rust ? { marginMode: sub.marginMode } : {}),
         clientOrderId: sub.clientOrderId, symbol, side: sub.side, type: sub.type, tif: sub.tif,
         price: sub.price, qty: sub.qty, reduceOnly: sub.reduceOnly, priceScale: sym.priceScale, qtyScale: sym.qtyScale,
       })
@@ -283,7 +287,7 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
     if (!result.ok || needsOrderCheck) return
     setOrderStatus(null)
     key.current ??= newIdempotencyKey()
-    go({ clientOrderId: clientOrderIdOf(key.current), scope: activeScope.current, ...result.spec, reduceOnly })
+    go({ clientOrderId: clientOrderIdOf(key.current), scope: activeScope.current, ...result.spec, marginMode, reduceOnly })
   }
 
   const sideWord = t(`side.${values.side}`)
@@ -328,6 +332,20 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
       {rust&&<p id={whyOffId} className="trade-hint">{online?t('orderCapabilities'):t('privateConnecting')}</p>}
 
       <form className="trade-form-body" onSubmit={onSubmit} noValidate>
+        {rust && (
+          <div role="group" aria-label={t('leverage.mode')}>
+            {(['cross', 'isolated'] as const).map((mode) => (
+              <Button key={mode} type="button" size="sm" variant={marginMode === mode ? 'default' : 'ghost'}
+                aria-pressed={marginMode === mode} disabled={pending || needsOrderCheck}
+                onClick={() => {
+                  if (mode === marginMode) return
+                  setMarginMode(mode)
+                  setToConfirm(null)
+                  set({ qty: '' })
+                }}>{t(`mode.${mode}`)}</Button>
+            ))}
+          </div>
+        )}
         {(marketAvailable || isMarket) && (
           <div role="group" aria-label={t('form.orderType')}>
             <Button size="sm" variant={isMarket ? 'ghost' : 'default'} aria-pressed={!isMarket}
@@ -402,7 +420,7 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
           {rust && isMarket && <p className="trade-hint">{t('marketIoc')}</p>}
           {quantityRules !== undefined && <p className="trade-hint">{t('form.marketProtection', { band: formatBasisPoints(BigInt(quantityRules.protectionBandBps)) })}</p>}
           {marketBlocked && <p className="trade-hint">{t('validate.marketUnavailable')}</p>}
-          <Checkbox label={t('form.reduceOnly')} checked={reduceOnly} onChange={(reduceOnlyNext) => set({ reduceOnly: reduceOnlyNext })} disabled={rust || blocked || closeOnly || marketBlocked} />
+          <Checkbox label={t('form.reduceOnly')} checked={reduceOnly} onChange={(reduceOnlyNext) => set({ reduceOnly: reduceOnlyNext })} disabled={blocked || closeOnly || marketBlocked} />
         </div>
 
         {!isMarket && <dl className="trade-kv">
@@ -466,6 +484,7 @@ export function OrderForm({ sym }: { sym: SymbolInfo }) {
         pending={pending}
         onConfirm={() => { if (toConfirm !== null) void send(toConfirm) }}
       >
+        {rust && toConfirm && <p>{t(`mode.${toConfirm.marginMode}`)}</p>}
         <p className="trade-confirm-line num">{toConfirm === null ? null : summaryOf(toConfirm)}</p>
         <p className="faint">{toConfirm?.type === 'ORDER_TYPE_MARKET'
           ? t(toConfirm.reduceOnly ? 'confirm.marketReduceOnly' : 'confirm.market')

@@ -2,10 +2,10 @@
 import type zhHant from './zh-Hant'
 
 const en: typeof zhHant = {
-  closeUnavailable: 'Close and reverse require reduce-only support from OMS.',
+  closeUnavailable: 'Close uses a reduce-only market order for the selected margin mode. Reverse is unavailable.',
   privateConnecting: 'Connecting to the private order stream…',
   marketIoc: 'Market orders use IOC with protection based on available depth.',
-  orderCapabilities: 'Leverage changes and reduce-only orders are unavailable.',
+  orderCapabilities: 'Cross and isolated positions are separate. Leverage changes are unavailable.',
   side: {
     SIDE_BUY: 'Buy',
     SIDE_SELL: 'Sell',

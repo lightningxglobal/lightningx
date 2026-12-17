@@ -1,3 +1,4 @@
+import { rust } from '../../api/rust/http'
 import { getPositions, type Position, type PositionsView } from '../../api/accountRead'
 import { lookupOrderById } from '../../api/orders'
 import { getRiskParams, type MarketOrderRules } from '../../api/riskParams'
@@ -58,20 +59,26 @@ export async function runPositionAction({
   signal: AbortSignal
 }): Promise<Result> {
   const preflight = AbortSignal.any([signal, AbortSignal.timeout(CONFIRM_MS)])
-  const rules = marketRules ?? await getRiskParams(token, sym.symbol, preflight)
+  const mode = position.mode
+  if (rust && (reverse || (mode !== 'isolated' && mode !== 'cross'))) return { kind: 'unavailable' }
+  const rules = rust ? undefined : marketRules ?? await getRiskParams(token, sym.symbol, preflight)
     .then((params) => params.items.find((i) => i.symbol === sym.symbol)?.marketOrder, () => undefined)
   const net = signedQty(position, sym)
   const qty = net < 0n ? -net : net
-  if (!rules || rules.qtyStep.scale !== sym.qtyScale || !exactQty(position, sym) ||
+  if (!exactQty(position, sym) || qty === 0n) return { kind: 'unavailable' }
+  if (rust) {
+    if (sym.stepSize <= 0n || qty < sym.minQty || qty % sym.stepSize !== 0n) return { kind: 'unavailable' }
+  } else if (!rules || rules.qtyStep.scale !== sym.qtyScale ||
       qty < rules.minQty.value || qty > rules.maxQty.value || qty % rules.qtyStep.value !== 0n) return { kind: 'unavailable' }
 
   const base = await getPositions(token, preflight).catch(() => null)
-  const row = base?.positions.find((p) => p.symbol === sym.symbol)
+  const row = base?.positions.find((p) => p.symbol === sym.symbol && p.mode === mode)
   if (!base || !row || !current(base, view) || base.acctSeq < view.acctSeq || !tradable(base, reverse) ||
       row.instrumentId !== position.instrumentId || row.mode !== position.mode || !exactQty(row, sym) || signedQty(row, sym) !== net) return { kind: 'changed' }
   if (!allowed() || signal.aborted) return { kind: 'unavailable' }
 
   const orderInput = {
+    ...(rust ? { marginMode: mode === 'isolated' ? 'isolated' as const : 'cross' as const } : {}),
     symbol: sym.symbol, side: net > 0n ? 'SIDE_SELL' : 'SIDE_BUY', type: 'ORDER_TYPE_MARKET', tif: 'TIME_IN_FORCE_IOC',
     price: null, qty, priceScale: sym.priceScale, qtyScale: sym.qtyScale,
   } as const
@@ -88,7 +95,8 @@ export async function runPositionAction({
     })
   }
   const unknown = (e: unknown) => codeOf(e) === CODE.outcomeUnconfirmed || hasUnknownWriteOutcome(e)
-  const closeClientId = `web-${newIdempotencyKey()}`
+  const key = newIdempotencyKey()
+  const closeClientId = rust ? `web-${key.replaceAll('-', '').slice(0, 28)}` : `web-${key}`
   let closeId: bigint
   try {
     closeId = await submit({ ...orderInput, clientOrderId: closeClientId, reduceOnly: true })
